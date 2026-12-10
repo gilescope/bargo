@@ -501,6 +501,34 @@ fn build_script_read_outside_the_workspace_is_learned() {
 }
 
 #[cargo_test]
+fn build_script_reads_of_downloaded_sources_are_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // A registry source or git checkout is named by its version or commit,
+    // so what is in it is fixed by Cargo.lock: as `cargo metadata` in a
+    // build script finds, recording each file only bloats the key.
+    for downloaded in [
+        "registry/src/index/dep-1.0.0",
+        "git/checkouts/dep-0123abc/4567def",
+    ] {
+        let dir = paths::home().join(".cargo").join(downloaded);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Cargo.toml");
+        std::fs::write(&file, "downloaded\n").unwrap();
+        let p = reads_outside(&file);
+
+        buck(&p, "build")
+            .with_stderr_does_not_contain("[..]Learned build script[..]")
+            .run();
+        p.process(p.bin("nosy"))
+            .with_stdout_data("downloaded\n")
+            .run();
+    }
+}
+
+#[cargo_test]
 fn build_script_read_outside_its_package_is_refused_when_locked() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");

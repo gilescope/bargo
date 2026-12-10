@@ -218,7 +218,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             format!("{root}/buck-out"),
             format!("{root}/.bargo"),
         ];
-        given.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/bin")));
+        // Downloaded sources are named by version or commit, so Cargo.lock
+        // fixes what is in them: recording what `cargo metadata` in a script
+        // reads there would put every dependency's files in its key.
+        for dir in ["bin", "registry", "git"] {
+            given.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/{dir}")));
+        }
         given.extend(home("RUSTUP_HOME", ".rustup"));
         // Read by the system's libraries when a process starts.
         given.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
