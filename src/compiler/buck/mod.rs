@@ -53,6 +53,7 @@ use serde_json::json;
 
 use self::apply::Plan;
 use self::lockfile::BargoLock;
+use super::BuildContext;
 use super::BuildOutput;
 use super::CompileKind;
 use super::MessageFormat;
@@ -71,6 +72,9 @@ use crate::util::machine_message::Message as _;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
 use upstream::ScriptTargets;
+
+/// Why `cargo doc` goes to the job queue by default, and fails on buck2.
+const NO_DOC: &str = "the buck2 backend does not build documentation yet";
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
 /// Unset, buck2 builds where it and a cache are available, and cargo's job
@@ -174,19 +178,22 @@ const FORWARDED_ENV: &[&str] = &[
 ];
 
 /// Whether this invocation builds with buck2.
-pub(crate) fn enabled(gctx: &GlobalContext) -> CargoResult<bool> {
+pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
+    let gctx = bcx.gctx;
     let asked = match gctx.get_env(BACKEND_ENV) {
         Ok("cargo") => return Ok(false),
         Ok("buck") => true,
         Err(_) => false,
         Ok(other) => bail!("{BACKEND_ENV} is `{other}`; expected `buck` or `cargo`"),
     };
-    let Err(missing) = available(gctx) else {
-        return Ok(true);
+    let doc = bcx.build_config.intent.is_doc();
+    let missing = match available(gctx) {
+        // Asked for, buck2 refuses doc units with NO_DOC when it meets them.
+        Ok(()) if asked || !doc => return Ok(true),
+        Ok(()) => anyhow::format_err!("{NO_DOC}"),
+        Err(missing) if asked => return Err(missing),
+        Err(missing) => missing,
     };
-    if asked {
-        return Err(missing);
-    }
     // The default: a drop-in for cargo keeps building where buck2 is not set up.
     let why = missing.to_string();
     let why = why.lines().next().unwrap_or_default();
@@ -701,10 +708,7 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
             continue;
         }
         if mode.is_doc() || mode.is_doc_scrape() {
-            bail!(
-                "the buck2 backend does not build documentation yet\n\
-                 help: build with {BACKEND_ENV}=cargo"
-            );
+            bail!("{NO_DOC}\nhelp: build with {BACKEND_ENV}=cargo");
         }
         let id = runner.files().metadata(unit).unit_id();
         let name: String = format!("{}-{}-{id}", unit.pkg.name(), unit.target.name())
@@ -1248,9 +1252,10 @@ impl<'a> Rewriter<'a> {
                     }
                     // A `.rmeta` comes from the metadata-only action, if
                     // the library has one; anything else from the full one.
-                    let file = after
-                        .strip_prefix('/')
-                        .and_then(|f| f.split([',', ':', '/']).next());
+                    let file = after.strip_prefix(std::path::is_separator).and_then(|f| {
+                        f.split(|c| matches!(c, ',' | ':') || std::path::is_separator(c))
+                            .next()
+                    });
                     let meta = file.filter(|f| f.ends_with(".rmeta") && dir.inside.is_none());
                     let meta = meta.and_then(|_| self.metas.get(dir.unit));
                     let unit = meta.map_or(dir.unit, String::as_str);
@@ -1327,8 +1332,24 @@ fn common_prefix<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'a str {
 }
 
 /// Whether a matched directory ends here rather than being a prefix of a longer name.
+/// A separator is `/`, and on Windows `\\` too, as cargo's paths use there.
 fn at_path_end(after: &str) -> bool {
-    after.is_empty() || after.starts_with(['/', ':'])
+    after.is_empty() || after.starts_with(|c| c == ':' || std::path::is_separator(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at_path_end;
+
+    #[test]
+    fn a_directory_ends_at_a_separator() {
+        assert!(at_path_end(""));
+        assert!(at_path_end("/libfoo.rmeta"));
+        assert!(at_path_end(":rest"));
+        assert!(!at_path_end("-other/libfoo.rmeta"));
+        // Windows: cargo's paths there use `\\`.
+        assert_eq!(at_path_end("\\libfoo.rmeta"), cfg!(windows));
+    }
 }
 
 /// Where the cache is and how to reach it.

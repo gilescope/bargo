@@ -1808,3 +1808,21 @@ fn plus_toolchain_is_handed_to_rustup() {
         .with_stderr_does_not_contain("[..]no such command[..]")
         .run();
 }
+
+/// The buck2 backend does not build documentation yet: by default `doc`
+/// goes to cargo's job queue, as a drop-in must; asked for, buck2 refuses.
+#[cargo_test]
+fn doc_falls_back_to_the_job_queue_unless_buck_is_asked_for() {
+    require_buck!();
+    let p = workspace("foo", "14").build();
+    p.cargo("doc --no-deps")
+        .env_remove("BARGO_BACKEND")
+        .with_stderr_contains("[WARNING] the buck2 backend does not build documentation yet; [..]")
+        .run();
+    assert!(p.root().join("target/doc/util/index.html").is_file());
+    p.cargo("doc --no-deps")
+        .env("BARGO_BACKEND", "buck")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] the buck2 backend does not build documentation yet")
+        .run();
+}
