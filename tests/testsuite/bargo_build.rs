@@ -331,3 +331,38 @@ fn plaintext_cache_on_another_host_is_refused() {
         .with_stderr_contains("[..]without TLS[..]")
         .run();
 }
+
+#[cargo_test]
+fn bargo_lock_is_not_an_input_of_the_root_package() {
+    require_buck!();
+    let package = |name: &str| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "rootpkg"
+                    version = "0.1.0"
+                    edition = "2024"
+                "#,
+            )
+            .file("src/main.rs", r#"fn main() { println!("rootpkg 7141"); }"#)
+            // Something to learn, so that a `Bargo.lock` is written.
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo::rerun-if-env-changed=ROOTPKG_7141"); }"#,
+            )
+    };
+    // The first checkout builds before its `Bargo.lock` exists.
+    let a = package("a").build();
+    buck(&a, "build").run();
+    let lock = a.read_file("Bargo.lock");
+
+    // The second has one from the start, as a clone of a repository does.
+    let b = package("b").file("Bargo.lock", &lock).build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
+        .run();
+}

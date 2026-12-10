@@ -65,7 +65,8 @@ bargo_unit = rule(
 )
 
 # Generated files must not count as a package's sources.
-_GENERATED = [".bargo/**", ".buckconfig", "BARGO", "buck-out/**"]
+# `Bargo.lock` is bargo's own record: what it holds is already in the commands.
+_GENERATED = [".bargo/**", ".buckconfig", "BARGO", "Bargo.lock", "buck-out/**"]
 
 def bargo_units(graph):
     for unit in graph["units"]:
