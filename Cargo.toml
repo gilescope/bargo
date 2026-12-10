@@ -90,6 +90,7 @@ rand = "0.10.1"
 reflink-copy = "0.1.30"
 regex = "1.12.3"
 rusqlite = { version = "0.42.0", features = ["bundled"] }
+rustix = { version = "1.1.4", default-features = false, features = ["std"] }
 rustc-hash = "2.1.2"
 rustc-stable-hash = "0.1.2"
 rustfix = { version = "0.9.8", path = "crates/rustfix" }
@@ -242,6 +243,7 @@ winnow.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cargo-credential-libsecret.workspace = true

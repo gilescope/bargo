@@ -91,6 +91,25 @@ impl Token {
             byte: byte[0],
         }))
     }
+
+    /// `CARGO_MAKEFLAGS` naming the jobserver as a descriptor the action's
+    /// children inherit, as cargo's does: GNU make before 4.4 stops on the
+    /// `fifo:<path>` form.
+    #[cfg(unix)]
+    fn makeflags(&self) -> CargoResult<String> {
+        use std::os::fd::AsRawFd as _;
+        rustix::io::fcntl_setfd(&self.pipe, rustix::io::FdFlags::empty())
+            .context("failed to let the jobserver be inherited")?;
+        let fd = self.pipe.as_raw_fd();
+        Ok(format!(
+            "-j --jobserver-fds={fd},{fd} --jobserver-auth={fd},{fd}"
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn makeflags(&self) -> CargoResult<String> {
+        unreachable!("no jobserver token off unix")
+    }
 }
 
 impl Drop for Token {
@@ -451,12 +470,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let jobserver = Path::new(root).join(JOBSERVER);
     let token = Token::take(&jobserver)?;
     let running = now();
-    if token.is_some() {
-        // Not in the action's command: the path names this checkout.
-        let pipe = jobserver.display();
-        let flags = format!("-j --jobserver-fds=fifo:{pipe} --jobserver-auth=fifo:{pipe}");
+    if let Some(token) = &token {
+        // Not in the action's command: set as the action runs.
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
-        env.push(("CARGO_MAKEFLAGS".to_owned(), flags));
+        env.push(("CARGO_MAKEFLAGS".to_owned(), token.makeflags()?));
     }
     if script {
         // A script that runs `$CARGO` builds on the job queue: as a buck2

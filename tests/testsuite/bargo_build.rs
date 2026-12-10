@@ -759,12 +759,20 @@ fn build_script_shares_the_build_jobserver() {
             fn main() {{
                 // {nonce}
                 let flags = std::env::var("CARGO_MAKEFLAGS").expect("no jobserver");
-                let fifo = flags
+                // Inherited descriptors, as cargo gives: GNU make before 4.4
+                // stops on the `fifo:<path>` form.
+                let auth = flags
                     .split_whitespace()
-                    .find_map(|f| f.strip_prefix("--jobserver-auth=fifo:"))
-                    .expect("not a named-pipe jobserver");
+                    .find_map(|f| f.strip_prefix("--jobserver-auth="))
+                    .expect("no --jobserver-auth");
+                let (read, _) = auth.split_once(',').expect("not descriptors");
+                let read: u32 = read.parse().expect("not descriptors");
                 // A token can be taken and given back.
-                let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(fifo).unwrap();
+                let mut pipe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/dev/fd/{{read}}"))
+                    .unwrap();
                 let mut token = [0u8];
                 pipe.read_exact(&mut token).unwrap();
                 pipe.write_all(&token).unwrap();
