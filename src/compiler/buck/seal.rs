@@ -54,10 +54,24 @@ const SYSTEM_LINKS: &[&str] = &["/var", "/etc"];
 /// Not part of the system: whatever was installed there is somebody's choice.
 const NOT_SYSTEM: &str = "/usr/local";
 
+/// cargo's own bookkeeping, which a script running `$CARGO` reads and which
+/// changes with every run: never what its result depends on.
+pub(super) const CARGO_CACHES: &[&str] = &[
+    ".rustc_info.json",
+    ".global-cache",
+    ".package-cache",
+    ".package-cache-mutate",
+];
+
 /// Whether `path` is one every script may look at unrecorded: the system,
-/// something under one of `given`, or a directory above one.
+/// something under one of `given`, a directory above one, or one of
+/// [`CARGO_CACHES`].
 pub(super) fn given(path: &str, given: &[String]) -> bool {
     let path = Path::new(path);
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(|name| CARGO_CACHES.contains(&name)) {
+        return true;
+    }
     let mut system = SYSTEM.iter().chain(SYSTEM_LINKS);
     let system = system.any(|dir| path.starts_with(dir)) && !path.starts_with(NOT_SYSTEM);
     // A directory above a given one is only passed through on the way to it.

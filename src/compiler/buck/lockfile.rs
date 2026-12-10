@@ -59,6 +59,10 @@ struct Contents {
     packages: Vec<Package>,
 }
 
+/// The repository's directory, relative to the workspace root. A read of it
+/// stands for the commit checked out: see `git_head` in the parent module.
+pub(super) const GIT_DIR: &str = ".git";
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Package {
     name: String,
@@ -123,6 +127,15 @@ impl BargoLock {
     /// absolute one is this machine's business.
     pub(super) fn learn_reads(&mut self, id: PackageId, paths: BTreeSet<String>) -> Vec<String> {
         let mut new = Vec::new();
+        // Whatever a script read in the repository, what it learned is the
+        // commit: the files git reads differ between clones of one commit.
+        let paths: BTreeSet<String> = paths
+            .into_iter()
+            .map(|path| match path.strip_prefix(GIT_DIR) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => GIT_DIR.to_owned(),
+                _ => path,
+            })
+            .collect();
         for path in paths {
             if self.reads(id).any(|known| known == path) {
                 continue;

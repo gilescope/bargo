@@ -1549,3 +1549,94 @@ fn script_output_naming_its_checkout_is_used_from_another() {
         .with_stdout_data("from the script second")
         .run();
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        // Not the machine's own hooks and signing.
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[cargo_test]
+fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // As substrate's scripts do: stamp the commit, and ask cargo about the
+    // workspace. A clone at the same commit must get the same result.
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let run = |program: &str, args: &[&str]| {{
+                    let out = std::process::Command::new(program).args(args).output().unwrap();
+                    assert!(out.status.success(), "{{program}} {{args:?}}");
+                    String::from_utf8(out.stdout).unwrap()
+                }};
+                let commit = run("git", &["rev-parse", "--short", "HEAD"]);
+                let cargo = std::env::var("CARGO").unwrap();
+                run(&cargo, &["metadata", "--format-version", "1", "--no-deps", "--offline"]);
+                println!("cargo::rustc-env=COMMIT={{}}", commit.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    // In a member: the repository around it is outside its package.
+    let a = project()
+        .at("a")
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["stamped"]
+            "#,
+        )
+        .file(
+            "stamped/Cargo.toml",
+            r#"
+                [package]
+                name = "stamped"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            ".gitignore",
+            "/target\n/buck-out\n/.bargo\n/.bargo.buck\n/.buckconfig\n",
+        )
+        .file("stamped/build.rs", &script)
+        .file(
+            "stamped/src/main.rs",
+            r#"fn main() { print!("{}", env!("COMMIT").len()); }"#,
+        )
+        .build();
+    git(&a.root(), &["init", "-q"]);
+    git(&a.root(), &["add", "."]);
+    git(&a.root(), &["commit", "-q", "-m", "first"]);
+    buck(&a, "build").run();
+    // What the build learned about the workspace, committed as a project would.
+    git(&a.root(), &["add", "Bargo.lock"]);
+    git(&a.root(), &["commit", "-q", "-m", "learned"]);
+    buck(&a, "build").run();
+
+    let b = paths::root().join("b");
+    git(&paths::root(), &["clone", "-q", "a", "b"]);
+    let b = Project::from_template(&b);
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script[..]")
+        .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("stamped")).with_stdout_data("7").run();
+}

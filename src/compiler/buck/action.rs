@@ -233,6 +233,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
         let tmp = std::env::var_os("TMPDIR").and_then(|tmp| tmp.into_string().ok());
         given.extend(tmp);
+        // A listed repository stands for its commit: what is under it, git's
+        // to read as it likes, is covered.
+        let git = format!("{root}/{}", super::lockfile::GIT_DIR);
+        if reads.contains(&git) {
+            given.push(git);
+        }
 
         let path = var("PATH").map(|path| std::env::split_paths(path).collect::<Vec<_>>());
         let witness = format!("{root}/{}", seal::WITNESS_LIB);

@@ -37,6 +37,7 @@ use std::net::ToSocketAddrs as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -519,6 +520,27 @@ fn identity(path: &Path) -> CargoResult<String> {
     Ok(hash.finish_hex())
 }
 
+/// The commit checked out in the repository at `root`, which is what a
+/// script that read the repository learned. A clone of the same commit reads
+/// other files, packed otherwise. Uncommitted changes are not seen, as in
+/// the version stamps such scripts make.
+fn git_head(root: &Path) -> String {
+    static HEAD: OnceLock<String> = OnceLock::new();
+    HEAD.get_or_init(|| {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                format!("commit-{}", String::from_utf8_lossy(&out.stdout).trim())
+            }
+            _ => "absent".to_owned(),
+        }
+    })
+    .clone()
+}
+
 fn buck2_version() -> String {
     let output = Command::new("buck2").arg("--version").output();
     let version = output.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
@@ -769,7 +791,16 @@ fn export(
         let sealed = script && cfg!(target_os = "macos") && seal != "off";
         let mut reads = Vec::new();
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
-            let at = identity(&runner.bcx.ws.root().join(path))?;
+            let name = Path::new(path).file_name().and_then(|name| name.to_str());
+            // Recorded before they were given.
+            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name)) {
+                continue;
+            }
+            let at = if path == lockfile::GIT_DIR {
+                git_head(runner.bcx.ws.root())
+            } else {
+                identity(&runner.bcx.ws.root().join(path))?
+            };
             let path = if Path::new(path).is_absolute() {
                 path.to_owned()
             } else {
