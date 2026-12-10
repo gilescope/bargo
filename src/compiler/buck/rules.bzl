@@ -20,8 +20,12 @@ def _resolve(parts, out, deps):
 
 def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     out = ctx.actions.declare_output("out", dir = True)
+    # What the tool wrote to stderr. A separate output, so that asking for
+    # it does not download `out` when the action is a cache hit.
+    stderr = ctx.actions.declare_output("stderr")
     deps = ctx.attrs.deps
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
+    cmd.add("--stderr", stderr.as_output())
     if ctx.attrs.script:
         cmd.add("--script")
     if ctx.attrs.cwd != None:
@@ -38,7 +42,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         identifier = ctx.attrs.name,
         allow_cache_upload = True,
     )
-    return [DefaultInfo(default_output = out), UnitInfo(out = out)]
+    return [
+        DefaultInfo(default_output = out, sub_targets = {"stderr": [DefaultInfo(default_output = stderr)]}),
+        UnitInfo(out = out),
+    ]
 
 _PART = attrs.one_of(attrs.string(), attrs.int())
 

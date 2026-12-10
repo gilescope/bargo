@@ -127,12 +127,27 @@ fn second_checkout_hits_cache() {
     buck(&a, "build -v").run();
 
     let b = workspace("b", "4242").build();
-    buck(&b, "build -v")
+    // Only `app` is asked for, so `util` is an intermediate: a whole-workspace
+    // build would rightly fetch its library into `target/debug`.
+    buck(&b, "build -v -p app")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("app"))
         .with_stdout_data("answer 4242\n")
         .run();
+
+    // On a full hit only the binary is wanted: the library it was linked
+    // from stays in the cache instead of being downloaded.
+    let fetched = walkdir::WalkDir::new(b.root().join("target/buck_out"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect::<Vec<_>>();
+    assert!(
+        fetched.is_empty(),
+        "intermediate outputs were downloaded: {fetched:?}"
+    );
 }
 
 #[cargo_test]

@@ -24,15 +24,10 @@ pub const SUBCOMMAND: &str = "__bargo-action";
 /// in the build-script output the wrapper saves.
 pub(super) const ROOT: &str = "@BARGO_ROOT@";
 
-/// rustc's JSON diagnostics for a unit, kept in its output directory so a
-/// cache hit can replay warnings.
-pub(super) const DIAGNOSTICS: &str = "bargo-diagnostics.jsonl";
-
 /// What a build script printed, with the checkout's path replaced by [`ROOT`].
 pub(super) const SCRIPT_STDOUT: &str = "output";
 /// A build script's `OUT_DIR`, inside its unit's output directory.
 pub(super) const SCRIPT_OUT_DIR: &str = "out";
-const SCRIPT_STDERR: &str = "stderr";
 
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
@@ -49,6 +44,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let expand = |s: &str| s.replace(ROOT, root);
 
     let mut out = None;
+    let mut stderr = None;
     let mut cwd = None;
     let mut script = false;
     let mut env = Vec::new();
@@ -56,6 +52,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     loop {
         match args.next().map(String::as_str) {
             Some("--out") => out = args.next().map(PathBuf::from),
+            Some("--stderr") => stderr = args.next().map(PathBuf::from),
             Some("--cwd") => cwd = args.next().map(|dir| expand(dir)),
             Some("--script") => script = true,
             Some("--env") => {
@@ -68,6 +65,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     let out = out.context("--out is required")?;
+    // Saved as an output of its own, so a cache hit can replay warnings.
+    let stderr = stderr.context("--stderr is required")?;
     let program = expand(args.next().context("no program after `--`")?);
 
     // buck2 creates the parent of a directory output, not the directory.
@@ -101,17 +100,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         // The script saw absolute paths; what is saved must not name the checkout.
         let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
-        write(&out.join(SCRIPT_STDERR), &output.stderr)?;
         std::io::stderr().write_all(&output.stderr)?;
     } else {
-        report(&out, &output.stderr)?;
+        show_diagnostics(&output.stderr)?;
     }
+    write(&stderr, &output.stderr)?;
     Ok(output.status.code().unwrap_or(1))
 }
 
-/// Saves rustc's stderr for replay and shows the human-readable part.
-fn report(out: &Path, stderr: &[u8]) -> CargoResult<()> {
-    write(&out.join(DIAGNOSTICS), stderr)?;
+/// Shows the human-readable part of rustc's JSON diagnostics.
+fn show_diagnostics(stderr: &[u8]) -> CargoResult<()> {
     let mut err = std::io::stderr().lock();
     for line in String::from_utf8_lossy(stderr).lines() {
         match rendered(line) {

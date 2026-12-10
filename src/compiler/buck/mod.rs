@@ -118,8 +118,9 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         .filter(|(_, unit)| unit.mode.is_run_custom_build() && script_known(runner, unit))
         .map(|(name, _)| name.as_str())
         .collect();
-    // Each built unit's output directory.
-    let mut built: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    let mut built: BTreeSet<&str> = BTreeSet::new();
+    // Output directories of the root units, which are all that is fetched in full.
+    let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
 
@@ -128,19 +129,39 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         let ready: Vec<&str> = known
             .iter()
             .copied()
-            .filter(|n| !built.contains_key(n))
+            .filter(|n| !built.contains(n))
             .collect();
         if ready.is_empty() {
             break;
         }
         let graph = export(runner, &units, &known, &overridden, &lock)?;
         write_project(runner, root, &cache, &graph)?;
-        let outputs = run_buck2(runner, root, &ready)?;
+        // Only scripts and root units are fetched in full. For the rest the
+        // saved stderr is enough, so on a cache hit their libraries stay in
+        // the cache unless an action that runs here needs them.
+        let full = |name: &str| {
+            let unit = units[name];
+            unit.mode.is_run_custom_build() || runner.bcx.roots.contains(unit)
+        };
+        let outputs = run_buck2(runner, root, &ready, full)?;
 
         for name in ready {
             let unit = units[name];
-            let out = outputs
+            let output = outputs
                 .get(name)
+                .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
+            if let Some(stderr) = &output.stderr
+                && !unit.mode.is_run_custom_build()
+            {
+                replay_diagnostics(gctx, &root.join(stderr))?;
+            }
+            if !full(name) {
+                built.insert(name);
+                continue;
+            }
+            let out = output
+                .out
+                .as_ref()
                 .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
             if unit.mode.is_run_custom_build() {
                 let generated = format!("{}/{out}/{}", action::ROOT, action::SCRIPT_OUT_DIR);
@@ -161,16 +182,16 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
                 custom_build::record_script_output(runner, unit, output);
                 link_out_dir(runner, unit, &root.join(out).join(action::SCRIPT_OUT_DIR))?;
             } else {
-                replay_diagnostics(gctx, &root.join(out))?;
+                root_outputs.insert(name, root.join(out));
             }
-            built.insert(name, root.join(out));
+            built.insert(name);
         }
     }
 
     let stuck: Vec<&str> = units
         .keys()
         .map(String::as_str)
-        .filter(|n| !built.contains_key(n) && !overridden.contains(n))
+        .filter(|n| !built.contains(n) && !overridden.contains(n))
         .collect();
     if !stuck.is_empty() {
         bail!(
@@ -181,7 +202,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     lock.save(gctx.locked_flag(), &buck2_version())?;
     for (name, unit) in &units {
         if runner.bcx.roots.contains(unit) {
-            uplift(runner, unit, &built[name.as_str()])?;
+            uplift(runner, unit, &root_outputs[name.as_str()])?;
         }
     }
     finished(runner);
@@ -194,7 +215,8 @@ fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
     targets: &[&str],
-) -> CargoResult<BTreeMap<String, String>> {
+    full: impl Fn(&str) -> bool,
+) -> CargoResult<BTreeMap<String, Outputs>> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
     let mut buck2 = Command::new("buck2");
@@ -208,7 +230,13 @@ fn run_buck2(
         .arg("--build-report")
         .arg(&report)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
-        .args(targets.iter().map(|name| format!("root//:{name}")))
+        .args(targets.iter().map(|name| format!("root//:{name}[stderr]")))
+        .args(
+            targets
+                .iter()
+                .filter(|name| full(name))
+                .map(|name| format!("root//:{name}")),
+        )
         .current_dir(root);
     let output = buck2
         .output()
@@ -266,7 +294,7 @@ fn known_units<'a>(
     runner: &BuildRunner<'_, '_>,
     units: &'a BTreeMap<String, &Unit>,
     overridden: &BTreeSet<&str>,
-    built: &BTreeMap<&str, PathBuf>,
+    built: &BTreeSet<&str>,
 ) -> BTreeSet<&'a str> {
     let names: BTreeMap<&Unit, &str> = units.iter().map(|(n, u)| (*u, n.as_str())).collect();
     let mut known: BTreeSet<&str> = BTreeSet::new();
@@ -274,7 +302,7 @@ fn known_units<'a>(
         units
             .keys()
             .map(String::as_str)
-            .filter(|n| built.contains_key(n)),
+            .filter(|n| built.contains(n)),
     );
     loop {
         let before = known.len();
@@ -800,10 +828,15 @@ fn write_project(
 /// link, which is the same in every checkout.
 fn link_buck_out(root: &Path, target_dir: &Path) -> CargoResult<()> {
     let real = target_dir.join("buck_out");
-    // Also after `cargo clean`, which leaves the link dangling.
-    paths::create_dir_all(&real)?;
     let link = root.join("buck-out");
-    if link.symlink_metadata().is_ok() {
+    let linked = link.symlink_metadata().is_ok();
+    if linked && !real.exists() {
+        // `cargo clean` removed the output from under a buck2 daemon, which
+        // then refuses to build: its working directory is gone.
+        let _ = Command::new("buck2").arg("kill").current_dir(root).output();
+    }
+    paths::create_dir_all(&real)?;
+    if linked {
         // Ours already, or a directory from before this was a link.
         return Ok(());
     }
@@ -818,9 +851,17 @@ fn link_buck_out(root: &Path, target_dir: &Path) -> CargoResult<()> {
     })
 }
 
-/// Maps each unit name to its output directory, relative to the workspace
-/// root, from buck2's build report.
-fn read_report(report: &Path) -> CargoResult<BTreeMap<String, String>> {
+/// What buck2 built for a unit, as paths relative to the workspace root.
+#[derive(Default)]
+struct Outputs {
+    /// The output directory, if it was asked for.
+    out: Option<String>,
+    /// What the tool wrote to stderr.
+    stderr: Option<String>,
+}
+
+/// Maps each unit name to its outputs, from buck2's build report.
+fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     let text = paths::read(report)?;
     let report: Value = serde_json::from_str(&text)
         .with_context(|| format!("failed to parse `{}`", report.display()))?;
@@ -830,16 +871,21 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, String>> {
         .context("build report has no `results`")?;
     for (target, result) in results {
         let name = target.rsplit(':').next().unwrap_or(target);
-        if let Some(out) = result["outputs"]["DEFAULT"][0].as_str() {
-            outputs.insert(name.to_owned(), out.to_owned());
-        }
+        let path = |key: &str| result["outputs"][key][0].as_str().map(str::to_owned);
+        outputs.insert(
+            name.to_owned(),
+            Outputs {
+                out: path("DEFAULT"),
+                stderr: path("stderr"),
+            },
+        );
     }
     Ok(outputs)
 }
 
 /// Shows the warnings a unit's compilation produced, including on a cache hit.
-fn replay_diagnostics(gctx: &GlobalContext, out: &Path) -> CargoResult<()> {
-    let Ok(diagnostics) = std::fs::read_to_string(out.join(action::DIAGNOSTICS)) else {
+fn replay_diagnostics(gctx: &GlobalContext, stderr: &Path) -> CargoResult<()> {
+    let Ok(diagnostics) = std::fs::read_to_string(stderr) else {
         return Ok(());
     };
     for line in diagnostics.lines() {
