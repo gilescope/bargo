@@ -61,7 +61,8 @@ jobs:
   bargo:
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest, windows-11-arm]
+        # No macos-15 while its runners queue: macOS jobs build bargo themselves.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
     name: Build bargo ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     steps:
