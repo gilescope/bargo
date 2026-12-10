@@ -368,7 +368,7 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
     // The second has one from the start, as a clone of a repository does.
     let b = package("b").file("Bargo.lock", &lock).build();
     buck(&b, "build -v")
-        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        // Compile the script, run it, compile the binary: all from the cache.
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
 }
@@ -606,4 +606,147 @@ fn check_for_a_missing_file_is_recorded_and_keyed() {
     std::fs::write(&outside, "").unwrap();
     buck(&p, "build").run();
     p.process(p.bin("peeks")).with_stdout_data("true\n").run();
+}
+
+#[cargo_test]
+fn build_scripts_do_not_split_the_build_into_rounds() {
+    require_buck!();
+    // Three layers of build scripts: `base`'s output reaches `mid`'s script
+    // as metadata, and every script's output changes its crate's flags.
+    let script = |name: &str, extra: &str| {
+        format!(
+            r#"
+                fn main() {{
+                    // {nonce}
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    println!("cargo::rustc-link-search=native={{out}}");
+                    println!("cargo::rustc-check-cfg=cfg({name}_ok)");
+                    println!("cargo::rustc-cfg={name}_ok");
+                    println!("cargo::rustc-env={upper}_SAYS=from {name}");
+                    println!("cargo::metadata=flavour={name}");
+                    {extra}
+                }}
+            "#,
+            nonce = nonce(),
+            upper = name.to_uppercase(),
+        )
+    };
+    let lib = |name: &str| {
+        format!(
+            r#"
+                #[cfg({name}_ok)]
+                pub fn says() -> &'static str {{ env!("{upper}_SAYS") }}
+            "#,
+            upper = name.to_uppercase(),
+        )
+    };
+    let manifest = |name: &str, dep: Option<&str>| {
+        let deps = dep.map_or(String::new(), |d| format!("{d} = {{ path = \"../{d}\" }}"));
+        format!(
+            r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2024"
+                links = "{name}"
+
+                [dependencies]
+                {deps}
+            "#
+        )
+    };
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file("base/Cargo.toml", &manifest("base", None))
+        .file("base/build.rs", &script("base", ""))
+        .file("base/src/lib.rs", &lib("base"))
+        .file("mid/Cargo.toml", &manifest("mid", Some("base")))
+        .file(
+            "mid/build.rs",
+            &script(
+                "mid",
+                r#"assert_eq!(std::env::var("DEP_BASE_FLAVOUR").unwrap(), "base");"#,
+            ),
+        )
+        .file(
+            "mid/src/lib.rs",
+            &(lib("mid") + "pub fn chain() -> String { format!(\"{} {}\", base::says(), says()) }"),
+        )
+        .file("app/Cargo.toml", &manifest("app", Some("mid")))
+        .file("app/build.rs", &script("app", ""))
+        .file(
+            "app/src/main.rs",
+            r#"
+                #[cfg(app_ok)]
+                fn main() { println!("{}, {}", mid::chain(), env!("APP_SAYS")); }
+            "#,
+        )
+        .build();
+
+    // One buck2 invocation: what a script prints is applied inside the
+    // action that needs it, not by bargo between rounds.
+    let output = buck(&p, "build -v").run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let invocations = stderr.matches("Build ID:").count();
+    assert_eq!(invocations, 1, "buck2 ran {invocations} times:\n{stderr}");
+    p.process(p.bin("app"))
+        .with_stdout_data("from base from mid, from app\n")
+        .run();
+}
+
+#[cargo_test]
+fn build_script_shares_the_build_jobserver() {
+    require_buck!();
+    if cfg!(windows) {
+        eprintln!("skipping buck2 backend test: the jobserver is a named pipe on unix only");
+        return;
+    }
+    // Without one, a script compiling C starts a compiler per core while
+    // buck2 runs an action per core.
+    let script = format!(
+        r#"
+            use std::io::{{Read, Write}};
+            fn main() {{
+                // {nonce}
+                let flags = std::env::var("CARGO_MAKEFLAGS").expect("no jobserver");
+                let fifo = flags
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("--jobserver-auth=fifo:"))
+                    .expect("not a named-pipe jobserver");
+                // A token can be taken and given back.
+                let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(fifo).unwrap();
+                let mut token = [0u8];
+                pipe.read_exact(&mut token).unwrap();
+                pipe.write_all(&token).unwrap();
+                println!("cargo::rustc-env=SHARED=yes");
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "shares"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("SHARED")); }"#,
+        )
+        .build();
+
+    buck(&p, "build -j 2").run();
+    p.process(p.bin("shares")).with_stdout_data("yes\n").run();
 }

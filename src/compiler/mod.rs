@@ -598,8 +598,7 @@ fn add_native_deps(
     current_id: PackageId,
     mode: CompileMode,
 ) -> CargoResult<()> {
-    let mut library_paths = vec![];
-
+    let mut to_link = Vec::new();
     for key in build_scripts.to_link.iter() {
         let output = build_script_outputs.get(key.1).ok_or_else(|| {
             internal(format!(
@@ -607,6 +606,23 @@ fn add_native_deps(
                 key.0, key.1
             ))
         })?;
+        to_link.push((output, key.0 == current_id));
+    }
+    let consumer = custom_build::LinkConsumer::new(target, mode);
+    apply_native_deps(rustc, &to_link, pass_l_flag, &consumer);
+    Ok(())
+}
+
+/// The core of [`add_native_deps`], free of the build context: the script
+/// outputs to link, in order, each with whether it is the current package's.
+pub(crate) fn apply_native_deps(
+    rustc: &mut ProcessBuilder,
+    to_link: &[(&BuildOutput, bool)],
+    pass_l_flag: bool,
+    consumer: &custom_build::LinkConsumer,
+) {
+    let mut library_paths = vec![];
+    for (output, _) in to_link {
         library_paths.extend(output.library_paths.iter());
     }
 
@@ -624,19 +640,10 @@ fn add_native_deps(
         rustc.arg("-L").arg(path.as_ref());
     }
 
-    for key in build_scripts.to_link.iter() {
-        let output = build_script_outputs.get(key.1).ok_or_else(|| {
-            internal(format!(
-                "couldn't find build script output for {}/{}",
-                key.0, key.1
-            ))
-        })?;
-
-        if key.0 == current_id {
-            if pass_l_flag {
-                for name in output.library_links.iter() {
-                    rustc.arg("-l").arg(name);
-                }
+    for (output, current) in to_link {
+        if *current && pass_l_flag {
+            for name in output.library_links.iter() {
+                rustc.arg("-l").arg(name);
             }
         }
 
@@ -646,13 +653,11 @@ fn add_native_deps(
             // clause should have been kept in the `if` block above. For
             // now, continue allowing it for cdylib only.
             // See https://github.com/rust-lang/cargo/issues/9562
-            if lt.applies_to(target, mode) && (key.0 == current_id || *lt == LinkArgTarget::Cdylib)
-            {
+            if lt.applies(consumer) && (*current || *lt == LinkArgTarget::Cdylib) {
                 rustc.arg("-C").arg(format!("link-arg={}", arg));
             }
         }
     }
-    Ok(())
 }
 
 fn verbose_if_simple_exit_code(err: Error) -> Error {
@@ -806,13 +811,27 @@ fn add_plugin_deps(
     build_scripts: &BuildScripts,
     root_output: &Path,
 ) -> CargoResult<()> {
-    let var = paths::dylib_path_envvar();
-    let search_path = rustc.get_env(var).unwrap_or_default();
-    let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
+    let mut outputs = Vec::new();
     for (pkg_id, metadata) in &build_scripts.plugins {
         let output = build_script_outputs
             .get(*metadata)
             .ok_or_else(|| internal(format!("couldn't find libs for plugin dep {}", pkg_id)))?;
+        outputs.push(output);
+    }
+    apply_plugin_deps(rustc, outputs.into_iter(), root_output)
+}
+
+/// The core of [`add_plugin_deps`]: the outputs of the build scripts of
+/// host-only dependencies.
+pub(crate) fn apply_plugin_deps<'a>(
+    rustc: &mut ProcessBuilder,
+    outputs: impl Iterator<Item = &'a BuildOutput>,
+    root_output: &Path,
+) -> CargoResult<()> {
+    let var = paths::dylib_path_envvar();
+    let search_path = rustc.get_env(var).unwrap_or_default();
+    let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
+    for output in outputs {
         search_path.append(&mut filter_dynamic_search_path(
             output.library_paths.iter().map(AsRef::as_ref),
             root_output,
@@ -1785,22 +1804,30 @@ fn add_custom_flags(
     metadata_vec: Option<Vec<UnitHash>>,
 ) -> CargoResult<()> {
     if let Some(metadata_vec) = metadata_vec {
-        for metadata in metadata_vec {
-            if let Some(output) = build_script_outputs.get(metadata) {
-                for cfg in output.cfgs.iter() {
-                    cmd.arg("--cfg").arg(cfg);
-                }
-                for check_cfg in &output.check_cfgs {
-                    cmd.arg("--check-cfg").arg(check_cfg);
-                }
-                for (name, value) in output.env.iter() {
-                    cmd.env(name, value);
-                }
-            }
-        }
+        let outputs = metadata_vec.into_iter();
+        let outputs = outputs.filter_map(|metadata| build_script_outputs.get(metadata));
+        apply_custom_flags(cmd, outputs);
     }
 
     Ok(())
+}
+
+/// The core of [`add_custom_flags`]: the outputs of the package's own build scripts.
+pub(crate) fn apply_custom_flags<'a>(
+    cmd: &mut ProcessBuilder,
+    outputs: impl Iterator<Item = &'a BuildOutput>,
+) {
+    for output in outputs {
+        for cfg in output.cfgs.iter() {
+            cmd.arg("--cfg").arg(cfg);
+        }
+        for check_cfg in &output.check_cfgs {
+            cmd.arg("--check-cfg").arg(check_cfg);
+        }
+        for (name, value) in output.env.iter() {
+            cmd.env(name, value);
+        }
+    }
 }
 
 /// Generate a list of `-L` arguments

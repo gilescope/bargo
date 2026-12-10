@@ -47,6 +47,8 @@ use cargo_util::collections::HashMap;
 use cargo_util::collections::HashSet;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::RustVersion;
+use serde::Deserialize;
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
@@ -265,15 +267,74 @@ pub enum LinkArgTarget {
 impl LinkArgTarget {
     /// Checks if this link type applies to a given [`Target`].
     pub fn applies_to(&self, target: &Target, mode: CompileMode) -> bool {
-        let is_test = mode.is_any_test();
+        self.applies(&LinkConsumer::new(target, mode))
+    }
+
+    /// Checks if this link type applies to what `consumer` describes.
+    pub fn applies(&self, consumer: &LinkConsumer) -> bool {
         match self {
             LinkArgTarget::All => true,
-            LinkArgTarget::Cdylib => !is_test && target.is_cdylib(),
-            LinkArgTarget::Bin => target.is_bin(),
-            LinkArgTarget::SingleBin(name) => target.is_bin() && target.name() == name,
-            LinkArgTarget::Test => target.is_test(),
-            LinkArgTarget::Bench => target.is_bench(),
-            LinkArgTarget::Example => target.is_exe_example(),
+            LinkArgTarget::Cdylib => !consumer.test_mode && consumer.cdylib,
+            LinkArgTarget::Bin => consumer.bin.is_some(),
+            LinkArgTarget::SingleBin(name) => consumer.bin.as_ref() == Some(name),
+            LinkArgTarget::Test => consumer.test,
+            LinkArgTarget::Bench => consumer.bench,
+            LinkArgTarget::Example => consumer.exe_example,
+        }
+    }
+}
+
+/// What [`LinkArgTarget::applies`] needs to know about the target being
+/// linked: enough to decide without a [`Target`], which the buck2 backend's
+/// actions do not have.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkConsumer {
+    pub test_mode: bool,
+    pub cdylib: bool,
+    /// The binary's name, if the target is one.
+    pub bin: Option<String>,
+    pub test: bool,
+    pub bench: bool,
+    pub exe_example: bool,
+}
+
+impl LinkConsumer {
+    pub fn new(target: &Target, mode: CompileMode) -> Self {
+        LinkConsumer {
+            test_mode: mode.is_any_test(),
+            cdylib: target.is_cdylib(),
+            bin: target.is_bin().then(|| target.name().to_owned()),
+            test: target.is_test(),
+            bench: target.is_bench(),
+            exe_example: target.is_exe_example(),
+        }
+    }
+}
+
+/// What [`BuildOutput::parse`] needs to know about a package's targets, to
+/// reject instructions for targets it does not have.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptTargets {
+    pub bins: Vec<String>,
+    pub cdylib: bool,
+    pub test: bool,
+    pub bench: bool,
+    pub example: bool,
+}
+
+impl From<&[Target]> for ScriptTargets {
+    fn from(targets: &[Target]) -> Self {
+        let any = |is: fn(&Target) -> bool| targets.iter().any(is);
+        ScriptTargets {
+            bins: targets
+                .iter()
+                .filter(|t| t.is_bin())
+                .map(|t| t.name().to_owned())
+                .collect(),
+            cdylib: any(Target::is_cdylib),
+            test: any(Target::is_test),
+            bench: any(Target::is_bench),
+            example: any(Target::is_example),
         }
     }
 }
@@ -446,44 +507,25 @@ pub(super) fn script_command(
     Ok(cmd)
 }
 
-/// Adds the `DEP_*` variables: the metadata printed by the build scripts of
-/// the packages `unit` depends on, all of which must already have run.
-pub(super) fn add_dep_metadata_env(
-    build_runner: &BuildRunner<'_, '_>,
-    unit: &Unit,
+/// Adds the `DEP_*` variables for a build script: each dependency's script
+/// output, with its package's `links` value and the name it is depended on by.
+pub fn apply_dep_metadata_env<'a>(
     cmd: &mut ProcessBuilder,
-) -> CargoResult<()> {
-    let any_build_script_metadata = build_runner
-        .bcx
-        .gctx
-        .cli_unstable()
-        .any_build_script_metadata;
-    let build_script_outputs = build_runner.build_script_outputs.lock().unwrap();
-    for dep in build_runner.unit_deps(unit) {
-        if !dep.unit.mode.is_run_custom_build() {
-            continue;
-        }
-        let dep_metadata = build_runner.get_run_build_script_metadata(&dep.unit);
-        let script_output = build_script_outputs.get(dep_metadata).ok_or_else(|| {
-            internal(format!(
-                "failed to locate build state for env vars: {}/{}",
-                dep.unit.pkg.package_id(),
-                dep_metadata
-            ))
-        })?;
-        let name = dep.dep_name.unwrap_or(dep.unit.pkg.name());
+    deps: impl Iterator<Item = (&'a BuildOutput, Option<&'a str>, &'a str)>,
+    any_build_script_metadata: bool,
+) {
+    for (script_output, links, name) in deps {
         for (key, value) in script_output.metadata.iter() {
-            if let Some(links) = dep.unit.pkg.manifest().links() {
+            if let Some(links) = links {
                 let var = format!("DEP_{}_{}", super::envify(links), super::envify(key));
                 cmd.env(&var, value);
             }
             if any_build_script_metadata {
-                let var = format!("CARGO_DEP_{}_{}", super::envify(&name), super::envify(key));
+                let var = format!("CARGO_DEP_{}_{}", super::envify(name), super::envify(key));
                 cmd.env(&var, value);
             }
         }
     }
-    Ok(())
 }
 
 /// Parses what a build script printed, as it was saved to `stdout`.
@@ -503,7 +545,7 @@ pub(super) fn parse_script_output(
         generated_out_dir,
         &build_runner.files().out_dir(unit),
         build_runner.bcx.gctx.nightly_features_allowed,
-        unit.pkg.targets(),
+        &ScriptTargets::from(unit.pkg.targets()),
         &unit.pkg.rust_version().cloned(),
     )
 }
@@ -607,7 +649,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     paths::create_dir_all(&run_files.root)?;
 
     let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
-    let targets: Vec<Target> = unit.pkg.targets().to_vec();
+    let targets = ScriptTargets::from(unit.pkg.targets());
     let msrv = unit.pkg.rust_version().cloned();
     // Need a separate copy for the fresh closure.
     let targets_fresh = targets.clone();
@@ -863,7 +905,7 @@ impl BuildOutput {
         script_out_dir_when_generated: &Path,
         script_out_dir: &Path,
         nightly_features_allowed: bool,
-        targets: &[Target],
+        targets: &ScriptTargets,
         msrv: &Option<RustVersion>,
     ) -> CargoResult<BuildOutput> {
         let contents = paths::read_bytes(path)?;
@@ -891,7 +933,7 @@ impl BuildOutput {
         script_out_dir_when_generated: &Path,
         script_out_dir: &Path,
         nightly_features_allowed: bool,
-        targets: &[Target],
+        targets: &ScriptTargets,
         msrv: &Option<RustVersion>,
     ) -> CargoResult<BuildOutput> {
         let mut library_paths = Vec::new();
@@ -1050,8 +1092,8 @@ impl BuildOutput {
 
             let syntax_prefix = if old_syntax { "cargo:" } else { "cargo::" };
             macro_rules! check_and_add_target {
-                ($target_kind: expr, $is_target_kind: expr, $link_type: expr) => {
-                    if !targets.iter().any(|target| $is_target_kind(target)) {
+                ($target_kind: expr, $has_target_kind: expr, $link_type: expr) => {
+                    if !$has_target_kind {
                         bail!(
                             "invalid instruction `{}{}` from {}\n\
                                 The package {} does not have a {} target.",
@@ -1082,7 +1124,7 @@ impl BuildOutput {
                     library_paths.push(LibraryPath::new(PathBuf::from(value), script_out_dir))
                 }
                 "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" => {
-                    if !targets.iter().any(|target| target.is_cdylib()) {
+                    if !targets.cdylib {
                         log_messages.push((
                             Severity::Warning,
                             format!(
@@ -1100,7 +1142,7 @@ impl BuildOutput {
                     linker_args.push((LinkArgTarget::Cdylib, value))
                 }
                 "rustc-link-arg-bins" => {
-                    check_and_add_target!("bin", Target::is_bin, LinkArgTarget::Bin);
+                    check_and_add_target!("bin", !targets.bins.is_empty(), LinkArgTarget::Bin);
                 }
                 "rustc-link-arg-bin" => {
                     let (bin_name, arg) = value.split_once('=').ok_or_else(|| {
@@ -1115,10 +1157,7 @@ impl BuildOutput {
                             key
                         )
                     })?;
-                    if !targets
-                        .iter()
-                        .any(|target| target.is_bin() && target.name() == bin_name)
-                    {
+                    if !targets.bins.iter().any(|name| name == bin_name) {
                         bail!(
                             "invalid instruction `{}{}` from {}\n\
                                 The package {} does not have a bin target with the name `{}`.",
@@ -1135,13 +1174,13 @@ impl BuildOutput {
                     ));
                 }
                 "rustc-link-arg-tests" => {
-                    check_and_add_target!("test", Target::is_test, LinkArgTarget::Test);
+                    check_and_add_target!("test", targets.test, LinkArgTarget::Test);
                 }
                 "rustc-link-arg-benches" => {
-                    check_and_add_target!("benchmark", Target::is_bench, LinkArgTarget::Bench);
+                    check_and_add_target!("benchmark", targets.bench, LinkArgTarget::Bench);
                 }
                 "rustc-link-arg-examples" => {
-                    check_and_add_target!("example", Target::is_example, LinkArgTarget::Example);
+                    check_and_add_target!("example", targets.example, LinkArgTarget::Example);
                 }
                 "rustc-link-arg" => {
                     linker_args.push((LinkArgTarget::All, value));
@@ -1486,7 +1525,7 @@ fn prev_build_output(
             &prev_script_out_dir,
             &script_out_dir,
             build_runner.bcx.gctx.nightly_features_allowed,
-            unit.pkg.targets(),
+            &ScriptTargets::from(unit.pkg.targets()),
             &unit.pkg.rust_version().cloned(),
         )
         .ok(),

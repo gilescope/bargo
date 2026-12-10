@@ -13,16 +13,19 @@
 //! The workspace root is the buck2 project root, because buck2 only hashes
 //! inputs that live inside its project.
 //!
-//! # Rounds
+//! # Build scripts
 //!
-//! What a build script prints decides the flags of the units that depend on
-//! it, so a unit's command cannot be written until those scripts have run.
-//! The build therefore proceeds in rounds: each round hands buck2 every unit
-//! whose command is known, then parses the scripts it ran with cargo's own
-//! parser, which makes more units known. A workspace without build scripts
-//! takes one round.
+//! What a build script prints decides the flags of the units that use it,
+//! which cargo adds just before running them. So does bargo, in the action:
+//! each unit's command carries an [`apply::Plan`] and the scripts' output
+//! directories, and the wrapper applies their output with cargo's own
+//! functions. The whole graph is therefore known up front and a build is one
+//! buck2 invocation. It is followed by another only when a script turns out
+//! to depend on something its command did not name - a variable, or a path
+//! the [witness](seal) saw it look at - and must run again with it.
 
 pub mod action;
+mod apply;
 mod lockfile;
 mod seal;
 
@@ -45,11 +48,15 @@ use itertools::Itertools as _;
 use serde_json::Value;
 use serde_json::json;
 
+use self::apply::Plan;
 use self::lockfile::BargoLock;
 use super::CompileKind;
 use super::Unit;
 use super::build_runner::BuildRunner;
+use super::build_runner::UnitHash;
 use super::custom_build;
+use super::custom_build::LinkConsumer;
+use super::custom_build::ScriptTargets;
 use super::custom_build::Severity;
 use crate::context::GlobalContext;
 use crate::util;
@@ -140,23 +147,20 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         .filter(|(_, unit)| unit.mode.is_run_custom_build() && script_known(runner, unit))
         .map(|(name, _)| name.as_str())
         .collect();
-    let mut built: BTreeSet<&str> = BTreeSet::new();
+    // Every unit buck2 builds: all of them, in one invocation.
+    let all: BTreeSet<&str> = units
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !overridden.contains(name))
+        .collect();
+    let targets: Vec<&str> = all.iter().copied().collect();
     // Output directories of the root units, which are all that is fetched in full.
     let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
 
     loop {
-        let known = known_units(runner, &units, &overridden, &built);
-        let ready: Vec<&str> = known
-            .iter()
-            .copied()
-            .filter(|n| !built.contains(n))
-            .collect();
-        if ready.is_empty() {
-            break;
-        }
-        let graph = export(runner, &units, &known, &overridden, &lock)?;
+        let graph = export(runner, &units, &all, &overridden, &lock)?;
         write_project(runner, root, &cache, &graph)?;
         // Only scripts and root units are fetched in full. For the rest the
         // saved stderr is enough, so on a cache hit their libraries stay in
@@ -166,104 +170,67 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             unit.mode.is_run_custom_build() || runner.bcx.roots.contains(unit)
         };
         let generation = graph["generation"].as_str().unwrap_or_default();
-        let outputs = match run_buck2(runner, root, generation, &ready, full)? {
+        let outputs = match run_buck2(runner, root, generation, &targets, full)? {
             Round::Built(outputs) => outputs,
             Round::Denied(denied) => {
-                let mut learned = false;
-                let again = denied.iter().map(|(name, paths)| {
-                    let paths = paths.iter().join("`, `");
-                    format!("\n  {name}: `{paths}`")
-                });
-                let again = again.collect::<String>();
-                for (name, paths) in denied {
-                    let unit = units
-                        .get(&name)
-                        .with_context(|| format!("denial reported for unknown unit `{name}`"))?;
-                    let id = unit.pkg.package_id();
-                    for path in lock.learn_reads(id, paths) {
-                        let reads = format!("build script of `{}` reads `{path}`", id.name());
-                        // Only what `Bargo.lock` would hold: another machine
-                        // has other paths, and the flag is not about those.
-                        if let Some(flag) = gctx
-                            .locked_flag()
-                            .filter(|_| Path::new(&path).is_relative())
-                        {
-                            bail!(
-                                "{reads}, which `Bargo.lock` does not allow\n\
-                                 note: {flag} was passed, so the path cannot be added\n\
-                                 help: build without {flag} to record it, then review `Bargo.lock`"
-                            );
-                        }
-                        gctx.shell().status("Learned", reads)?;
-                        learned = true;
-                    }
-                }
-                if !learned {
-                    bail!(
-                        "build scripts still report paths that `Bargo.lock` already \
-                         lists for them:{again}\n\
-                         help: set {SEAL_ENV}=off to build without watching them"
-                    );
-                }
-                // Again, with the new paths allowed and in the scripts' cache keys.
+                learn_reads(gctx, &units, &mut lock, denied)?;
+                // Again, with the new paths in the scripts' cache keys.
                 continue;
             }
         };
+        let out_of = |name: &str| {
+            let output = outputs.get(name);
+            output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
+        };
 
-        for name in ready {
+        // What every script printed, as cargo parses it.
+        let mut scripts = Vec::new();
+        let mut again = false;
+        for name in all
+            .iter()
+            .copied()
+            .filter(|name| units[*name].mode.is_run_custom_build())
+        {
             let unit = units[name];
-            let output = outputs
-                .get(name)
-                .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
-            if let Some(stderr) = &output.stderr
+            let out = out_of(name)?.out.as_ref();
+            let out = out.with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
+            let generated = format!("{}/{out}/{}", action::ROOT, action::SCRIPT_OUT_DIR);
+            let stdout = root.join(out).join(action::SCRIPT_STDOUT);
+            let parsed =
+                custom_build::parse_script_output(runner, unit, &stdout, Path::new(&generated))?;
+            // A variable the script reads but was not given changes its result:
+            // run it again now that the variable is part of its command.
+            let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
+            if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+                again = true;
+            }
+            scripts.push((name, unit, root.join(out), parsed));
+        }
+        if again {
+            continue;
+        }
+
+        for name in all.iter().copied() {
+            let unit = units[name];
+            if let Some(stderr) = &out_of(name)?.stderr
                 && !unit.mode.is_run_custom_build()
             {
                 replay_diagnostics(gctx, &root.join(stderr))?;
             }
-            if !full(name) {
-                built.insert(name);
-                continue;
-            }
-            let out = output
-                .out
-                .as_ref()
-                .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
-            if unit.mode.is_run_custom_build() {
-                let generated = format!("{}/{out}/{}", action::ROOT, action::SCRIPT_OUT_DIR);
-                let stdout = root.join(out).join(action::SCRIPT_STDOUT);
-                let output = custom_build::parse_script_output(
-                    runner,
-                    unit,
-                    &stdout,
-                    Path::new(&generated),
-                )?;
-                // A variable the script reads but was not given changes its result:
-                // run it again now that the variable is part of its command.
-                let learned = lock.learn_env(unit.pkg.package_id(), &output.rerun_if_env_changed);
-                if learned.iter().any(|name| gctx.get_env(name).is_ok()) && rerun.insert(name) {
-                    continue;
-                }
-                report_script(runner, unit, &output.log_messages)?;
-                custom_build::record_script_output(runner, unit, output);
-                link_out_dir(runner, unit, &root.join(out).join(action::SCRIPT_OUT_DIR))?;
-            } else {
+            if runner.bcx.roots.contains(unit) && !unit.mode.is_run_custom_build() {
+                let out = out_of(name)?.out.as_ref();
+                let out = out.with_context(|| format!("buck2 reported no output for `{name}`"))?;
                 root_outputs.insert(name, root.join(out));
             }
-            built.insert(name);
         }
+        for (_, unit, out, parsed) in scripts {
+            report_script(runner, unit, &parsed.log_messages)?;
+            custom_build::record_script_output(runner, unit, parsed);
+            link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
+        }
+        break;
     }
 
-    let stuck: Vec<&str> = units
-        .keys()
-        .map(String::as_str)
-        .filter(|n| !built.contains(n) && !overridden.contains(n))
-        .collect();
-    if !stuck.is_empty() {
-        bail!(
-            "internal error: units never became buildable: {}",
-            stuck.join(", ")
-        );
-    }
     lock.save(gctx, &buck2_version())?;
     for (name, unit) in &units {
         if runner.bcx.roots.contains(unit) {
@@ -271,6 +238,52 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         }
     }
     finished(runner);
+    Ok(())
+}
+
+/// Records the paths build scripts looked at that were not listed for them.
+fn learn_reads(
+    gctx: &GlobalContext,
+    units: &BTreeMap<String, &Unit>,
+    lock: &mut BargoLock,
+    denied: BTreeMap<String, BTreeSet<String>>,
+) -> CargoResult<()> {
+    let again = denied.iter().map(|(name, paths)| {
+        let paths = paths.iter().join("`, `");
+        format!("\n  {name}: `{paths}`")
+    });
+    let again = again.collect::<String>();
+    let mut learned = false;
+    for (name, paths) in denied {
+        let unit = units
+            .get(&name)
+            .with_context(|| format!("paths reported for unknown unit `{name}`"))?;
+        let id = unit.pkg.package_id();
+        for path in lock.learn_reads(id, paths) {
+            let reads = format!("build script of `{}` reads `{path}`", id.name());
+            // Only what `Bargo.lock` would hold: another machine has other
+            // paths, and the flag is not about those.
+            if let Some(flag) = gctx
+                .locked_flag()
+                .filter(|_| Path::new(&path).is_relative())
+            {
+                bail!(
+                    "{reads}, which `Bargo.lock` does not allow\n\
+                     note: {flag} was passed, so the path cannot be added\n\
+                     help: build without {flag} to record it, then review `Bargo.lock`"
+                );
+            }
+            gctx.shell().status("Learned", reads)?;
+            learned = true;
+        }
+    }
+    if !learned {
+        bail!(
+            "build scripts still report paths that `Bargo.lock` already \
+             lists for them:{again}\n\
+             help: set {SEAL_ENV}=off to build without watching them"
+        );
+    }
     Ok(())
 }
 
@@ -311,6 +324,7 @@ fn run_buck2(
     // starts. It then has the previous graph, without this generation.
     // buck2 names one missing target, not necessarily the generation's.
     let stale = "Unknown target `";
+    let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
     let output = loop {
         let output = buck2
@@ -349,6 +363,43 @@ fn run_buck2(
     Ok(Round::Built(read_report(&report)?))
 }
 
+/// The build's jobserver, for as long as buck2 runs: see [`action::JOBSERVER`].
+struct Jobserver {
+    path: PathBuf,
+    /// Holds the pipe open: a pipe no process has open loses its contents.
+    _pipe: std::fs::File,
+}
+
+impl Jobserver {
+    /// A jobserver with `jobs` tokens, or none where named pipes are not to hand.
+    fn new(root: &Path, jobs: u32) -> CargoResult<Option<Jobserver>> {
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+        let path = root.join(action::JOBSERVER);
+        // Left by a build that was killed, with however many tokens it had.
+        let _ = std::fs::remove_file(&path);
+        let made = Command::new("mkfifo").arg(&path).status();
+        if !made.is_ok_and(|status| status.success()) {
+            return Ok(None);
+        }
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
+        let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1).max(1)];
+        std::io::Write::write_all(&mut pipe, &tokens)?;
+        Ok(Some(Jobserver { path, _pipe: pipe }))
+    }
+}
+
+impl Drop for Jobserver {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// How a round of building ended, if it did not fail outright.
 enum Round {
     /// Each unit's outputs.
@@ -384,26 +435,6 @@ fn buck2_version() -> String {
     version.unwrap_or_default()
 }
 
-/// Whether every build script whose output `unit`'s command needs has run.
-fn scripts_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
-    let outputs = runner.build_script_outputs.lock().unwrap();
-    let known = |hash| outputs.get(hash).is_some();
-    let linked = runner.build_scripts.get(unit).is_none_or(|scripts| {
-        let mut needed = scripts.to_link.iter().chain(&scripts.plugins);
-        needed.all(|(_, hash)| known(*hash))
-    });
-    let own = if unit.mode.is_run_custom_build() {
-        // A script is given the metadata of the scripts it depends on.
-        let deps = runner.unit_deps(unit).iter();
-        deps.filter(|dep| dep.unit.mode.is_run_custom_build())
-            .all(|dep| known(runner.get_run_build_script_metadata(&dep.unit)))
-    } else {
-        let scripts = runner.find_build_script_metadatas(unit);
-        scripts.is_none_or(|hashes| hashes.into_iter().all(known))
-    };
-    linked && own
-}
-
 /// Whether `unit`, a build script run, already has its output.
 fn script_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
     let hash = runner.get_run_build_script_metadata(unit);
@@ -413,40 +444,6 @@ fn script_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
         .unwrap()
         .get(hash)
         .is_some()
-}
-
-/// Names of the units whose command can be written now: the built ones, and
-/// those whose scripts have run and whose dependencies are themselves known.
-fn known_units<'a>(
-    runner: &BuildRunner<'_, '_>,
-    units: &'a BTreeMap<String, &Unit>,
-    overridden: &BTreeSet<&str>,
-    built: &BTreeSet<&str>,
-) -> BTreeSet<&'a str> {
-    let names: BTreeMap<&Unit, &str> = units.iter().map(|(n, u)| (*u, n.as_str())).collect();
-    let mut known: BTreeSet<&str> = BTreeSet::new();
-    known.extend(
-        units
-            .keys()
-            .map(String::as_str)
-            .filter(|n| built.contains(n)),
-    );
-    loop {
-        let before = known.len();
-        for (name, unit) in units {
-            let name = name.as_str();
-            if known.contains(name) || overridden.contains(name) || !scripts_known(runner, unit) {
-                continue;
-            }
-            let mut deps = runner.unit_deps(unit).iter().map(|dep| names[&dep.unit]);
-            if deps.all(|dep| known.contains(dep) || overridden.contains(dep)) {
-                known.insert(name);
-            }
-        }
-        if known.len() == before {
-            return known;
-        }
-    }
 }
 
 /// Every unit to build, under a name that is the same in every checkout.
@@ -522,11 +519,25 @@ fn export(
     let toolchain = sysroot.file_name().filter(|_| rustup);
     let toolchain = toolchain.and_then(|name| name.to_str());
 
+    // The build scripts buck2 runs, by the hash cargo knows their output by.
+    let by_hash: BTreeMap<UnitHash, (&str, &Unit)> = units
+        .iter()
+        .filter(|(name, unit)| {
+            unit.mode.is_run_custom_build() && !overridden.contains(name.as_str())
+        })
+        .map(|(name, unit)| {
+            (
+                runner.get_run_build_script_metadata(unit),
+                (name.as_str(), *unit),
+            )
+        })
+        .collect();
+
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
         let script = unit.mode.is_run_custom_build();
-        let cmd = command(runner, unit)?;
+        let (cmd, plan, plan_scripts) = command(runner, unit, &by_hash)?;
         let mut paths = Rewriter {
             root,
             out_dirs: &out_dirs,
@@ -589,6 +600,11 @@ fn export(
             env.insert(key.clone(), value);
         }
 
+        let script_outputs: Vec<Value> = plan_scripts
+            .iter()
+            .map(|name| json!([paths.reference(name)]))
+            .collect();
+
         let program = Path::new(cmd.get_program());
         let (program, cwd) = if script {
             let cwd = cmd
@@ -625,6 +641,8 @@ fn export(
             "env": env,
             "deps": paths.deps,
             "srcs": sources(runner, unit)?,
+            "apply": (!plan.is_empty()).then(|| serde_json::to_string(&plan)).transpose()?,
+            "script_outputs": script_outputs,
         }));
     }
     let mut graph = json!({
@@ -639,9 +657,37 @@ fn export(
     Ok(graph)
 }
 
-/// The command cargo would run for `unit`, complete with what its build
-/// scripts reported. The job queue adds that part just before it runs a unit.
-fn command(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuilder> {
+/// The command cargo would run for `unit`, and the [`Plan`] for adding what
+/// its build scripts print when the action runs, with the names of those
+/// scripts' units in the plan's order.
+///
+/// `by_hash` holds the scripts that buck2 runs. The output of any other - one
+/// replaced by a `links` override - is already known, and is added here.
+fn command<'a>(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    by_hash: &BTreeMap<UnitHash, (&'a str, &Unit)>,
+) -> CargoResult<(ProcessBuilder, Plan, Vec<&'a str>)> {
+    let gctx = runner.bcx.gctx;
+    let mut plan = Plan::default();
+    let mut names: Vec<&'a str> = Vec::new();
+    // The index in `plan.scripts` of the script whose unit is `name`.
+    let mut at = |plan: &mut Plan, name: &'a str, script: &Unit| {
+        names.iter().position(|n| *n == name).unwrap_or_else(|| {
+            names.push(name);
+            plan.scripts.push(apply::Script {
+                library_name: script.pkg.library().map(|t| t.crate_name()),
+                // Not the package id, which names the checkout for a path dependency.
+                package: format!("{} v{}", script.pkg.name(), script.pkg.version()),
+                nightly_features_allowed: gctx.nightly_features_allowed,
+                msrv: script.pkg.rust_version().map(ToString::to_string),
+                targets: ScriptTargets::from(script.pkg.targets()),
+            });
+            plan.scripts.len() - 1
+        })
+    };
+    let missing = |hash| format!("no build script output for {hash}");
+
     if unit.mode.is_run_custom_build() {
         let mut deps = runner.unit_deps(unit).iter();
         let script = deps
@@ -650,30 +696,85 @@ fn command(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuil
         let script_dir = runner.files().build_script_dir(&script.unit);
         let out_dir = runner.files().out_dir(unit);
         let mut cmd = custom_build::script_command(runner, unit, &script_dir, &out_dir)?;
-        custom_build::add_dep_metadata_env(runner, unit, &mut cmd)?;
-        return Ok(cmd);
-    }
-    let mut cmd = super::prepare_rustc(runner, unit)?;
-    if let Some(scripts) = runner.build_scripts.get(unit) {
         let outputs = runner.build_script_outputs.lock().unwrap();
+        let mut known = Vec::new();
+        for dep in runner.unit_deps(unit) {
+            if !dep.unit.mode.is_run_custom_build() {
+                continue;
+            }
+            let hash = runner.get_run_build_script_metadata(&dep.unit);
+            let links = dep.unit.pkg.manifest().links().map(str::to_owned);
+            let name = dep.dep_name.unwrap_or(dep.unit.pkg.name()).to_string();
+            match by_hash.get(&hash) {
+                Some((script, script_unit)) => {
+                    let at = at(&mut plan, script, script_unit);
+                    plan.dep_metadata.push((at, links, name));
+                }
+                None => known.push((
+                    outputs.get(hash).with_context(|| missing(hash))?,
+                    links,
+                    name,
+                )),
+            }
+        }
+        let known = known.iter();
+        let known = known.map(|(output, links, name)| (*output, links.as_deref(), name.as_str()));
+        let any = gctx.cli_unstable().any_build_script_metadata;
+        custom_build::apply_dep_metadata_env(&mut cmd, known, any);
+        plan.any_build_script_metadata = any;
+        return Ok((cmd, plan, names));
+    }
+
+    let mut cmd = super::prepare_rustc(runner, unit)?;
+    let outputs = runner.build_script_outputs.lock().unwrap();
+    if let Some(scripts) = runner.build_scripts.get(unit) {
         // A binary in a package that also has a library leaves `-l` to the library.
         let pass_l_flag = unit.target.is_lib() || !unit.pkg.targets().iter().any(|t| t.is_lib());
+        let consumer = LinkConsumer::new(&unit.target, unit.mode);
         let id = unit.pkg.package_id();
-        super::add_native_deps(
-            &mut cmd,
-            &outputs,
-            scripts,
-            pass_l_flag,
-            &unit.target,
-            id,
-            unit.mode,
-        )?;
-        if let Some(host) = runner.files().host_dest() {
-            super::add_plugin_deps(&mut cmd, &outputs, scripts, host)?;
+        let mut known = Vec::new();
+        for (pkg, hash) in &scripts.to_link {
+            match by_hash.get(hash) {
+                Some((script, script_unit)) => {
+                    let at = at(&mut plan, script, script_unit);
+                    plan.to_link.push((at, *pkg == id));
+                }
+                None => known.push((
+                    outputs.get(*hash).with_context(|| missing(*hash))?,
+                    *pkg == id,
+                )),
+            }
         }
-        super::add_custom_flags(&mut cmd, &outputs, runner.find_build_script_metadatas(unit))?;
+        super::apply_native_deps(&mut cmd, &known, pass_l_flag, &consumer);
+        plan.pass_l_flag = pass_l_flag;
+        plan.consumer = Some(consumer);
+
+        if let Some(host) = runner.files().host_dest() {
+            let mut known = Vec::new();
+            for (_, hash) in &scripts.plugins {
+                match by_hash.get(hash) {
+                    Some((script, script_unit)) => {
+                        let at = at(&mut plan, script, script_unit);
+                        plan.plugins.push(at);
+                    }
+                    None => known.push(outputs.get(*hash).with_context(|| missing(*hash))?),
+                }
+            }
+            super::apply_plugin_deps(&mut cmd, known.into_iter(), host)?;
+        }
     }
-    Ok(cmd)
+    let mut known = Vec::new();
+    for hash in runner.find_build_script_metadatas(unit).unwrap_or_default() {
+        match by_hash.get(&hash) {
+            Some((script, script_unit)) => {
+                let at = at(&mut plan, script, script_unit);
+                plan.custom.push(at);
+            }
+            None => known.extend(outputs.get(hash)),
+        }
+    }
+    super::apply_custom_flags(&mut cmd, known.into_iter());
+    Ok((cmd, plan, names))
 }
 
 /// Shows a build script's warnings for local packages; fails on its errors.

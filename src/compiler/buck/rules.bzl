@@ -35,6 +35,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd.add("--strict")
     for read in ctx.attrs.reads:
         cmd.add("--read", read)
+    if ctx.attrs.apply != None:
+        cmd.add("--apply", ctx.attrs.apply)
+    for parts in ctx.attrs.script_outputs:
+        cmd.add("--script-output", _resolve(parts, out, deps))
     if ctx.attrs.cwd != None:
         cmd.add("--cwd", _resolve(ctx.attrs.cwd, out, deps))
     for key, parts in ctx.attrs.env.items():
@@ -59,6 +63,8 @@ _PART = attrs.one_of(attrs.string(), attrs.int())
 bargo_unit = rule(
     impl = _unit_impl,
     attrs = {
+        # How to apply the output of the build scripts in `script_outputs`.
+        "apply": attrs.option(attrs.string(), default = None),
         "args": attrs.list(attrs.list(_PART)),
         "bargo": attrs.string(),
         "cwd": attrs.option(attrs.list(_PART), default = None),
@@ -76,6 +82,8 @@ bargo_unit = rule(
         # Sealed without reporting what it was denied.
         "strict": attrs.bool(default = False),
         "script": attrs.bool(default = False),
+        # Output directories of the build scripts whose output this unit uses.
+        "script_outputs": attrs.list(attrs.list(_PART), default = []),
         "srcs": attrs.list(attrs.source(), default = []),
     },
 )
@@ -96,6 +104,7 @@ def bargo_units(graph):
     for unit in graph["units"]:
         bargo_unit(
             name = unit["name"],
+            apply = unit.get("apply"),
             args = unit["args"],
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
@@ -105,6 +114,7 @@ def bargo_units(graph):
             program = unit["program"],
             script = unit.get("script", False),
             reads = unit.get("reads", []),
+            script_outputs = unit.get("script_outputs", []),
             seal = unit.get("seal"),
             strict = unit.get("strict", False),
             srcs = glob(unit["srcs"], exclude = _GENERATED),

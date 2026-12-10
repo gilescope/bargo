@@ -14,7 +14,10 @@ use std::process::Stdio;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use cargo_util::ProcessBuilder;
+use cargo_util::paths;
 
+use super::apply::Plan;
 use super::seal;
 use crate::util::errors::CargoResult;
 
@@ -29,6 +32,47 @@ pub(super) const ROOT: &str = "@BARGO_ROOT@";
 pub(super) const SCRIPT_STDOUT: &str = "output";
 /// A build script's `OUT_DIR`, inside its unit's output directory.
 pub(super) const SCRIPT_OUT_DIR: &str = "out";
+
+/// The build's jobserver: a named pipe holding a byte per job that may run,
+/// relative to the workspace root. In `buck-out`, which buck2 does not watch.
+///
+/// buck2 runs an action per core. A build script that compiles C, left to
+/// itself, then starts a compiler per core as well. Each action takes a
+/// token before it starts its tool, and gives the tool the pipe, so that the
+/// tool's own parallelism comes out of the same pool, as under cargo.
+pub(super) const JOBSERVER: &str = "buck-out/bargo-jobserver";
+
+/// A token from the build's jobserver, given back when dropped.
+struct Token {
+    pipe: std::fs::File,
+    byte: u8,
+}
+
+impl Token {
+    /// Waits for a token, if the build has a jobserver.
+    fn take(pipe: &Path) -> CargoResult<Option<Token>> {
+        if !cfg!(unix) || !pipe.exists() {
+            return Ok(None);
+        }
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe)
+            .with_context(|| format!("failed to open the jobserver `{}`", pipe.display()))?;
+        let mut byte = [0];
+        std::io::Read::read_exact(&mut pipe, &mut byte).context("failed to take a job token")?;
+        Ok(Some(Token {
+            pipe,
+            byte: byte[0],
+        }))
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        let _ = self.pipe.write_all(&[self.byte]);
+    }
+}
 
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
@@ -51,7 +95,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut sealed = None;
     let mut strict = false;
     let mut reads = Vec::new();
-    let mut env = Vec::new();
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut plan: Option<Plan> = None;
+    let mut script_outputs = Vec::new();
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -75,7 +121,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;
                 let (key, value) = pair.split_once('=').context("--env needs KEY=VALUE")?;
-                env.push((key, expand(value)));
+                env.push((key.to_owned(), expand(value)));
+            }
+            Some("--apply") => {
+                let json = args.next().context("--apply needs a plan")?;
+                let parsed = serde_json::from_str(json).context("--apply is not a plan")?;
+                plan = Some(parsed);
+            }
+            Some("--script-output") => {
+                let dir = args.next().context("--script-output needs a directory")?;
+                script_outputs.push(PathBuf::from(dir));
             }
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
@@ -85,6 +140,27 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     // Saved as an output of its own, so a cache hit can replay warnings.
     let stderr = stderr.context("--stderr is required")?;
     let program = expand(args.next().context("no program after `--`")?);
+
+    // What the build scripts this unit uses printed, as flags and environment.
+    let mut extra_args = Vec::new();
+    if let Some(plan) = &plan {
+        let mut applied = ProcessBuilder::new(&program);
+        // Added to rather than replaced, and only what the command set.
+        let dylib = paths::dylib_path_envvar();
+        match env.iter().find(|(key, _)| key == dylib) {
+            Some((_, value)) => applied.env(dylib, value),
+            None => applied.env_remove(dylib),
+        };
+        plan.apply(&mut applied, root, &script_outputs)?;
+        extra_args.extend(applied.get_args().cloned());
+        for (key, value) in applied.get_envs() {
+            let value = value.as_ref().and_then(|v| v.to_str());
+            if let Some(value) = value {
+                env.retain(|(k, _)| k != key);
+                env.push((key.clone(), value.to_owned()));
+            }
+        }
+    }
 
     // buck2 creates the parent of a directory output, not the directory.
     let made = if script {
@@ -153,12 +229,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 .arg(&program);
         } else if Path::new(&witness).exists() {
             let log = format!("{}/bargo-witness.log", real(&out)?);
-            env.push((seal::WITNESS_LOAD_ENV, witness));
-            env.push((seal::WITNESS_LOG_ENV, log.clone()));
+            env.push((seal::WITNESS_LOAD_ENV.to_owned(), witness));
+            env.push((seal::WITNESS_LOG_ENV.to_owned(), log.clone()));
             witness_log = Some(log);
         }
     }
     cmd.args(args.map(|a| expand(a)));
+    cmd.args(extra_args);
     if !script {
         // Keeps the checkout's absolute path out of debuginfo and `file!()`.
         cmd.arg(format!("--remap-path-prefix={root}=."));
@@ -169,11 +246,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     cmd.env_clear();
     // buck2 sets this per action; it is absolute, so it survives `--cwd`.
     cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
+    let jobserver = Path::new(root).join(JOBSERVER);
+    let token = Token::take(&jobserver)?;
+    if token.is_some() {
+        // Not in the action's command: the path names this checkout.
+        let pipe = jobserver.display();
+        let flags = format!("-j --jobserver-fds=fifo:{pipe} --jobserver-auth=fifo:{pipe}");
+        env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
+        env.push(("CARGO_MAKEFLAGS".to_owned(), flags));
+    }
     cmd.envs(env);
     cmd.stdin(Stdio::null());
     let output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
+    drop(token);
 
     if let (Some(unit), Some(log)) = (sealed, &witness_log) {
         let seen = seal::witnessed(Path::new(log));
@@ -233,7 +320,7 @@ fn write(path: &Path, contents: &[u8]) -> CargoResult<()> {
 }
 
 /// `haystack` with every `from` replaced by `to`.
-fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+pub(super) fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let mut replaced = Vec::with_capacity(haystack.len());
     let mut rest = haystack;
     while let Some(at) = rest.windows(from.len()).position(|w| w == from) {
