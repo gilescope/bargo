@@ -101,14 +101,32 @@ impl Drop for Token {
 
 /// Runs the wrapper and exits if bargo was started as one, as buck2 starts
 /// it for each action: no configuration to load, and the environment is set
-/// by the wrapper, not inherited. Also takes `+toolchain` as rustup's proxy
-/// would, for bargo installed as `cargo`. Otherwise returns.
+/// by the wrapper, not inherited. Installed as `cargo`, bargo also stands in
+/// for rustup's proxy: see [`as_proxy`]. Otherwise returns.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs before cargo, without a `GlobalContext` to read the environment through"
+)]
 pub fn dispatch() {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    let result = match first.as_ref().and_then(|a| a.to_str()) {
-        Some(SUBCOMMAND) => main(args),
-        Some(plus) if plus.starts_with('+') => with_toolchain(&plus[1..], args),
+    let mut all = std::env::args_os();
+    let invoked = all.next().unwrap_or_default();
+    let args: Vec<OsString> = all.collect();
+    let result = match args.first().and_then(|a| a.to_str()) {
+        Some(SUBCOMMAND) => main(args.into_iter().skip(1)),
+        _ if Path::new(&invoked)
+            .file_stem()
+            .is_some_and(|s| s == "cargo") =>
+        {
+            match as_proxy(&args, std::env::var_os("RUSTUP_TOOLCHAIN").is_some()) {
+                Some(toolchain) => {
+                    let plus = args
+                        .first()
+                        .is_some_and(|a| a.to_string_lossy().starts_with('+'));
+                    with_toolchain(&toolchain, args.into_iter().skip(usize::from(plus)))
+                }
+                None => return,
+            }
+        }
         _ => return,
     };
     match result {
@@ -116,6 +134,89 @@ pub fn dispatch() {
         Err(e) => crate::exit_with_error(e.into(), &mut cargo_util_terminal::Shell::new()),
     }
 }
+
+/// Stands for the action's own output directory in its arguments file.
+const OWN_OUT: &str = "@BARGO_OUT@";
+
+/// The command line with `--args-file <json>` replaced by what the file
+/// holds: one argument per element, a list of strings being one argument in
+/// parts, with [`OWN_OUT`] as `--out`. rules.bzl writes it.
+fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
+    let Some(at) = args.iter().position(|a| a == "--args-file") else {
+        return Ok(args);
+    };
+    let file = args.get(at + 1).context("`--args-file` without a file")?;
+    let text = paths::read(Path::new(file))?;
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(&text).with_context(|| format!("`{file}` is not a JSON list"))?;
+    let out = args
+        .iter()
+        .position(|a| a == "--out")
+        .and_then(|i| args.get(i + 1));
+    let out = out.context("`--args-file` without `--out`")?;
+    let one = |item: &serde_json::Value| -> CargoResult<String> {
+        let text = match item {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(parts) => parts
+                .iter()
+                .map(|p| p.as_str().context("a part that is not a string"))
+                .collect::<CargoResult<String>>()?,
+            other => bail!("argument `{other}` in `{file}` is not a string"),
+        };
+        Ok(text.replace(OWN_OUT, out))
+    };
+    let mut all: Vec<String> = args[..at].to_vec();
+    all.extend(args[at + 2..].iter().cloned());
+    for item in &items {
+        all.push(one(item)?);
+    }
+    Ok(all)
+}
+
+/// The toolchain to run bargo under, as rustup's proxy would run cargo:
+/// `+toolchain` if given, else rustup's active one, unless already running
+/// under rustup (`under_rustup`) or rustup is not installed.
+fn as_proxy(args: &[OsString], under_rustup: bool) -> Option<String> {
+    let first = args.first().and_then(|a| a.to_str());
+    if let Some(toolchain) = first.and_then(|a| a.strip_prefix('+')) {
+        return Some(toolchain.to_owned());
+    }
+    if under_rustup {
+        return None;
+    }
+    let out = Command::new("rustup")
+        .args(["show", "active-toolchain"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let out = String::from_utf8(out.stdout).ok()?;
+    out.split_whitespace().next().map(str::to_owned)
+}
+
+/// Windows' system variables an action keeps. Without them rustc cannot find
+/// MSVC's link.exe and runs the first `link.exe` on PATH: Git's coreutils one
+/// on GitHub's runners.
+const WINDOWS_ENV: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
 
 /// Runs bargo again under `rustup run <toolchain>`, which puts that
 /// toolchain's tools first on `PATH`, as `cargo +toolchain` does through
@@ -143,6 +244,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .map(|a| a.into_string())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|a| anyhow::format_err!("non-UTF-8 argument to {SUBCOMMAND}: {a:?}"))?;
+    let args = with_args_file(args)?;
     let root = std::env::current_dir().context("failed to read the action's working directory")?;
     let root = root.to_str().context("workspace root is not UTF-8")?;
     let expand = |s: &str| s.replace(ROOT, root);
@@ -319,6 +421,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     cmd.env_clear();
     // buck2 sets this per action; it is absolute, so it survives `--cwd`.
     cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
+    if cfg!(windows) {
+        // What the system and rustc's search for MSVC's link.exe (vswhere,
+        // the registry) need. Machine facts, like PATH: not in the key.
+        cmd.envs(
+            WINDOWS_ENV
+                .iter()
+                .filter_map(|key| Some((*key, std::env::var_os(key)?))),
+        );
+    }
     let jobserver = Path::new(root).join(JOBSERVER);
     let token = Token::take(&jobserver)?;
     let running = now();

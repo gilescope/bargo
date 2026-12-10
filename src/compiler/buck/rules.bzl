@@ -7,13 +7,17 @@
 
 UnitInfo = provider(fields = ["out"])
 
-def _resolve(parts, out, deps):
+# Stands for this unit's own output directory in the arguments file, which,
+# an input, cannot name an output; the wrapper puts `--out` in its place.
+_OWN_OUT = "@BARGO_OUT@"
+
+def _resolve(parts, deps):
     resolved = []
     for part in parts:
         if isinstance(part, str):
             resolved.append(part)
         elif part < 0:
-            resolved.append(out.as_output())
+            resolved.append(_OWN_OUT)
         else:
             resolved.append(deps[part][UnitInfo].out)
     return cmd_args(resolved, delimiter = "")
@@ -24,29 +28,32 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     # it does not download `out` when the action is a cache hit.
     stderr = ctx.actions.declare_output("stderr")
     deps = ctx.attrs.deps
+    # Everything but the outputs goes in a file: a big crate's command
+    # overflows Windows' 32 KiB command line. JSON, as arguments hold newlines.
+    args = ["--epoch", ctx.attrs.epoch, "--unit", ctx.attrs.name]
+    if ctx.attrs.script:
+        args.append("--script")
+    if ctx.attrs.seal != None:
+        args += ["--seal", ctx.attrs.seal]
+    if ctx.attrs.strict:
+        args.append("--strict")
+    for read in ctx.attrs.reads:
+        args += ["--read", read]
+    if ctx.attrs.apply != None:
+        args += ["--apply", ctx.attrs.apply]
+    for parts in ctx.attrs.script_outputs:
+        args += ["--script-output", _resolve(parts, deps)]
+    if ctx.attrs.cwd != None:
+        args += ["--cwd", _resolve(ctx.attrs.cwd, deps)]
+    for key, parts in ctx.attrs.env.items():
+        args += ["--env", cmd_args(key + "=", _resolve(parts, deps), delimiter = "")]
+    args += ["--", _resolve(ctx.attrs.program, deps)]
+    for parts in ctx.attrs.args:
+        args.append(_resolve(parts, deps))
+    args_file = ctx.actions.write_json("args.json", args, with_inputs = True)
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
     cmd.add("--stderr", stderr.as_output())
-    cmd.add("--epoch", ctx.attrs.epoch)
-    cmd.add("--unit", ctx.attrs.name)
-    if ctx.attrs.script:
-        cmd.add("--script")
-    if ctx.attrs.seal != None:
-        cmd.add("--seal", ctx.attrs.seal)
-    if ctx.attrs.strict:
-        cmd.add("--strict")
-    for read in ctx.attrs.reads:
-        cmd.add("--read", read)
-    if ctx.attrs.apply != None:
-        cmd.add("--apply", ctx.attrs.apply)
-    for parts in ctx.attrs.script_outputs:
-        cmd.add("--script-output", _resolve(parts, out, deps))
-    if ctx.attrs.cwd != None:
-        cmd.add("--cwd", _resolve(ctx.attrs.cwd, out, deps))
-    for key, parts in ctx.attrs.env.items():
-        cmd.add("--env", cmd_args(key + "=", _resolve(parts, out, deps), delimiter = ""))
-    cmd.add("--", _resolve(ctx.attrs.program, out, deps))
-    for parts in ctx.attrs.args:
-        cmd.add(_resolve(parts, out, deps))
+    cmd.add("--args-file", args_file)
     cmd.add(cmd_args(hidden = ctx.attrs.srcs))
     ctx.actions.run(
         cmd,

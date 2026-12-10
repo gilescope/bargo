@@ -1789,23 +1789,75 @@ fn cache_off_builds_with_buck2_alone() {
     assert!(!config.contains("buck2_re_client"), "{config}");
 }
 
+/// bargo installed as `cargo`, linked under that name, as setup-bargo does.
+fn as_cargo(p: &cargo_test_support::Project) -> std::path::PathBuf {
+    let dir = p.root().join("shim");
+    std::fs::create_dir_all(&dir).unwrap();
+    let link = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    let bargo = crate::utils::cargo_exe();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&bargo, &link).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(&bargo, &link).unwrap();
+    link
+}
+
+fn have_rustup() -> bool {
+    std::process::Command::new("rustup")
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
 /// As rustup's proxy does, `+toolchain` picks the toolchain: bargo installed
 /// as `cargo` takes the proxy's place.
 #[cargo_test]
 fn plus_toolchain_is_handed_to_rustup() {
-    if std::process::Command::new("rustup")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !have_rustup() {
         eprintln!("skipping: `rustup` is not on PATH");
         return;
     }
     let p = workspace("foo", "13").build();
-    p.cargo("+bargo-no-such-toolchain build")
+    p.process(as_cargo(&p))
+        .arg("+bargo-no-such-toolchain")
+        .arg("build")
         .with_status(1)
         .with_stderr_contains("[..]bargo-no-such-toolchain[..]")
         .with_stderr_does_not_contain("[..]no such command[..]")
+        .run();
+}
+
+/// Under its own name bargo is cargo, which rustup's proxy runs: `+` is
+/// cargo's error, as upstream's tests expect.
+#[cargo_test]
+fn plus_toolchain_is_cargo_s_error_under_bargo_s_name() {
+    let p = workspace("foo", "15").build();
+    p.cargo("+bargo-no-such-toolchain build")
+        .with_status(101)
+        .with_stderr_contains("[..]no such command: `+bargo-no-such-toolchain`[..]")
+        .run();
+}
+
+/// The proxy runs cargo with RUSTUP_TOOLCHAIN set, which nested cargo and
+/// rustc calls rely on: bargo as `cargo` does the same.
+#[cargo_test]
+fn as_cargo_runs_under_rustup_like_its_proxy() {
+    if !have_rustup() {
+        eprintln!("skipping: `rustup` is not on PATH");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", std::env::var("RUSTUP_TOOLCHAIN").is_ok()); }"#,
+        )
+        .build();
+    p.process(as_cargo(&p))
+        .args(&["run", "-q"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("BARGO_BACKEND", "cargo")
+        .with_stdout_data("true")
         .run();
 }
 
