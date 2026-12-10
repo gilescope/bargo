@@ -425,6 +425,12 @@ mod tests {
         None
     }
 
+    /// The sha256 of `text` with LF line endings, as upstream has them.
+    fn digest(text: &str) -> String {
+        let text = text.replace("\r\n", "\n");
+        Sha256::new().update(text.as_bytes()).finish_hex()
+    }
+
     #[test]
     fn tripwire() {
         let sources = [
@@ -446,7 +452,7 @@ mod tests {
                 ));
                 continue;
             };
-            let hash = Sha256::new().update(text.as_bytes()).finish_hex();
+            let hash = digest(text);
             if hash != *expected {
                 stale.push(format!(
                     "upstream changed `{}` in src/{file}\n  \
@@ -457,6 +463,15 @@ mod tests {
             }
         }
         assert!(stale.is_empty(), "\n{}\n", stale.join("\n"));
+    }
+
+    #[test]
+    fn checkout_line_endings_do_not_change_the_hash() {
+        // A Windows checkout may turn LF into CRLF.
+        let lf = "fn f() {\n    g();\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let hash = |s: &str| digest(region(s, "fn f(").unwrap());
+        assert_eq!(hash(lf), hash(&crlf));
     }
 
     #[test]
