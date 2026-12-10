@@ -167,9 +167,9 @@ pub(crate) fn enabled(gctx: &GlobalContext) -> CargoResult<bool> {
     }
 }
 
-/// Builds every unit of `runner` with buck2 and puts the root units' outputs
-/// where the rest of cargo expects to find them.
 /// Like [`BuildRunner::compile`], but the units are built by buck2.
+///
+/// The root units' outputs are put where the rest of cargo expects them.
 #[tracing::instrument(skip_all)]
 pub(crate) fn compile<'gctx>(
     mut runner: BuildRunner<'_, 'gctx>,
