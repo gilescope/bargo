@@ -42,6 +42,18 @@ pub(super) const SCRIPT_OUT_DIR: &str = "out";
 /// tool's own parallelism comes out of the same pool, as under cargo.
 pub(super) const JOBSERVER: &str = "buck-out/bargo-jobserver";
 
+/// Where an action records when it started, when its tool started (after
+/// taking a jobserver token) and when its tool ended, if the file exists:
+/// bargo creates it for `--timings`. A line per action, tab-separated:
+/// unit, then the three times in seconds since the Unix epoch.
+pub(super) const TIMINGS: &str = "buck-out/bargo-timings.tsv";
+
+/// Seconds since the Unix epoch, for [`TIMINGS`].
+fn now() -> f64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0.0, |d| d.as_secs_f64())
+}
+
 /// A token from the build's jobserver, given back when dropped.
 struct Token {
     pipe: std::fs::File,
@@ -88,6 +100,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let root = root.to_str().context("workspace root is not UTF-8")?;
     let expand = |s: &str| s.replace(ROOT, root);
 
+    let started = now();
+    let mut unit = None;
     let mut out = None;
     let mut stderr = None;
     let mut cwd = None;
@@ -107,6 +121,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--script") => script = true,
             // Only here to be part of the command.
             Some("--epoch") => drop(args.next()),
+            Some("--unit") => unit = args.next(),
             Some("--seal") => sealed = args.next(),
             Some("--strict") => strict = true,
             Some("--read") => {
@@ -248,6 +263,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
     let jobserver = Path::new(root).join(JOBSERVER);
     let token = Token::take(&jobserver)?;
+    let running = now();
     if token.is_some() {
         // Not in the action's command: the path names this checkout.
         let pipe = jobserver.display();
@@ -261,6 +277,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
     drop(token);
+    if let Some(unit) = unit {
+        let line = format!("{unit}\t{started}\t{running}\t{}\n", now());
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(Path::new(root).join(TIMINGS));
+        // Absent unless timings were asked for; a lost line only thins the report.
+        if let Ok(mut file) = file {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
 
     if let (Some(unit), Some(log)) = (sealed, &witness_log) {
         let seen = seal::witnessed(Path::new(log));

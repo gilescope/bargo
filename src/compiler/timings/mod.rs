@@ -273,6 +273,11 @@ impl<'gctx> Timings<'gctx> {
         self.cpu_usage.push((dur, 100.0 - pct_idle));
     }
 
+    /// Replaces the CPU usage samples, for a backend that takes its own.
+    pub fn set_cpu_usage(&mut self, usage: Vec<(f64, f64)>) {
+        self.cpu_usage = usage;
+    }
+
     /// Call this when all units are finished.
     pub fn finished(
         &mut self,

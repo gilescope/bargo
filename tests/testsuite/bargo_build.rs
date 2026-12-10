@@ -838,3 +838,22 @@ fn library_dependents_compile_against_metadata_only() {
         "`mid` should depend on `base`'s metadata only"
     );
 }
+
+#[cargo_test]
+fn timings_report_covers_actions_buck2_ran() {
+    require_buck!();
+    // A package's every file is an input: this one makes every unit run.
+    let p = with_build_script("timings")
+        .file("nonce.txt", &nonce().to_string())
+        .build();
+
+    buck(&p, "build --timings")
+        .with_stderr_contains("[..]Timing[..]report saved to[..]cargo-timing[..].html[..]")
+        .run();
+    let report = p.read_file("target/cargo-timings/cargo-timing.html");
+    // Each unit that ran, with how long it waited for a jobserver token
+    // before its tool started, as a section of its bar.
+    assert!(report.contains(r#""name": "gen""#), "no unit for `gen`");
+    assert!(report.contains(r#""token""#), "no token section");
+    assert!(report.contains(r#""run""#), "no run section");
+}

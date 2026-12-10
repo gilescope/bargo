@@ -28,6 +28,7 @@ pub mod action;
 mod apply;
 mod lockfile;
 mod seal;
+mod timing;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -163,10 +164,14 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
+    let recorder = timing::Recorder::start(runner, root)?;
 
     loop {
         let graph = export(runner, &units, &all, &overridden, &lock)?;
         write_project(runner, root, &cache, &graph)?;
+        if let Some(recorder) = &recorder {
+            recorder.ready()?;
+        }
         // Only scripts and root units are fetched in full. For the rest the
         // saved stderr is enough, so on a cache hit their libraries stay in
         // the cache unless an action that runs here needs them.
@@ -241,6 +246,9 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if runner.bcx.roots.contains(unit) {
             uplift(runner, unit, &root_outputs[name.as_str()])?;
         }
+    }
+    if let Some(recorder) = recorder {
+        recorder.finish(runner, &units)?;
     }
     finished(runner);
     Ok(())

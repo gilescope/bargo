@@ -27,6 +27,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
     cmd.add("--stderr", stderr.as_output())
     cmd.add("--epoch", ctx.attrs.epoch)
+    cmd.add("--unit", ctx.attrs.name)
     if ctx.attrs.script:
         cmd.add("--script")
     if ctx.attrs.seal != None:
