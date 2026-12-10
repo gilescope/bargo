@@ -202,11 +202,6 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut given = Vec::new();
     let mut witness_log = None;
     let mut cmd = Command::new(&program);
-    if script {
-        // A script that runs `$CARGO` builds on the job queue: as a buck2
-        // project it would sit inside this one's output.
-        cmd.env(super::BACKEND_ENV, "cargo");
-    }
     if sealed.is_some() {
         let real = |path: &Path| -> CargoResult<String> {
             let path = path
@@ -291,6 +286,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
         env.push(("CARGO_MAKEFLAGS".to_owned(), flags));
     }
+    if script {
+        // A script that runs `$CARGO` builds on the job queue: as a buck2
+        // project it would sit inside this one's output.
+        env.retain(|(key, _)| key != super::BACKEND_ENV);
+        env.push((super::BACKEND_ENV.to_owned(), "cargo".to_owned()));
+    } else if let Some((_, out_dir)) = env.iter_mut().find(|(key, _)| key == "OUT_DIR") {
+        if let Some(view) = out_dir_view(Path::new(out_dir.as_str()), root)? {
+            *out_dir = view.to_str().context("path is not UTF-8")?.to_owned();
+        }
+    }
     cmd.envs(env);
     cmd.stdin(Stdio::null());
     let output = cmd
@@ -327,6 +332,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     if script {
         drop_caches(&out)?;
+        unroot(&out, root)?;
         // The script saw absolute paths; what is saved must not name the checkout.
         let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
@@ -400,4 +406,77 @@ fn drop_caches(out: &Path) -> CargoResult<()> {
         }
     }
     Ok(())
+}
+
+/// Text files a script wrote that name the checkout, with [`ROOT`] in its
+/// place, so that its result is the same in every checkout. Generated code
+/// often names a file it includes by absolute path, as substrate-wasm-
+/// builder's `wasm_binary.rs` does; [`out_dir_view`] puts the path back.
+fn unroot(out: &Path, root: &str) -> CargoResult<()> {
+    for entry in walkdir::WalkDir::new(out) {
+        let entry = entry?;
+        if !entry.file_type().is_file() || entry.metadata()?.len() > MAX_TEXT {
+            continue;
+        }
+        let bytes = paths::read_bytes(entry.path())?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if text.contains(root) {
+            paths::write(entry.path(), text.replace(root, ROOT))?;
+        }
+    }
+    Ok(())
+}
+
+/// Larger files are left as they are: generated code is small.
+const MAX_TEXT: u64 = 4 << 20;
+
+/// A script's `OUT_DIR` as this checkout sees it: if a file in it names
+/// [`ROOT`], a copy of the directory with the checkout put back in those
+/// files and links to the rest, under buck2's scratch directory. `None` if
+/// no file needs it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn out_dir_view(out_dir: &Path, root: &str) -> CargoResult<Option<PathBuf>> {
+    let named = |path: &Path| -> CargoResult<Option<String>> {
+        if std::fs::metadata(path)?.len() > MAX_TEXT {
+            return Ok(None);
+        }
+        let bytes = paths::read_bytes(path)?;
+        let text = std::str::from_utf8(&bytes).ok();
+        Ok(text
+            .filter(|t| t.contains(ROOT))
+            .map(|t| t.replace(ROOT, root)))
+    };
+    let files: Vec<_> = walkdir::WalkDir::new(out_dir)
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    let mut rewritten = Vec::new();
+    for entry in files.iter().filter(|e| e.file_type().is_file()) {
+        if let Some(text) = named(entry.path())? {
+            rewritten.push((entry.path(), text));
+        }
+    }
+    if rewritten.is_empty() {
+        return Ok(None);
+    }
+    // Relative to the action's working directory, the workspace root.
+    let scratch = std::env::var_os("BUCK_SCRATCH_PATH").context("BUCK_SCRATCH_PATH is not set")?;
+    let view = Path::new(root).join(scratch).join("out_dir");
+    for entry in &files {
+        let relative = entry.path().strip_prefix(out_dir)?;
+        let here = view.join(relative);
+        if entry.file_type().is_dir() {
+            paths::create_dir_all(&here)?;
+        } else if let Some((_, text)) = rewritten.iter().find(|(p, _)| *p == entry.path()) {
+            paths::write(&here, text)?;
+        } else {
+            std::os::unix::fs::symlink(entry.path(), &here)
+                .with_context(|| format!("failed to link `{}`", here.display()))?;
+        }
+    }
+    Ok(Some(view))
 }

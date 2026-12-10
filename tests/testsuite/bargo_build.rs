@@ -1473,3 +1473,79 @@ fn build_script_may_run_a_nested_build_as_the_wasm_builder_does() {
         "the nested target directory was kept"
     );
 }
+
+/// A package whose build script generates code naming a file it wrote, by
+/// absolute path, as substrate-wasm-builder's `wasm_binary.rs` does; it
+/// depends on `dep`, which says `word`.
+fn includes_by_absolute_path(dir: &str, nonce: u128, word: &str) -> Project {
+    let script = format!(
+        r##"
+            fn main() {{
+                // {nonce}
+                let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                std::fs::write(out.join("blob.bin"), "from the script").unwrap();
+                std::fs::write(
+                    out.join("blob.rs"),
+                    format!("pub const BLOB: &[u8] = include_bytes!({{:?}});", out.join("blob.bin")),
+                )
+                .unwrap();
+            }}
+        "##
+    );
+    project()
+        .at(dir)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["runtime", "dep"]
+            "#,
+        )
+        .file(
+            "runtime/Cargo.toml",
+            r#"
+                [package]
+                name = "runtime"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                dep = { path = "../dep" }
+            "#,
+        )
+        .file("runtime/build.rs", &script)
+        .file(
+            "runtime/src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/blob.rs"));
+                fn main() { print!("{} {}", std::str::from_utf8(BLOB).unwrap(), dep::WORD); }
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file(
+            "dep/src/lib.rs",
+            &format!("// {nonce}\npub const WORD: &str = {word:?};"),
+        )
+        .build()
+}
+
+#[cargo_test]
+fn script_output_naming_its_checkout_is_used_from_another() {
+    require_buck!();
+    let nonce = nonce();
+    let a = includes_by_absolute_path("a", nonce, "first");
+    buck(&a, "build").run();
+
+    // `dep` differs, so `runtime` is compiled again; its build script's
+    // result comes from the cache, made in `a`. Without `a`, the path it
+    // names must still lead to this checkout's copy.
+    let b = includes_by_absolute_path("b", nonce, "second");
+    std::fs::remove_dir_all(a.root()).unwrap();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 4 (cached: 2, remote: 0, local: 2)[..]")
+        .run();
+    b.process(b.bin("runtime"))
+        .with_stdout_data("from the script second")
+        .run();
+}
