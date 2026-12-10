@@ -73,6 +73,8 @@ use upstream::LinkConsumer;
 use upstream::ScriptTargets;
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
+/// Unset, buck2 builds where it and a cache are available, and cargo's job
+/// queue builds otherwise, with a warning.
 pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// Name of the generated buildfiles. Hidden, as the root one sits among the
 /// project's own files: `BARGO` collided with a `bargo` directory on macOS,
@@ -160,11 +162,38 @@ const FORWARDED_ENV: &[&str] = &[
 
 /// Whether this invocation builds with buck2.
 pub(crate) fn enabled(gctx: &GlobalContext) -> CargoResult<bool> {
-    match gctx.get_env(BACKEND_ENV) {
-        Err(_) | Ok("cargo") => Ok(false),
-        Ok("buck") => Ok(true),
+    let asked = match gctx.get_env(BACKEND_ENV) {
+        Ok("cargo") => return Ok(false),
+        Ok("buck") => true,
+        Err(_) => false,
         Ok(other) => bail!("{BACKEND_ENV} is `{other}`; expected `buck` or `cargo`"),
+    };
+    let Err(missing) = available(gctx) else {
+        return Ok(true);
+    };
+    if asked {
+        return Err(missing);
     }
+    // The default: a drop-in for cargo keeps building where buck2 is not set up.
+    let why = missing.to_string();
+    let why = why.lines().next().unwrap_or_default();
+    gctx.shell().warn(format!(
+        "{why}; building with cargo's job queue\n\
+         note: set {BACKEND_ENV}=cargo to build that way without this warning"
+    ))?;
+    Ok(false)
+}
+
+/// Whether what the buck2 backend needs is here: `buck2`, and a cache.
+fn available(gctx: &GlobalContext) -> CargoResult<()> {
+    if paths::resolve_executable(Path::new("buck2")).is_err() {
+        bail!(
+            "`buck2` is not on PATH\n\
+             help: install buck2, or set {BACKEND_ENV}=cargo to build with cargo's job queue"
+        );
+    }
+    check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
+    Ok(())
 }
 
 /// Like [`BuildRunner::compile`], but the units are built by buck2.

@@ -1435,6 +1435,10 @@ pub trait TestEnvCommandExt: Sized {
             self = self.env("PATH", new_path);
         }
 
+        if env::var_os("BARGO_BACKEND").is_none() {
+            // bargo: these tests expect cargo's job queue; BARGO_BACKEND=buck runs them on buck2.
+            self = self.env("BARGO_BACKEND", "cargo");
+        }
         self = self
             .current_dir(&paths::root())
             .env("HOME", paths::home())

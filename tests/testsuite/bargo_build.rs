@@ -1673,3 +1673,47 @@ fn bargo_installed_elsewhere_hits_cache() {
         .with_stdout_data(format!("answer {answer}\n"))
         .run();
 }
+
+#[cargo_test]
+fn buck2_is_the_default_backend() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    p.cargo("build -v")
+        .env_remove("BARGO_BACKEND")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    assert!(p.root().join("target/buck_out/v2").is_dir());
+}
+
+/// A `PATH` with no `buck2` on it, but still `rustc`.
+fn path_without_buck2() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept = std::env::split_paths(&path).filter(|dir| !dir.join("buck2").exists());
+    std::env::join_paths(kept).unwrap()
+}
+
+#[cargo_test]
+fn default_backend_falls_back_to_cargo_without_buck2() {
+    let p = workspace("foo", "8").build();
+    p.cargo("build")
+        .env_remove("BARGO_BACKEND")
+        .env("PATH", path_without_buck2())
+        .with_stderr_contains(
+            "[WARNING] `buck2` is not on PATH; building with cargo's job queue[..]",
+        )
+        .run();
+    assert!(!p.root().join("target/buck_out").exists());
+    p.process(p.bin("app")).with_stdout_data("answer 8\n").run();
+}
+
+#[cargo_test]
+fn buck_backend_asked_for_requires_buck2() {
+    let p = workspace("foo", "9").build();
+    p.cargo("build")
+        .env("BARGO_BACKEND", "buck")
+        .env("PATH", path_without_buck2())
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `buck2` is not on PATH[..]")
+        .run();
+}
