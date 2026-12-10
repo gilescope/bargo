@@ -104,9 +104,15 @@ fn builds_workspace_and_runs() {
 
     buck(&p, "build").run();
 
+    // buck2 insists on `buck-out` in its project root; bargo keeps the
+    // contents with the rest of the build output and leaves only a link.
     assert!(
-        p.root().join("buck-out").is_dir(),
-        "the buck2 backend did not run: no buck-out/ in the workspace root"
+        p.root().join("target/buck_out/v2").is_dir(),
+        "the buck2 backend did not build into target/buck_out"
+    );
+    assert!(
+        p.root().join("buck-out").is_symlink(),
+        "`buck-out` in the workspace root is not a link into the target directory"
     );
     p.process(p.bin("app"))
         .with_stdout_data("answer 42\n")
@@ -296,4 +302,17 @@ fn build_script_env_is_learned_into_bargo_lock() {
     // From then on the variable's value is part of the script's cache key.
     buck(&p, "build").env("BARGO_TEST_SETTING", "two").run();
     p.process(p.bin("setting")).with_stdout_data("two\n").run();
+}
+
+#[cargo_test]
+fn plaintext_cache_on_another_host_is_refused() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+
+    // 192.0.2.0/24 is reserved for documentation: nothing is contacted.
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "grpc://192.0.2.1:9092")
+        .with_status(101)
+        .with_stderr_contains("[..]without TLS[..]")
+        .run();
 }
