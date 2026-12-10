@@ -417,9 +417,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     match argfile_text(&all)?.filter(|_| !script) {
         Some(text) => {
-            // In the action's scratch, so it is not part of the output.
-            let scratch = std::env::var_os("BUCK_SCRATCH_PATH").map(PathBuf::from);
-            let dir = Path::new(root).join(scratch.unwrap_or_else(std::env::temp_dir));
+            // In the action's own scratch, so it is not part of the output
+            // and no other action shares it. buck2 always sets it.
+            let scratch = std::env::var_os("BUCK_SCRATCH_PATH")
+                .context("BUCK_SCRATCH_PATH is unset: is buck2 running this action?")?;
+            let dir = Path::new(root).join(scratch);
             let file = dir.join("rustc.args");
             paths::create_dir_all(&dir)?;
             paths::write(&file, text)?;
