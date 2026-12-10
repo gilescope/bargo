@@ -110,6 +110,19 @@ load(\":defs.bzl\", \"cache_platform\")\n\
 \n\
 cache_platform(name = \"cache\", visibility = [\"PUBLIC\"])\n";
 
+/// Environment a `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` reads, which
+/// cargo's own rustc inherits from the shell and an action does not. Forwarded
+/// to rustc units when a wrapper is set; a name ending in `*` is a prefix.
+/// Each value is part of the cache key, rightly: it changes what the wrapper does.
+const WRAPPER_ENV: &[&str] = &[
+    // `cargo auditable build`, which embeds the dependency list in binaries.
+    "CARGO_AUDITABLE_*",
+    "AUDITABLE_*",
+];
+
+/// More [`WRAPPER_ENV`] names, comma-separated, for wrappers bargo does not know.
+const WRAPPER_ENV_ENV: &str = "BARGO_WRAPPER_ENV";
+
 /// Environment forwarded from the invoking shell into every action.
 ///
 /// Each value is part of the action's cache key, so this stays a short list of
@@ -556,6 +569,22 @@ fn export(
         .map(|name| (*name, format!("{name}{META}")))
         .collect();
 
+    let rustc = runner.bcx.rustc();
+    let wrapped = rustc.wrapper.is_some() || rustc.workspace_wrapper.is_some();
+    let extra = gctx.get_env(WRAPPER_ENV_ENV).unwrap_or_default();
+    let wrapper_reads = |key: &str| {
+        let names = WRAPPER_ENV
+            .iter()
+            .copied()
+            .chain(extra.split(',').map(str::trim));
+        names
+            .filter(|name| !name.is_empty())
+            .any(|name| match name.strip_suffix('*') {
+                Some(prefix) => key.starts_with(prefix),
+                None => key == name,
+            })
+    };
+
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -594,6 +623,11 @@ fn export(
         let learned = lock.env(unit.pkg.package_id()).filter(|_| script);
         for key in FORWARDED_ENV.iter().copied().chain(learned) {
             if let Ok(value) = gctx.get_env(key) {
+                env.insert(key.to_owned(), json!([value]));
+            }
+        }
+        if !script && wrapped {
+            for (key, value) in gctx.env().filter(|(key, _)| wrapper_reads(key)) {
                 env.insert(key.to_owned(), json!([value]));
             }
         }

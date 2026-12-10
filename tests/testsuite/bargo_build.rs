@@ -857,3 +857,60 @@ fn timings_report_covers_actions_buck2_ran() {
     assert!(report.contains(r#""token""#), "no token section");
     assert!(report.contains(r#""run""#), "no run section");
 }
+
+#[cargo_test]
+fn rustc_workspace_wrapper_sees_the_environment_it_relies_on() {
+    require_buck!();
+    // cargo-auditable is a real `RUSTC_WORKSPACE_WRAPPER`: `cargo auditable
+    // build` sets variables on cargo that its wrapper reads when it runs.
+    let auditable = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-auditable"))
+        .find(|path| path.is_file());
+    if auditable.is_none() {
+        eprintln!("skipping buck2 backend test: cargo-auditable is not on PATH");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "audited"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/main.rs", r#"fn main() { println!("audited"); }"#)
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    buck(&p, "auditable build").run();
+    p.process(p.bin("audited"))
+        .with_stdout_data("audited\n")
+        .run();
+    // The dependency list is embedded, zlib-compressed JSON, in a section of
+    // this name.
+    let binary = std::fs::read(p.bin("audited")).unwrap();
+    assert!(
+        binary.windows(7).any(|w| w == b".dep-v0"),
+        "the binary has no `.dep-v0` section"
+    );
+    let audit = embedded_audit_data(&binary).expect("no audit data in the binary");
+    assert!(
+        audit.contains(r#""name":"audited""#) && audit.contains(r#""packages""#),
+        "the audit data does not list the package: {audit}"
+    );
+}
+
+/// The first zlib stream in `binary` that inflates to cargo-auditable's JSON.
+fn embedded_audit_data(binary: &[u8]) -> Option<String> {
+    (0..binary.len().saturating_sub(2))
+        .filter(|&at| binary[at] == 0x78 && [0x01, 0x5e, 0x9c, 0xda].contains(&binary[at + 1]))
+        .find_map(|at| {
+            let mut json = String::new();
+            let mut inflate = flate2::read::ZlibDecoder::new(&binary[at..]);
+            std::io::Read::read_to_string(&mut inflate, &mut json).ok()?;
+            json.contains(r#""packages""#).then_some(json)
+        })
+}
