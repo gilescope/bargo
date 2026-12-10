@@ -98,8 +98,7 @@ jobs:
         include:
         - name: Linux x86_64
           os: ubuntu-latest
-        - name: macOS aarch64
-          os: macos-15
+        # bargo: no macOS legs while its runners queue.
         - name: Windows x86_64 MSVC
           os: windows-latest
     name: Clippy ${{ matrix.name }}
@@ -208,14 +207,7 @@ jobs:
           os: ubuntu-24.04-arm
           rust: nightly
           other: TODO # cross-compile tests are disabled, this shouldn't matter.
-        - name: macOS aarch64 stable
-          os: macos-15
-          rust: stable
-          other: x86_64-apple-darwin
-        - name: macOS aarch64 nightly
-          os: macos-15
-          rust: nightly
-          other: x86_64-apple-darwin
+        # bargo: no macOS legs while its runners queue.
         - name: Windows x86_64 MSVC stable
           os: windows-latest
           rust: stable-msvc
