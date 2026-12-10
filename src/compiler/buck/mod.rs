@@ -356,6 +356,7 @@ fn export(
     }
     // Longest first, so a directory nested in another is matched before it.
     out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
+    let prefix = common_prefix(out_dirs.iter().map(|dir| dir.path.as_str()));
 
     let mut exported = Vec::new();
     for name in known {
@@ -365,6 +366,7 @@ fn export(
         let mut paths = Rewriter {
             root,
             out_dirs: &out_dirs,
+            prefix,
             own: name,
             deps: Vec::new(),
         };
@@ -568,6 +570,9 @@ struct Rewriter<'a> {
     root: &'a str,
     /// Every unit's output directory, longest first.
     out_dirs: &'a [OutDir<'a>],
+    /// What every path in `out_dirs` starts with: only where this occurs can
+    /// one of them match, which keeps the scan from trying each at each byte.
+    prefix: &'a str,
     /// Name of the unit being rewritten.
     own: &'a str,
     /// Units whose output directory the command names, in order of first use.
@@ -585,6 +590,12 @@ impl<'a> Rewriter<'a> {
         let mut literal = String::new();
         let mut rest = s;
         'scan: while !rest.is_empty() {
+            let Some(at) = rest.find(self.prefix).filter(|_| !self.prefix.is_empty()) else {
+                literal.push_str(rest);
+                break;
+            };
+            literal.push_str(&rest[..at]);
+            rest = &rest[at..];
             for dir in self.out_dirs {
                 if let Some(after) = rest.strip_prefix(dir.path.as_str())
                     && at_path_end(after)
@@ -644,6 +655,28 @@ impl<'a> Rewriter<'a> {
         }
         out + rest
     }
+}
+
+/// The longest string every one of `paths` starts with.
+fn common_prefix<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'a str {
+    let Some(mut prefix) = paths.next() else {
+        return "";
+    };
+    for path in paths {
+        let same = prefix
+            .bytes()
+            .zip(path.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Both are valid UTF-8 and equal up to `same`, but a multi-byte
+        // character may differ part-way through: back up to its start.
+        let same = (0..=same)
+            .rev()
+            .find(|i| prefix.is_char_boundary(*i))
+            .unwrap_or(0);
+        prefix = &prefix[..same];
+    }
+    prefix
 }
 
 /// Whether a matched directory ends here rather than being a prefix of a longer name.
