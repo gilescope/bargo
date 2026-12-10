@@ -20,15 +20,19 @@ use crate::util::errors::CargoResult;
 /// First argument selecting the wrapper instead of the normal CLI.
 pub const SUBCOMMAND: &str = "__bargo-action";
 
-/// Stands for the workspace root in a unit's arguments and environment.
+/// Stands for the workspace root in a unit's arguments and environment, and
+/// in the build-script output the wrapper saves.
 pub(super) const ROOT: &str = "@BARGO_ROOT@";
 
 /// rustc's JSON diagnostics for a unit, kept in its output directory so a
 /// cache hit can replay warnings.
 pub(super) const DIAGNOSTICS: &str = "bargo-diagnostics.jsonl";
 
-/// Variables buck2 sets per action that the tool still needs.
-const KEEP: &[&str] = &["TMPDIR", "BUCK_SCRATCH_PATH"];
+/// What a build script printed, with the checkout's path replaced by [`ROOT`].
+pub(super) const SCRIPT_STDOUT: &str = "output";
+/// A build script's `OUT_DIR`, inside its unit's output directory.
+pub(super) const SCRIPT_OUT_DIR: &str = "out";
+const SCRIPT_STDERR: &str = "stderr";
 
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
@@ -45,11 +49,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let expand = |s: &str| s.replace(ROOT, root);
 
     let mut out = None;
+    let mut cwd = None;
+    let mut script = false;
     let mut env = Vec::new();
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
             Some("--out") => out = args.next().map(PathBuf::from),
+            Some("--cwd") => cwd = args.next().map(|dir| expand(dir)),
+            Some("--script") => script = true,
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;
                 let (key, value) = pair.split_once('=').context("--env needs KEY=VALUE")?;
@@ -60,33 +68,50 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     let out = out.context("--out is required")?;
-    let program = args.next().context("no program after `--`")?;
+    let program = expand(args.next().context("no program after `--`")?);
 
     // buck2 creates the parent of a directory output, not the directory.
-    std::fs::create_dir_all(&out)
-        .with_context(|| format!("failed to create `{}`", out.display()))?;
+    let made = if script {
+        out.join(SCRIPT_OUT_DIR)
+    } else {
+        out.clone()
+    };
+    std::fs::create_dir_all(&made)
+        .with_context(|| format!("failed to create `{}`", made.display()))?;
 
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&program);
     cmd.args(args.map(|a| expand(a)));
-    // Keeps the checkout's absolute path out of debuginfo and `file!()`.
-    cmd.arg(format!("--remap-path-prefix={root}=."));
+    if !script {
+        // Keeps the checkout's absolute path out of debuginfo and `file!()`.
+        cmd.arg(format!("--remap-path-prefix={root}=."));
+    }
+    if let Some(cwd) = &cwd {
+        cmd.current_dir(cwd);
+    }
     cmd.env_clear();
-    cmd.envs(KEEP.iter().filter_map(|k| Some((k, std::env::var_os(k)?))));
+    // buck2 sets this per action; it is absolute, so it survives `--cwd`.
+    cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
     cmd.envs(env);
-    cmd.stderr(Stdio::piped());
+    cmd.stdin(Stdio::null());
     let output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
 
-    report(&out, &output.stderr)?;
+    if script {
+        // The script saw absolute paths; what is saved must not name the checkout.
+        let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
+        write(&out.join(SCRIPT_STDOUT), &stdout)?;
+        write(&out.join(SCRIPT_STDERR), &output.stderr)?;
+        std::io::stderr().write_all(&output.stderr)?;
+    } else {
+        report(&out, &output.stderr)?;
+    }
     Ok(output.status.code().unwrap_or(1))
 }
 
-/// Saves the tool's stderr for replay and shows the human-readable part.
+/// Saves rustc's stderr for replay and shows the human-readable part.
 fn report(out: &Path, stderr: &[u8]) -> CargoResult<()> {
-    let path = out.join(DIAGNOSTICS);
-    std::fs::write(&path, stderr)
-        .with_context(|| format!("failed to write `{}`", path.display()))?;
+    write(&out.join(DIAGNOSTICS), stderr)?;
     let mut err = std::io::stderr().lock();
     for line in String::from_utf8_lossy(stderr).lines() {
         match rendered(line) {
@@ -107,4 +132,21 @@ pub(super) fn rendered(line: &str) -> Option<Option<String>> {
     let message = message.as_object()?;
     let rendered = message.get("rendered").and_then(|r| r.as_str());
     Some(rendered.map(str::to_owned))
+}
+
+fn write(path: &Path, contents: &[u8]) -> CargoResult<()> {
+    std::fs::write(path, contents).with_context(|| format!("failed to write `{}`", path.display()))
+}
+
+/// `haystack` with every `from` replaced by `to`.
+fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut replaced = Vec::with_capacity(haystack.len());
+    let mut rest = haystack;
+    while let Some(at) = rest.windows(from.len()).position(|w| w == from) {
+        replaced.extend_from_slice(&rest[..at]);
+        replaced.extend_from_slice(to);
+        rest = &rest[at + from.len()..];
+    }
+    replaced.extend_from_slice(rest);
+    replaced
 }

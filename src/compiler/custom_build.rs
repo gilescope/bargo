@@ -42,6 +42,7 @@ use crate::util::machine_message::{self, Message};
 use crate::workspace::{PackageId, Target, profiles::ProfileRoot};
 use anyhow::{Context as _, bail};
 use cargo_platform::Cfg;
+use cargo_util::ProcessBuilder;
 use cargo_util::collections::HashMap;
 use cargo_util::collections::HashSet;
 use cargo_util::paths;
@@ -321,31 +322,16 @@ fn emit_build_output(
     Ok(())
 }
 
-/// Constructs the unit of work of running a build script.
-///
-/// The construction includes:
-///
-/// * Set environment variables for the build script run.
-/// * Create the output dir (`OUT_DIR`) for the build script output.
-/// * Determine if the build script needs a re-run.
-/// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
-    assert!(unit.mode.is_run_custom_build());
+/// The command that runs `unit`'s build script, with every environment
+/// variable that is known before its dependencies' build scripts have run.
+pub(super) fn script_command(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    script_dir: &Path,
+    script_out_dir: &Path,
+) -> CargoResult<ProcessBuilder> {
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
-    let build_script_unit = dependencies
-        .iter()
-        .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
-        .map(|d| &d.unit)
-        .expect("running a script not depending on an actual script");
-    let script_dir = build_runner.files().build_script_dir(build_script_unit);
-
-    let script_out_dir = build_runner.files().out_dir(unit);
-
-    if let Some(deps) = unit.pkg.manifest().metabuild() {
-        prepare_metabuild(build_runner, build_script_unit, deps)?;
-    }
-
     // Building the command to execute
     let bin_name = unit.target.crate_name();
     let to_exec = script_dir.join(bin_name);
@@ -457,6 +443,108 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     }
     cmd.env("CARGO_ENCODED_RUSTFLAGS", unit.rustflags.join("\x1f"));
     cmd.env_remove("RUSTFLAGS");
+    Ok(cmd)
+}
+
+/// Adds the `DEP_*` variables: the metadata printed by the build scripts of
+/// the packages `unit` depends on, all of which must already have run.
+pub(super) fn add_dep_metadata_env(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    cmd: &mut ProcessBuilder,
+) -> CargoResult<()> {
+    let any_build_script_metadata = build_runner
+        .bcx
+        .gctx
+        .cli_unstable()
+        .any_build_script_metadata;
+    let build_script_outputs = build_runner.build_script_outputs.lock().unwrap();
+    for dep in build_runner.unit_deps(unit) {
+        if !dep.unit.mode.is_run_custom_build() {
+            continue;
+        }
+        let dep_metadata = build_runner.get_run_build_script_metadata(&dep.unit);
+        let script_output = build_script_outputs.get(dep_metadata).ok_or_else(|| {
+            internal(format!(
+                "failed to locate build state for env vars: {}/{}",
+                dep.unit.pkg.package_id(),
+                dep_metadata
+            ))
+        })?;
+        let name = dep.dep_name.unwrap_or(dep.unit.pkg.name());
+        for (key, value) in script_output.metadata.iter() {
+            if let Some(links) = dep.unit.pkg.manifest().links() {
+                let var = format!("DEP_{}_{}", super::envify(links), super::envify(key));
+                cmd.env(&var, value);
+            }
+            if any_build_script_metadata {
+                let var = format!("CARGO_DEP_{}_{}", super::envify(&name), super::envify(key));
+                cmd.env(&var, value);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses what a build script printed, as it was saved to `stdout`.
+///
+/// `generated_out_dir` is the `OUT_DIR` the script saw; paths under it are
+/// reported relative to the unit's own `OUT_DIR` instead.
+pub(super) fn parse_script_output(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    stdout: &Path,
+    generated_out_dir: &Path,
+) -> CargoResult<BuildOutput> {
+    BuildOutput::parse_file(
+        stdout,
+        unit.pkg.library().map(|t| t.crate_name()),
+        &unit.pkg.to_string(),
+        generated_out_dir,
+        &build_runner.files().out_dir(unit),
+        build_runner.bcx.gctx.nightly_features_allowed,
+        unit.pkg.targets(),
+        &unit.pkg.rust_version().cloned(),
+    )
+}
+
+/// Makes a build script's parsed output available to the units that use it.
+pub(super) fn record_script_output(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    output: BuildOutput,
+) {
+    let metadata = build_runner.get_run_build_script_metadata(unit);
+    let mut outputs = build_runner.build_script_outputs.lock().unwrap();
+    outputs.insert(unit.pkg.package_id(), metadata, output);
+}
+
+/// Constructs the unit of work of running a build script.
+///
+/// The construction includes:
+///
+/// * Set environment variables for the build script run.
+/// * Create the output dir (`OUT_DIR`) for the build script output.
+/// * Determine if the build script needs a re-run.
+/// * Run the build script and store its output.
+fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+    assert!(unit.mode.is_run_custom_build());
+    let bcx = &build_runner.bcx;
+    let dependencies = build_runner.unit_deps(unit);
+    let build_script_unit = dependencies
+        .iter()
+        .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
+        .map(|d| &d.unit)
+        .expect("running a script not depending on an actual script");
+    let script_dir = build_runner.files().build_script_dir(build_script_unit);
+
+    let script_out_dir = build_runner.files().out_dir(unit);
+
+    if let Some(deps) = unit.pkg.manifest().metabuild() {
+        prepare_metabuild(build_runner, build_script_unit, deps)?;
+    }
+
+    let mut cmd = script_command(build_runner, unit, &script_dir, &script_out_dir)?;
 
     if build_runner.bcx.ws.gctx().extra_verbose() {
         cmd.display_env_vars();

@@ -1,19 +1,32 @@
 //! buck2 backend: builds cargo's unit graph with buck2 instead of the job queue.
 //!
-//! cargo still decides *what* to run. Every unit's `rustc` command line comes
-//! from [`prepare_rustc`](super::prepare_rustc), unchanged; this module only
-//! rewrites the paths in it so that the command is the same in every checkout
-//! of a workspace, which is what lets a shared REAPI cache serve them all:
+//! cargo still decides *what* to run. Every unit's command comes from the
+//! code the job queue uses ([`prepare_rustc`](super::prepare_rustc),
+//! [`script_command`](super::custom_build::script_command)), unchanged; this
+//! module only rewrites the paths in it so that the command is the same in
+//! every checkout of a workspace, which is what lets a shared REAPI cache
+//! serve them all:
 //!
 //! - a unit's output directory becomes a buck2 artifact,
 //! - the workspace root becomes [`action::ROOT`], resolved when the action runs.
 //!
 //! The workspace root is the buck2 project root, because buck2 only hashes
 //! inputs that live inside its project.
+//!
+//! # Rounds
+//!
+//! What a build script prints decides the flags of the units that depend on
+//! it, so a unit's command cannot be written until those scripts have run.
+//! The build therefore proceeds in rounds: each round hands buck2 every unit
+//! whose command is known, then parses the scripts it ran with cargo's own
+//! parser, which makes more units known. A workspace without build scripts
+//! takes one round.
 
 pub mod action;
+mod lockfile;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs as _;
 use std::path::Path;
@@ -23,14 +36,18 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use cargo_util::ProcessBuilder;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::TomlDebugInfo;
 use itertools::Itertools as _;
 use serde_json::Value;
 use serde_json::json;
 
+use self::lockfile::BargoLock;
 use super::Unit;
 use super::build_runner::BuildRunner;
+use super::custom_build;
+use super::custom_build::Severity;
 use crate::context::GlobalContext;
 use crate::util;
 use crate::util::errors::CargoResult;
@@ -90,11 +107,94 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
     let units = named_units(runner)?;
-
     let cache = gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE);
     check_cache(cache)?;
-    write_project(runner, root, cache, &export(runner, &units)?)?;
+    let mut lock = BargoLock::load(&runner.bcx.ws)?;
 
+    // Scripts replaced by a `links` override never run: their output is already known.
+    let overridden: BTreeSet<&str> = units
+        .iter()
+        .filter(|(_, unit)| unit.mode.is_run_custom_build() && script_known(runner, unit))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // Each built unit's output directory.
+    let mut built: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    // Scripts already run a second time with newly learned variables.
+    let mut rerun = BTreeSet::new();
+
+    loop {
+        let known = known_units(runner, &units, &overridden, &built);
+        let ready: Vec<&str> = known
+            .iter()
+            .copied()
+            .filter(|n| !built.contains_key(n))
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        let graph = export(runner, &units, &known, &overridden, &lock)?;
+        write_project(runner, root, cache, &graph)?;
+        let outputs = run_buck2(runner, root, &ready)?;
+
+        for name in ready {
+            let unit = units[name];
+            let out = outputs
+                .get(name)
+                .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
+            if unit.mode.is_run_custom_build() {
+                let generated = format!("{}/{out}/{}", action::ROOT, action::SCRIPT_OUT_DIR);
+                let stdout = root.join(out).join(action::SCRIPT_STDOUT);
+                let output = custom_build::parse_script_output(
+                    runner,
+                    unit,
+                    &stdout,
+                    Path::new(&generated),
+                )?;
+                // A variable the script reads but was not given changes its result:
+                // run it again now that the variable is part of its command.
+                let learned = lock.learn_env(unit.pkg.package_id(), &output.rerun_if_env_changed);
+                if learned.iter().any(|name| gctx.get_env(name).is_ok()) && rerun.insert(name) {
+                    continue;
+                }
+                report_script(runner, unit, &output.log_messages)?;
+                custom_build::record_script_output(runner, unit, output);
+                link_out_dir(runner, unit, &root.join(out).join(action::SCRIPT_OUT_DIR))?;
+            } else {
+                replay_diagnostics(gctx, &root.join(out))?;
+            }
+            built.insert(name, root.join(out));
+        }
+    }
+
+    let stuck: Vec<&str> = units
+        .keys()
+        .map(String::as_str)
+        .filter(|n| !built.contains_key(n) && !overridden.contains(n))
+        .collect();
+    if !stuck.is_empty() {
+        bail!(
+            "internal error: units never became buildable: {}",
+            stuck.join(", ")
+        );
+    }
+    lock.save(gctx.locked_flag(), &buck2_version())?;
+    for (name, unit) in &units {
+        if runner.bcx.roots.contains(unit) {
+            uplift(runner, unit, &built[name.as_str()])?;
+        }
+    }
+    finished(runner);
+    Ok(())
+}
+
+/// Runs `buck2 build` for `targets` and returns each one's output directory,
+/// relative to the workspace root.
+fn run_buck2(
+    runner: &BuildRunner<'_, '_>,
+    root: &Path,
+    targets: &[&str],
+) -> CargoResult<BTreeMap<String, String>> {
+    let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
     let mut buck2 = Command::new("buck2");
     buck2
@@ -103,10 +203,11 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
                 .unwrap_or_default()
                 .split_whitespace(),
         )
-        .args(["build", "--console", "simple", "root//:"])
+        .args(["build", "--console", "simple"])
         .arg("--build-report")
         .arg(&report)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
+        .args(targets.iter().map(|name| format!("root//:{name}")))
         .current_dir(root);
     let output = buck2
         .output()
@@ -118,19 +219,78 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     }
     gctx.shell()
         .verbose(|shell| Ok(shell.err().write_all(stderr.as_bytes())?))?;
+    read_report(&report)
+}
 
-    let outputs = read_report(&report, root)?;
-    for (name, unit) in &units {
-        let out = outputs
-            .get(name)
-            .with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
-        replay_diagnostics(gctx, out)?;
-        if runner.bcx.roots.contains(unit) {
-            uplift(runner, unit, out)?;
+fn buck2_version() -> String {
+    let output = Command::new("buck2").arg("--version").output();
+    let version = output.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    version.unwrap_or_default()
+}
+
+/// Whether every build script whose output `unit`'s command needs has run.
+fn scripts_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let outputs = runner.build_script_outputs.lock().unwrap();
+    let known = |hash| outputs.get(hash).is_some();
+    let linked = runner.build_scripts.get(unit).is_none_or(|scripts| {
+        let mut needed = scripts.to_link.iter().chain(&scripts.plugins);
+        needed.all(|(_, hash)| known(*hash))
+    });
+    let own = if unit.mode.is_run_custom_build() {
+        // A script is given the metadata of the scripts it depends on.
+        let deps = runner.unit_deps(unit).iter();
+        deps.filter(|dep| dep.unit.mode.is_run_custom_build())
+            .all(|dep| known(runner.get_run_build_script_metadata(&dep.unit)))
+    } else {
+        let scripts = runner.find_build_script_metadatas(unit);
+        scripts.is_none_or(|hashes| hashes.into_iter().all(known))
+    };
+    linked && own
+}
+
+/// Whether `unit`, a build script run, already has its output.
+fn script_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let hash = runner.get_run_build_script_metadata(unit);
+    runner
+        .build_script_outputs
+        .lock()
+        .unwrap()
+        .get(hash)
+        .is_some()
+}
+
+/// Names of the units whose command can be written now: the built ones, and
+/// those whose scripts have run and whose dependencies are themselves known.
+fn known_units<'a>(
+    runner: &BuildRunner<'_, '_>,
+    units: &'a BTreeMap<String, &Unit>,
+    overridden: &BTreeSet<&str>,
+    built: &BTreeMap<&str, PathBuf>,
+) -> BTreeSet<&'a str> {
+    let names: BTreeMap<&Unit, &str> = units.iter().map(|(n, u)| (*u, n.as_str())).collect();
+    let mut known: BTreeSet<&str> = BTreeSet::new();
+    known.extend(
+        units
+            .keys()
+            .map(String::as_str)
+            .filter(|n| built.contains_key(n)),
+    );
+    loop {
+        let before = known.len();
+        for (name, unit) in units {
+            let name = name.as_str();
+            if known.contains(name) || overridden.contains(name) || !scripts_known(runner, unit) {
+                continue;
+            }
+            let mut deps = runner.unit_deps(unit).iter().map(|dep| names[&dep.unit]);
+            if deps.all(|dep| known.contains(dep) || overridden.contains(dep)) {
+                known.insert(name);
+            }
+        }
+        if known.len() == before {
+            return known;
         }
     }
-    finished(runner);
-    Ok(())
 }
 
 /// Every unit to build, under a name that is the same in every checkout.
@@ -140,9 +300,9 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
     let graph = runner.bcx.unit_graph.keys();
     for unit in graph.sorted_by_key(|u| (u.pkg.package_id(), u.target.name(), u.mode)) {
         let mode = unit.mode;
-        if mode.is_run_custom_build() {
+        if mode.is_run_custom_build() && unit.pkg.manifest().metabuild().is_some() {
             bail!(
-                "package `{}` has a build script, which the buck2 backend does not run yet\n\
+                "package `{}` uses `metabuild`, which the buck2 backend does not support yet\n\
                  help: build with {BACKEND_ENV}=cargo",
                 unit.pkg.name()
             );
@@ -169,24 +329,39 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
     Ok(units)
 }
 
-/// Describes every unit for `rules.bzl`.
-fn export(runner: &BuildRunner<'_, '_>, units: &BTreeMap<String, &Unit>) -> CargoResult<Value> {
+/// Describes the `known` units for `rules.bzl`.
+fn export(
+    runner: &BuildRunner<'_, '_>,
+    units: &BTreeMap<String, &Unit>,
+    known: &BTreeSet<&str>,
+    overridden: &BTreeSet<&str>,
+    lock: &BargoLock,
+) -> CargoResult<Value> {
+    let gctx = runner.bcx.gctx;
     let root = utf8(runner.bcx.ws.root())?;
     let target_dir = runner.bcx.ws.target_dir();
     let target_dir = utf8(target_dir.as_path_unlocked())?;
-    // Longest first, so a directory nested in another is matched before it.
     let mut out_dirs = Vec::new();
     for (name, unit) in units {
-        out_dirs.push((
-            utf8(&runner.files().out_dir(unit))?.to_owned(),
-            name.as_str(),
-        ));
+        if overridden.contains(name.as_str()) {
+            continue;
+        }
+        // A script's `OUT_DIR` sits inside its unit's output, beside what it printed.
+        let script = unit.mode.is_run_custom_build();
+        out_dirs.push(OutDir {
+            path: utf8(&runner.files().out_dir(unit))?.to_owned(),
+            unit: name,
+            inside: script.then_some(action::SCRIPT_OUT_DIR),
+        });
     }
-    out_dirs.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+    // Longest first, so a directory nested in another is matched before it.
+    out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
 
     let mut exported = Vec::new();
-    for (name, unit) in units {
-        let cmd = super::prepare_rustc(runner, unit)?;
+    for name in known {
+        let unit = units[*name];
+        let script = unit.mode.is_run_custom_build();
+        let cmd = command(runner, unit)?;
         let mut paths = Rewriter {
             root,
             out_dirs: &out_dirs,
@@ -197,22 +372,28 @@ fn export(runner: &BuildRunner<'_, '_>, units: &BTreeMap<String, &Unit>) -> Carg
         let mut args = Vec::new();
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
-            let arg = arg.context("rustc argument is not UTF-8")?;
-            if arg == "-C" {
+            let arg = arg.context("argument is not UTF-8")?;
+            if arg == "-C" && !script {
                 let value = cmd_args.next().flatten().context("`-C` without a value")?;
                 // Incremental state is per checkout and would defeat the shared cache.
                 if !value.starts_with("incremental=") {
-                    args.extend([json!(["-C"]), paths.rewrite(value)]);
+                    args.extend([json!(["-C"]), paths.rewrite(value, false)]);
                 }
                 continue;
             }
-            args.push(paths.rewrite(arg));
+            // Follows the terminal, and only changes how diagnostics are wrapped.
+            if arg.starts_with("--diagnostic-width=") && !script {
+                continue;
+            }
+            // A script runs in its package's directory, not the workspace root.
+            args.push(paths.rewrite(arg, script));
         }
 
         let mut env = BTreeMap::new();
-        for key in FORWARDED_ENV {
-            if let Ok(value) = runner.bcx.gctx.get_env(key) {
-                env.insert(key.to_string(), json!([value]));
+        let learned = lock.env(unit.pkg.package_id()).filter(|_| script);
+        for key in FORWARDED_ENV.iter().copied().chain(learned) {
+            if let Ok(value) = gctx.get_env(key) {
+                env.insert(key.to_owned(), json!([value]));
             }
         }
         for (key, value) in cmd.get_envs() {
@@ -226,16 +407,32 @@ fn export(runner: &BuildRunner<'_, '_>, units: &BTreeMap<String, &Unit>) -> Carg
             let value = if key == paths::dylib_path_envvar() {
                 // Build-directory entries would name cargo's layout, which is not built.
                 let kept = std::env::split_paths(value).filter(|p| !p.starts_with(target_dir));
-                paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?)
+                paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?, true)
             } else {
-                paths.rewrite(value)
+                // `OUT_DIR` is read by `include!`, which resolves a relative
+                // path against the source file rather than the working directory.
+                paths.rewrite(value, true)
             };
             env.insert(key.clone(), value);
         }
 
+        let program = Path::new(cmd.get_program());
+        let (program, cwd) = if script {
+            let cwd = cmd
+                .get_cwd()
+                .context("build script has no working directory")?;
+            (
+                paths.rewrite(utf8(program)?, true),
+                Some(paths.rewrite(utf8(cwd)?, true)),
+            )
+        } else {
+            (json!([utf8(&paths::resolve_executable(program)?)?]), None)
+        };
         exported.push(json!({
             "name": name,
-            "program": utf8(&paths::resolve_executable(Path::new(cmd.get_program()))?)?,
+            "script": script,
+            "program": program,
+            "cwd": cwd,
             "args": args,
             "env": env,
             "deps": paths.deps,
@@ -243,9 +440,97 @@ fn export(runner: &BuildRunner<'_, '_>, units: &BTreeMap<String, &Unit>) -> Carg
         }));
     }
     Ok(json!({
-        "bargo": utf8(runner.bcx.gctx.cargo_exe()?)?,
+        "bargo": utf8(gctx.cargo_exe()?)?,
         "units": exported,
     }))
+}
+
+/// The command cargo would run for `unit`, complete with what its build
+/// scripts reported. The job queue adds that part just before it runs a unit.
+fn command(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<ProcessBuilder> {
+    if unit.mode.is_run_custom_build() {
+        let mut deps = runner.unit_deps(unit).iter();
+        let script = deps
+            .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
+            .context("running a script not depending on an actual script")?;
+        let script_dir = runner.files().build_script_dir(&script.unit);
+        let out_dir = runner.files().out_dir(unit);
+        let mut cmd = custom_build::script_command(runner, unit, &script_dir, &out_dir)?;
+        custom_build::add_dep_metadata_env(runner, unit, &mut cmd)?;
+        return Ok(cmd);
+    }
+    let mut cmd = super::prepare_rustc(runner, unit)?;
+    if let Some(scripts) = runner.build_scripts.get(unit) {
+        let outputs = runner.build_script_outputs.lock().unwrap();
+        // A binary in a package that also has a library leaves `-l` to the library.
+        let pass_l_flag = unit.target.is_lib() || !unit.pkg.targets().iter().any(|t| t.is_lib());
+        let id = unit.pkg.package_id();
+        super::add_native_deps(
+            &mut cmd,
+            &outputs,
+            scripts,
+            pass_l_flag,
+            &unit.target,
+            id,
+            unit.mode,
+        )?;
+        if let Some(host) = runner.files().host_dest() {
+            super::add_plugin_deps(&mut cmd, &outputs, scripts, host)?;
+        }
+        super::add_custom_flags(&mut cmd, &outputs, runner.find_build_script_metadatas(unit))?;
+    }
+    Ok(cmd)
+}
+
+/// Shows a build script's warnings for local packages; fails on its errors.
+fn report_script(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    messages: &[custom_build::LogMessage],
+) -> CargoResult<()> {
+    let id = unit.pkg.package_id();
+    for (severity, message) in messages {
+        match severity {
+            Severity::Error => bail!("{}@{}: {message}", id.name(), id.version()),
+            Severity::Warning if unit.is_local() => {
+                let warning = format!("{}@{}: {message}", id.name(), id.version());
+                runner.bcx.gctx.shell().warn(warning)?;
+            }
+            Severity::Warning => {}
+        }
+    }
+    Ok(())
+}
+
+/// Points cargo's `OUT_DIR` for a script at the directory buck2 built, so the
+/// path cargo hands to tests and `cargo run` exists.
+fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> CargoResult<()> {
+    let nominal = runner.files().out_dir(unit);
+    if nominal.is_symlink() {
+        paths::remove_file(&nominal)?;
+    } else if nominal.exists() {
+        paths::remove_dir_all(&nominal)?;
+    }
+    if let Some(parent) = nominal.parent() {
+        paths::create_dir_all(parent)?;
+    }
+    symlink_dir(built, &nominal).with_context(|| {
+        format!(
+            "failed to link `{}` to `{}`",
+            nominal.display(),
+            built.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(original, link)
 }
 
 /// Globs, relative to the workspace root, for the files a unit may read.
@@ -269,11 +554,20 @@ fn sources(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Vec<String>
     }
 }
 
+/// A unit's output directory as cargo lays it out.
+struct OutDir<'a> {
+    path: String,
+    /// Name of the unit, whose buck2 output directory stands in for `path`.
+    unit: &'a str,
+    /// Set if `path` is a subdirectory of the unit's buck2 output.
+    inside: Option<&'static str>,
+}
+
 /// Turns the absolute paths in one unit's command into parts for `rules.bzl`.
 struct Rewriter<'a> {
     root: &'a str,
-    /// Every unit's output directory with the unit's name, longest first.
-    out_dirs: &'a [(String, &'a str)],
+    /// Every unit's output directory, longest first.
+    out_dirs: &'a [OutDir<'a>],
     /// Name of the unit being rewritten.
     own: &'a str,
     /// Units whose output directory the command names, in order of first use.
@@ -282,20 +576,28 @@ struct Rewriter<'a> {
 
 impl<'a> Rewriter<'a> {
     /// Splits `s` into literal text and references to output directories.
-    fn rewrite(&mut self, s: &str) -> Value {
+    ///
+    /// buck2 gives those as paths relative to the workspace root. `absolute`
+    /// makes them absolute when the action runs, for values that are used
+    /// from another directory.
+    fn rewrite(&mut self, s: &str, absolute: bool) -> Value {
         let mut parts = Vec::new();
         let mut literal = String::new();
         let mut rest = s;
         'scan: while !rest.is_empty() {
-            for (dir, name) in self.out_dirs {
-                if let Some(after) = rest.strip_prefix(dir.as_str())
+            for dir in self.out_dirs {
+                if let Some(after) = rest.strip_prefix(dir.path.as_str())
                     && at_path_end(after)
                 {
-                    if !literal.is_empty() {
-                        parts.push(json!(self.relative(&literal)));
-                        literal.clear();
+                    literal = self.relative(&literal);
+                    if absolute {
+                        literal = literal + action::ROOT + "/";
                     }
-                    parts.push(json!(self.reference(name)));
+                    if !literal.is_empty() {
+                        parts.push(json!(literal));
+                    }
+                    parts.push(json!(self.reference(dir.unit)));
+                    literal = dir.inside.map(|sub| format!("/{sub}")).unwrap_or_default();
                     rest = after;
                     continue 'scan;
                 }
@@ -426,8 +728,9 @@ fn write_project(
     Ok(())
 }
 
-/// Maps each unit name to its output directory, from buck2's build report.
-fn read_report(report: &Path, root: &Path) -> CargoResult<BTreeMap<String, PathBuf>> {
+/// Maps each unit name to its output directory, relative to the workspace
+/// root, from buck2's build report.
+fn read_report(report: &Path) -> CargoResult<BTreeMap<String, String>> {
     let text = paths::read(report)?;
     let report: Value = serde_json::from_str(&text)
         .with_context(|| format!("failed to parse `{}`", report.display()))?;
@@ -438,7 +741,7 @@ fn read_report(report: &Path, root: &Path) -> CargoResult<BTreeMap<String, PathB
     for (target, result) in results {
         let name = target.rsplit(':').next().unwrap_or(target);
         if let Some(out) = result["outputs"]["DEFAULT"][0].as_str() {
-            outputs.insert(name.to_owned(), root.join(out));
+            outputs.insert(name.to_owned(), out.to_owned());
         }
     }
     Ok(outputs)

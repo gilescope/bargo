@@ -22,13 +22,22 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     out = ctx.actions.declare_output("out", dir = True)
     deps = ctx.attrs.deps
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
+    if ctx.attrs.script:
+        cmd.add("--script")
+    if ctx.attrs.cwd != None:
+        cmd.add("--cwd", _resolve(ctx.attrs.cwd, out, deps))
     for key, parts in ctx.attrs.env.items():
         cmd.add("--env", cmd_args(key + "=", _resolve(parts, out, deps), delimiter = ""))
-    cmd.add("--", ctx.attrs.program)
+    cmd.add("--", _resolve(ctx.attrs.program, out, deps))
     for parts in ctx.attrs.args:
         cmd.add(_resolve(parts, out, deps))
     cmd.add(cmd_args(hidden = ctx.attrs.srcs))
-    ctx.actions.run(cmd, category = "rustc", identifier = ctx.attrs.name, allow_cache_upload = True)
+    ctx.actions.run(
+        cmd,
+        category = "build_script" if ctx.attrs.script else "rustc",
+        identifier = ctx.attrs.name,
+        allow_cache_upload = True,
+    )
     return [DefaultInfo(default_output = out), UnitInfo(out = out)]
 
 _PART = attrs.one_of(attrs.string(), attrs.int())
@@ -38,9 +47,12 @@ bargo_unit = rule(
     attrs = {
         "args": attrs.list(attrs.list(_PART)),
         "bargo": attrs.string(),
+        "cwd": attrs.option(attrs.list(_PART), default = None),
         "deps": attrs.list(attrs.dep(providers = [UnitInfo]), default = []),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
-        "program": attrs.string(),
+        "program": attrs.list(_PART),
+        # A build script to run, rather than a rustc invocation.
+        "script": attrs.bool(default = False),
         "srcs": attrs.list(attrs.source(), default = []),
     },
 )
@@ -56,7 +68,9 @@ def bargo_units(graph):
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
             env = unit["env"],
+            cwd = unit.get("cwd"),
             program = unit["program"],
+            script = unit.get("script", False),
             srcs = glob(unit["srcs"], exclude = _GENERATED),
             visibility = ["PUBLIC"],
         )

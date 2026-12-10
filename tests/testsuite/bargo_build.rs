@@ -139,3 +139,161 @@ fn compile_error_is_reported() {
         .with_stderr_contains("[..]mismatched types[..]")
         .run();
 }
+
+/// A package whose build script generates code, sets a cfg and sets an env var.
+fn with_build_script(name: &str) -> ProjectBuilder {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "gen"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/gen.rs"), "pub const N: u32 = 7;").unwrap();
+                    println!("cargo::rustc-check-cfg=cfg(has_gen)");
+                    println!("cargo::rustc-cfg=has_gen");
+                    println!("cargo::rustc-env=GREETING=hello");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+
+                #[cfg(has_gen)]
+                fn main() { println!("{} {N}", env!("GREETING")); }
+            "#,
+        )
+}
+
+#[cargo_test]
+fn build_script_output_reaches_rustc() {
+    require_buck!();
+    let p = with_build_script("foo").build();
+
+    buck(&p, "build").run();
+
+    p.process(p.bin("gen")).with_stdout_data("hello 7\n").run();
+}
+
+#[cargo_test]
+fn build_script_hits_cache_in_second_checkout() {
+    require_buck!();
+    let a = with_build_script("a").build();
+    buck(&a, "build -v").run();
+
+    // Compile the script, run it, compile the binary: all three from the cache.
+    let b = with_build_script("b").build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]cached: [..]local: 0)[..]")
+        .with_stderr_does_not_contain("[..]local: 1)[..]")
+        .with_stderr_does_not_contain("[..]local: 2)[..]")
+        .with_stderr_does_not_contain("[..]local: 3)[..]")
+        .run();
+    b.process(b.bin("gen")).with_stdout_data("hello 7\n").run();
+}
+
+#[cargo_test]
+fn links_metadata_reaches_dependent_build_script() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                native-sys = { path = "native-sys" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let flavour = std::env::var("DEP_NATIVE_FLAVOUR").unwrap();
+                    println!("cargo::rustc-env=FLAVOUR={flavour}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FLAVOUR")); }"#,
+        )
+        .file(
+            "native-sys/Cargo.toml",
+            r#"
+                [package]
+                name = "native-sys"
+                version = "0.1.0"
+                edition = "2024"
+                links = "native"
+            "#,
+        )
+        .file(
+            "native-sys/build.rs",
+            r#"fn main() { println!("cargo::metadata=flavour=vanilla"); }"#,
+        )
+        .file("native-sys/src/lib.rs", "")
+        .build();
+
+    buck(&p, "build").run();
+
+    p.process(p.bin("top")).with_stdout_data("vanilla\n").run();
+}
+
+#[cargo_test]
+fn build_script_env_is_learned_into_bargo_lock() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "setting"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_SETTING");
+                    let value = std::env::var("BARGO_TEST_SETTING").unwrap_or("unset".into());
+                    println!("cargo::rustc-env=SETTING={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("SETTING")); }"#,
+        )
+        .build();
+
+    // The first build cannot know the script reads the variable. It learns it
+    // from the script's output, records it, and runs the script again with it.
+    buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
+    p.process(p.bin("setting")).with_stdout_data("one\n").run();
+    let lock = p.read_file("Bargo.lock");
+    assert!(
+        lock.contains("BARGO_TEST_SETTING"),
+        "Bargo.lock does not record the variable:\n{lock}"
+    );
+
+    // From then on the variable's value is part of the script's cache key.
+    buck(&p, "build").env("BARGO_TEST_SETTING", "two").run();
+    p.process(p.bin("setting")).with_stdout_data("two\n").run();
+}
