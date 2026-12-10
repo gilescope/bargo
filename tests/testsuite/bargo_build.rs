@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 use crate::prelude::*;
 use cargo_test_support::Project;
 use cargo_test_support::ProjectBuilder;
+use cargo_test_support::paths;
 use cargo_test_support::project;
 
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
@@ -339,11 +340,7 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
     require_buck!();
     // The cache outlives the test run: without something new to compile, an
     // earlier run's upload would hide a miss.
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let main = format!(r#"fn main() {{ println!("rootpkg {nonce}"); }}"#);
+    let main = format!(r#"fn main() {{ println!("rootpkg {}"); }}"#, nonce());
     let package = |name: &str| {
         project()
             .at(name)
@@ -374,4 +371,99 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
+}
+
+/// Something no earlier test run can have put in the cache, which outlives them.
+fn nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// A package whose build script reads `outside`, a file that is not in the
+/// workspace, and passes what it finds to the binary.
+fn reads_outside(outside: &std::path::Path) -> Project {
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let found = std::fs::read_to_string({outside:?}).unwrap_or("nothing".into());
+                println!("cargo::rustc-env=FOUND={{}}", found.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "nosy"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build()
+}
+
+/// Why the sealing tests cannot run here, if they cannot.
+fn seal_skip_reason() -> Option<String> {
+    skip_reason().or_else(|| {
+        (!cfg!(target_os = "macos")).then(|| "build scripts are only sealed on macOS".to_string())
+    })
+}
+
+// These run `strict`: whether a denial is also learned depends on the
+// kernel reporting it, which it does not always do.
+
+#[cargo_test]
+fn sealed_build_script_cannot_read_outside_the_workspace() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data("nothing\n").run();
+
+    // Unsealed, it can.
+    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+}
+
+#[cargo_test]
+fn path_in_bargo_lock_is_readable_and_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    p.change_file(
+        "Bargo.lock",
+        &format!(
+            "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            outside.canonicalize().unwrap()
+        ),
+    );
+
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+
+    // What is at the path is part of the script's cache key.
+    // Short, or the test harness takes it for a hash and redacts it.
+    let second = format!("second-{}\n", nonce() % 1_000_000);
+    std::fs::write(&outside, &second).unwrap();
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data(second).run();
 }

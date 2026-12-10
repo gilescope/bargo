@@ -28,6 +28,12 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd.add("--stderr", stderr.as_output())
     if ctx.attrs.script:
         cmd.add("--script")
+    if ctx.attrs.seal != None:
+        cmd.add("--seal", ctx.attrs.seal)
+    if ctx.attrs.strict:
+        cmd.add("--strict")
+    for read in ctx.attrs.reads:
+        cmd.add("--read", read)
     if ctx.attrs.cwd != None:
         cmd.add("--cwd", _resolve(ctx.attrs.cwd, out, deps))
     for key, parts in ctx.attrs.env.items():
@@ -58,7 +64,14 @@ bargo_unit = rule(
         "deps": attrs.list(attrs.dep(providers = [UnitInfo]), default = []),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
         "program": attrs.list(_PART),
+        # Paths outside its package a sealed build script may read, each
+        # followed by `=` and what was there when the command was written.
+        "reads": attrs.list(attrs.string(), default = []),
+        # Set to the unit's name to run a build script sealed.
+        "seal": attrs.option(attrs.string(), default = None),
         # A build script to run, rather than a rustc invocation.
+        # Sealed without reporting what it was denied.
+        "strict": attrs.bool(default = False),
         "script": attrs.bool(default = False),
         "srcs": attrs.list(attrs.source(), default = []),
     },
@@ -79,6 +92,9 @@ def bargo_units(graph):
             cwd = unit.get("cwd"),
             program = unit["program"],
             script = unit.get("script", False),
+            reads = unit.get("reads", []),
+            seal = unit.get("seal"),
+            strict = unit.get("strict", False),
             srcs = glob(unit["srcs"], exclude = _GENERATED),
             visibility = ["PUBLIC"],
         )

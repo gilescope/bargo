@@ -48,6 +48,10 @@ struct Package {
     /// (`cargo::rerun-if-env-changed`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     env: BTreeSet<String>,
+    /// Paths outside the package that its build script reads, or checks
+    /// for. Relative ones are relative to the workspace root.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    read: BTreeSet<String>,
 }
 
 impl BargoLock {
@@ -83,21 +87,44 @@ impl BargoLock {
         if names.is_empty() {
             return Vec::new();
         }
+        let env = &mut self.package(id).env;
+        names
+            .iter()
+            .filter(|n| env.insert(n.to_string()))
+            .cloned()
+            .collect()
+    }
+
+    /// Paths recorded for `id`'s build script.
+    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = &str> {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found
+            .into_iter()
+            .flat_map(|p| p.read.iter().map(String::as_str))
+    }
+
+    /// Records `paths` for `id`'s build script and returns the ones that are new.
+    pub(super) fn learn_reads(&mut self, id: PackageId, paths: BTreeSet<String>) -> Vec<String> {
+        let read = &mut self.package(id).read;
+        let new = paths.into_iter().filter(|path| !read.contains(path));
+        let new: Vec<String> = new.collect();
+        read.extend(new.iter().cloned());
+        new
+    }
+
+    /// The entry for `id`, added if it has none.
+    fn package(&mut self, id: PackageId) -> &mut Package {
         let packages = &mut self.current.packages;
         let at = packages.iter().position(|p| p.is(id)).unwrap_or_else(|| {
             packages.push(Package {
                 name: id.name().to_string(),
                 version: id.version().to_string(),
                 env: BTreeSet::new(),
+                read: BTreeSet::new(),
             });
             packages.len() - 1
         });
-        let env = &mut packages[at].env;
-        names
-            .iter()
-            .filter(|n| env.insert(n.to_string()))
-            .cloned()
-            .collect()
+        &mut packages[at]
     }
 
     /// Writes the lockfile if this build learned anything.

@@ -24,6 +24,7 @@
 
 pub mod action;
 mod lockfile;
+mod seal;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -37,6 +38,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use anyhow::bail;
 use cargo_util::ProcessBuilder;
+use cargo_util::Sha256;
 use cargo_util::paths;
 use cargo_util_schemas::manifest::TomlDebugInfo;
 use itertools::Itertools as _;
@@ -56,6 +58,10 @@ use crate::util::errors::CargoResult;
 const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
 const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
+/// How build scripts are sealed. Unset, a script that is denied a path has
+/// it recorded in `Bargo.lock` and is run again. `strict` only denies: what
+/// `Bargo.lock` lists is all a script can read. `off` lets scripts read anything.
+const SEAL_ENV: &str = "BARGO_SEAL";
 /// Address of the REAPI cache (bazel-remote).
 const CACHE_ENV: &str = "BARGO_CACHE_ADDRESS";
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
@@ -143,7 +149,35 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             let unit = units[name];
             unit.mode.is_run_custom_build() || runner.bcx.roots.contains(unit)
         };
-        let outputs = run_buck2(runner, root, &ready, full)?;
+        let outputs = match run_buck2(runner, root, &ready, full)? {
+            Round::Built(outputs) => outputs,
+            Round::Denied(denied) => {
+                let mut learned = false;
+                for (name, paths) in denied {
+                    let unit = units
+                        .get(&name)
+                        .with_context(|| format!("denial reported for unknown unit `{name}`"))?;
+                    let id = unit.pkg.package_id();
+                    for path in lock.learn_reads(id, paths) {
+                        let reads = format!("build script of `{}` reads `{path}`", id.name());
+                        if let Some(flag) = gctx.locked_flag() {
+                            bail!(
+                                "{reads}, which `Bargo.lock` does not allow\n\
+                                 note: {flag} was passed, so the path cannot be added\n\
+                                 help: build without {flag} to record it, then review `Bargo.lock`"
+                            );
+                        }
+                        gctx.shell().status("Learned", reads)?;
+                        learned = true;
+                    }
+                }
+                if !learned {
+                    bail!("a sealed build script was denied a path that `Bargo.lock` allows");
+                }
+                // Again, with the new paths allowed and in the scripts' cache keys.
+                continue;
+            }
+        };
 
         for name in ready {
             let unit = units[name];
@@ -216,7 +250,7 @@ fn run_buck2(
     root: &Path,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
-) -> CargoResult<BTreeMap<String, Outputs>> {
+) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
     let mut buck2 = Command::new("buck2");
@@ -226,7 +260,8 @@ fn run_buck2(
                 .unwrap_or_default()
                 .split_whitespace(),
         )
-        .args(["build", "--console", "simple"])
+        // All the scripts that are denied something report it in one go.
+        .args(["build", "--console", "simple", "--keep-going"])
         .arg("--build-report")
         .arg(&report)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
@@ -243,12 +278,57 @@ fn run_buck2(
         .context("failed to run `buck2`; is it installed and on PATH?")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
+        let mut denied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for line in stderr.lines() {
+            let fields = line.split_once(seal::DENIED).map(|(_, rest)| rest);
+            let fields = fields.and_then(|rest| rest.strip_prefix('\t'));
+            if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
+                // In the workspace: recorded relative to its root.
+                let inside = path.strip_prefix(action::ROOT);
+                let path = inside.map_or(path, |p| p.trim_start_matches('/'));
+                denied
+                    .entry(unit.to_owned())
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+        }
+        if !denied.is_empty() {
+            return Ok(Round::Denied(denied));
+        }
         gctx.shell().err().write_all(stderr.as_bytes())?;
         bail!("buck2 build failed");
     }
     gctx.shell()
         .verbose(|shell| Ok(shell.err().write_all(stderr.as_bytes())?))?;
-    read_report(&report)
+    Ok(Round::Built(read_report(&report)?))
+}
+
+/// How a round of building ended, if it did not fail outright.
+enum Round {
+    /// Each unit's outputs.
+    Built(BTreeMap<String, Outputs>),
+    /// Sealed build scripts, by unit name, and the paths they were denied.
+    Denied(BTreeMap<String, BTreeSet<String>>),
+}
+
+/// What is at `path`, for a build script's cache key.
+fn identity(path: &Path) -> CargoResult<String> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok("absent".to_owned());
+    };
+    let mut hash = Sha256::new();
+    if metadata.is_dir() {
+        // Reading a directory gives its entries' names, not their contents.
+        let entries = std::fs::read_dir(path)
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+        let names: BTreeSet<_> = entries.filter_map(|e| Some(e.ok()?.file_name())).collect();
+        for name in names {
+            hash.update(name.as_encoded_bytes()).update(b"\0");
+        }
+        return Ok(format!("dir-{}", hash.finish_hex()));
+    }
+    hash.update_path(path)?;
+    Ok(hash.finish_hex())
 }
 
 fn buck2_version() -> String {
@@ -459,8 +539,23 @@ fn export(
         } else {
             (json!([utf8(&paths::resolve_executable(program)?)?]), None)
         };
+        let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
+        let sealed = script && cfg!(target_os = "macos") && seal != "off";
+        let mut reads = Vec::new();
+        for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            let at = identity(&runner.bcx.ws.root().join(path))?;
+            let path = if Path::new(path).is_absolute() {
+                path.to_owned()
+            } else {
+                format!("{}/{path}", action::ROOT)
+            };
+            reads.push(format!("{path}={at}"));
+        }
         exported.push(json!({
             "name": name,
+            "seal": sealed.then_some(name),
+            "strict": sealed && seal == "strict",
+            "reads": reads,
             "script": script,
             "program": program,
             "cwd": cwd,
