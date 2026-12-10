@@ -457,6 +457,18 @@ fn run_buck2(
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
+    // One per line in an argfile: thousands of targets overflow Windows'
+    // 32 KiB command line (os error 206).
+    let mut wanted = vec![format!("root//:{GENERATION}{generation}")];
+    wanted.extend(targets.iter().map(|name| format!("root//:{name}[stderr]")));
+    wanted.extend(
+        targets
+            .iter()
+            .filter(|name| full(name))
+            .map(|name| format!("root//:{name}")),
+    );
+    let argfile = root.join(".bargo/targets.args");
+    paths::write(&argfile, wanted.join("\n") + "\n")?;
     let mut buck2 = Command::new("buck2");
     buck2
         .args(
@@ -469,14 +481,7 @@ fn run_buck2(
         .arg("--build-report")
         .arg(&report)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
-        .arg(format!("root//:{GENERATION}{generation}"))
-        .args(targets.iter().map(|name| format!("root//:{name}[stderr]")))
-        .args(
-            targets
-                .iter()
-                .filter(|name| full(name))
-                .map(|name| format!("root//:{name}")),
-        )
+        .arg("@.bargo/targets.args")
         .current_dir(root);
     // A running daemon learns of the graph bargo just wrote from the file
     // system's change notifications, which can arrive after the build

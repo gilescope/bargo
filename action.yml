@@ -187,5 +187,11 @@ runs:
           cp "$bin/bargo$EXE" "$shim/cargo$EXE"
           # Added last, so first on PATH: ahead of rustup's cargo.
           echo "$shim" >> "$GITHUB_PATH"
+          # rustup's cargo proxy pins the toolchain for everything below it;
+          # bargo is not that proxy. Name rustup's home so a child that moves
+          # HOME (cargo's testsuite does) still finds the default toolchain.
+          if home=$(rustup show home 2>/dev/null); then
+            echo "RUSTUP_HOME=$home" >> "$GITHUB_ENV"
+          fi
         fi
         echo "path=$bin/bargo$EXE" >> "$GITHUB_OUTPUT"
