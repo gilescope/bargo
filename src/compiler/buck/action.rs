@@ -120,8 +120,27 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         allowed.extend(home("RUSTUP_HOME", ".rustup"));
         // The link itself, which is not under what it points to.
         reads.push(format!("{root}/buck-out"));
+        // Read by the system's libraries when a process starts.
+        reads.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
+        // Looking for a program looks at each directory on PATH. Finding
+        // one there is another matter: reading it is denied like any file.
+        let mut searched = Vec::new();
+        let path = var("PATH").map(|path| std::env::split_paths(path).collect::<Vec<_>>());
+        for dir in path.unwrap_or_default() {
+            let way = seal::resolution(&dir);
+            searched.extend(way.passed);
+            reads.extend(way.links);
+        }
+        // An allowed path that is a link, or is reached through one.
+        for read in reads.clone() {
+            let way = seal::resolution(Path::new(&read));
+            searched.extend(way.passed);
+            reads.extend(way.links);
+            reads.extend(way.end);
+        }
         let mut cmd = Command::new(seal::SANDBOX_EXEC);
-        cmd.arg("-p").arg(seal::profile(&tag, &allowed, &reads));
+        cmd.arg("-p")
+            .arg(seal::profile(&tag, &allowed, &reads, &searched));
         cmd.arg(seal::logged(Path::new(&program), &out)?);
         cmd
     } else {

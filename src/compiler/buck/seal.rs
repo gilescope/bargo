@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -43,11 +44,17 @@ const SYSTEM: &[&str] = &[
 ];
 
 /// A `sandbox-exec` profile that denies every read except the system,
-/// everything under `subpaths`, and exactly the paths in `literals`.
+/// everything under `subpaths`, and exactly the paths in `literals`. The
+/// directories in `searched` can be looked at, but not into.
 ///
 /// `tag` is added to the log entry of each denial, so [`denials`] can tell
 /// this script's from any other's.
-pub(super) fn profile(tag: &str, subpaths: &[String], literals: &[String]) -> String {
+pub(super) fn profile(
+    tag: &str,
+    subpaths: &[String],
+    literals: &[String],
+    searched: &[String],
+) -> String {
     let mut profile = format!(
         "(version 1)\n\
          (allow default)\n\
@@ -65,7 +72,12 @@ pub(super) fn profile(tag: &str, subpaths: &[String], literals: &[String]) -> St
         ancestors.extend(Path::new(path).ancestors().skip(1).filter_map(Path::to_str));
     }
     // Resolving a path looks at each directory above it.
-    for path in ["/tmp", "/var", "/etc"].into_iter().chain(ancestors) {
+    let searched = searched.iter().map(String::as_str);
+    for path in ["/tmp", "/var", "/etc"]
+        .into_iter()
+        .chain(ancestors)
+        .chain(searched)
+    {
         profile += &format!("(allow file-read-metadata (literal \"{}\"))\n", quote(path));
     }
     for path in subpaths {
@@ -75,6 +87,63 @@ pub(super) fn profile(tag: &str, subpaths: &[String], literals: &[String]) -> St
         profile += &format!("(allow file-read* (literal \"{}\"))\n", quote(path));
     }
     profile
+}
+
+/// Every path the system looks at to resolve `path`: each directory on the
+/// way, each symbolic link, and each link's target in turn.
+///
+/// A sandbox rule names one path, and a link is a different path from what
+/// it points to, so allowing only `path` would deny the way there.
+pub(super) fn resolution(path: &Path) -> Resolution {
+    let mut seen = Resolution::default();
+    let parts = |path: &Path| {
+        let parts = path.components().rev();
+        parts
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect::<Vec<_>>()
+    };
+    // What is left to walk, last part first.
+    let mut todo = parts(path);
+    let mut at = PathBuf::new();
+    // Bounded, so that a loop of links ends.
+    for _ in 0..4096 {
+        let Some(part) = todo.pop() else { break };
+        if part == Path::new("..") {
+            at.pop();
+            continue;
+        }
+        if part != Path::new(".") {
+            // Pushing the root starts again from it.
+            at.push(part);
+        }
+        let Some(here) = at.to_str().map(str::to_owned) else {
+            return seen;
+        };
+        match std::fs::read_link(&at) {
+            Ok(target) => {
+                seen.links.insert(here);
+                // The target is resolved from the directory the link is in.
+                at.pop();
+                todo.extend(parts(&target));
+            }
+            Err(_) => {
+                seen.passed.insert(here);
+            }
+        }
+    }
+    seen.end = at.to_str().map(str::to_owned);
+    seen
+}
+
+/// What [`resolution`] found.
+#[derive(Default)]
+pub(super) struct Resolution {
+    /// Directories, and at the end the file, that are not links.
+    pub(super) passed: BTreeSet<String>,
+    /// Symbolic links that were followed.
+    pub(super) links: BTreeSet<String>,
+    /// Where it all leads, if that could be worked out.
+    pub(super) end: Option<String>,
 }
 
 /// Name of the copy of the script that is run, in its output directory.

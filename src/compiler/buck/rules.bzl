@@ -81,7 +81,15 @@ bargo_unit = rule(
 # `Bargo.lock` is bargo's own record: what it holds is already in the commands.
 _GENERATED = [".bargo/**", ".buckconfig", "BARGO", "Bargo.lock", "buck-out/**"]
 
+def _generation_impl(_ctx):
+    return [DefaultInfo()]
+
+# Builds nothing. Its name says which graph buck2 has loaded, so bargo can
+# tell when the daemon has not yet seen the one it just wrote.
+bargo_generation = rule(impl = _generation_impl, attrs = {})
+
 def bargo_units(graph):
+    bargo_generation(name = "generation-" + graph["generation"], visibility = ["PUBLIC"])
     for unit in graph["units"]:
         bargo_unit(
             name = unit["name"],

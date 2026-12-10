@@ -62,6 +62,8 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// it recorded in `Bargo.lock` and is run again. `strict` only denies: what
 /// `Bargo.lock` lists is all a script can read. `off` lets scripts read anything.
 const SEAL_ENV: &str = "BARGO_SEAL";
+/// Starts the name of the target that identifies a unit graph.
+const GENERATION: &str = "generation-";
 /// Address of the REAPI cache (bazel-remote).
 const CACHE_ENV: &str = "BARGO_CACHE_ADDRESS";
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
@@ -149,10 +151,16 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             let unit = units[name];
             unit.mode.is_run_custom_build() || runner.bcx.roots.contains(unit)
         };
-        let outputs = match run_buck2(runner, root, &ready, full)? {
+        let generation = graph["generation"].as_str().unwrap_or_default();
+        let outputs = match run_buck2(runner, root, generation, &ready, full)? {
             Round::Built(outputs) => outputs,
             Round::Denied(denied) => {
                 let mut learned = false;
+                let again = denied.iter().map(|(name, paths)| {
+                    let paths = paths.iter().join("`, `");
+                    format!("\n  {name}: `{paths}`")
+                });
+                let again = again.collect::<String>();
                 for (name, paths) in denied {
                     let unit = units
                         .get(&name)
@@ -172,7 +180,11 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
                     }
                 }
                 if !learned {
-                    bail!("a sealed build script was denied a path that `Bargo.lock` allows");
+                    bail!(
+                        "sealed build scripts were denied paths that `Bargo.lock` already \
+                         allows them:{again}\n\
+                         help: set {SEAL_ENV}=off to build without sealing"
+                    );
                 }
                 // Again, with the new paths allowed and in the scripts' cache keys.
                 continue;
@@ -248,6 +260,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
+    generation: &str,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
 ) -> CargoResult<Round> {
@@ -265,6 +278,7 @@ fn run_buck2(
         .arg("--build-report")
         .arg(&report)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
+        .arg(format!("root//:{GENERATION}{generation}"))
         .args(targets.iter().map(|name| format!("root//:{name}[stderr]")))
         .args(
             targets
@@ -273,9 +287,22 @@ fn run_buck2(
                 .map(|name| format!("root//:{name}")),
         )
         .current_dir(root);
-    let output = buck2
-        .output()
-        .context("failed to run `buck2`; is it installed and on PATH?")?;
+    // A running daemon learns of the graph bargo just wrote from the file
+    // system's change notifications, which can arrive after the build
+    // starts. It then has the previous graph, without this generation.
+    // buck2 names one missing target, not necessarily the generation's.
+    let stale = "Unknown target `";
+    let mut tries = 0;
+    let output = loop {
+        let output = buck2
+            .output()
+            .context("failed to run `buck2`; is it installed and on PATH?")?;
+        tries += 1;
+        if tries == 50 || !String::from_utf8_lossy(&output.stderr).contains(stale) {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let mut denied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -565,10 +592,15 @@ fn export(
             "srcs": sources(runner, unit)?,
         }));
     }
-    Ok(json!({
+    let mut graph = json!({
         "bargo": utf8(gctx.cargo_exe()?)?,
         "units": exported,
-    }))
+    });
+    let generation = Sha256::new()
+        .update(graph.to_string().as_bytes())
+        .finish_hex();
+    graph["generation"] = json!(generation[..16]);
+    Ok(graph)
 }
 
 /// The command cargo would run for `unit`, complete with what its build
