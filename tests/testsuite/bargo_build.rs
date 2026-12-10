@@ -1788,3 +1788,23 @@ fn cache_off_builds_with_buck2_alone() {
     let config = std::fs::read_to_string(p.root().join(".buckconfig")).unwrap();
     assert!(!config.contains("buck2_re_client"), "{config}");
 }
+
+/// As rustup's proxy does, `+toolchain` picks the toolchain: bargo installed
+/// as `cargo` takes the proxy's place.
+#[cargo_test]
+fn plus_toolchain_is_handed_to_rustup() {
+    if std::process::Command::new("rustup")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: `rustup` is not on PATH");
+        return;
+    }
+    let p = workspace("foo", "13").build();
+    p.cargo("+bargo-no-such-toolchain build")
+        .with_status(1)
+        .with_stderr_contains("[..]bargo-no-such-toolchain[..]")
+        .with_stderr_does_not_contain("[..]no such command[..]")
+        .run();
+}

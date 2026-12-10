@@ -101,15 +101,36 @@ impl Drop for Token {
 
 /// Runs the wrapper and exits if bargo was started as one, as buck2 starts
 /// it for each action: no configuration to load, and the environment is set
-/// by the wrapper, not inherited. Otherwise returns.
+/// by the wrapper, not inherited. Also takes `+toolchain` as rustup's proxy
+/// would, for bargo installed as `cargo`. Otherwise returns.
 pub fn dispatch() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == SUBCOMMAND) {
-        match main(args) {
-            Ok(code) => std::process::exit(code),
-            Err(e) => crate::exit_with_error(e.into(), &mut cargo_util_terminal::Shell::new()),
-        }
+    let first = args.next();
+    let result = match first.as_ref().and_then(|a| a.to_str()) {
+        Some(SUBCOMMAND) => main(args),
+        Some(plus) if plus.starts_with('+') => with_toolchain(&plus[1..], args),
+        _ => return,
+    };
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => crate::exit_with_error(e.into(), &mut cargo_util_terminal::Shell::new()),
     }
+}
+
+/// Runs bargo again under `rustup run <toolchain>`, which puts that
+/// toolchain's tools first on `PATH`, as `cargo +toolchain` does through
+/// rustup's proxy.
+fn with_toolchain(toolchain: &str, args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
+    let exe = std::env::current_exe().context("cannot find bargo's own path")?;
+    ProcessBuilder::new("rustup")
+        .args(&["run", toolchain])
+        .arg(exe)
+        .args(&args.collect::<Vec<_>>())
+        .exec_replace()
+        .with_context(|| {
+            format!("`+{toolchain}` needs rustup, which runs bargo with that toolchain")
+        })?;
+    Ok(0)
 }
 
 /// Runs one unit's command. Returns the exit code to finish with.
