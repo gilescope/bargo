@@ -285,7 +285,8 @@ memfd.workspace = true
 build-rs.workspace = true
 
 [[bin]]
-name = "cargo"
+name = "bargo"
+path = "src/bin/cargo/main.rs"
 test = false
 doc = false
 
