@@ -84,6 +84,11 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    cached without the paths it looked at in its key.
 const EPOCH: u32 = 1;
 /// Starts the name of the target that identifies a unit graph.
+/// Set to `on` to compile a library's dependents before its code generation
+/// ends. Off by default: see [`metadata_only`] for what it costs.
+const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// Suffix of the name of a library's metadata-only action.
+const META: &str = "-meta";
 const GENERATION: &str = "generation-";
 /// Address of the REAPI cache (bazel-remote).
 const CACHE_ENV: &str = "BARGO_CACHE_ADDRESS";
@@ -533,6 +538,16 @@ fn export(
         })
         .collect();
 
+    // Libraries some dependents need only the metadata of, by the name of the
+    // action that emits it alone. Those dependents need not wait for code
+    // generation: cargo's pipelining, as two actions.
+    let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
+    let metas: BTreeMap<&str, String> = known
+        .iter()
+        .filter(|name| pipeline && runner.rmeta_required(units[**name]))
+        .map(|name| (*name, format!("{name}{META}")))
+        .collect();
+
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -543,6 +558,7 @@ fn export(
             out_dirs: &out_dirs,
             prefix,
             own: name,
+            metas: &metas,
             deps: Vec::new(),
         };
 
@@ -629,7 +645,7 @@ fn export(
             };
             reads.push(format!("{path}={at}"));
         }
-        exported.push(json!({
+        let full = json!({
             "name": name,
             "seal": sealed.then_some(name),
             "strict": sealed && seal == "strict",
@@ -643,7 +659,15 @@ fn export(
             "srcs": sources(runner, unit)?,
             "apply": (!plan.is_empty()).then(|| serde_json::to_string(&plan)).transpose()?,
             "script_outputs": script_outputs,
-        }));
+        });
+        let mut full = full;
+        if let Some(meta) = metas.get(name) {
+            // In the crate hash: both actions need it, or dependents compiled
+            // against the metadata would not link with the library.
+            full["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
+            exported.push(metadata_only(&full, meta)?);
+        }
+        exported.push(full);
     }
     let mut graph = json!({
         "bargo": utf8(gctx.cargo_exe()?)?,
@@ -655,6 +679,26 @@ fn export(
         .finish_hex();
     graph["generation"] = json!(generation[..16]);
     Ok(graph)
+}
+
+/// The twin of a library's action that generates no code, named `name`.
+///
+/// Its `.rmeta` is what dependents compile against. `--emit=metadata` alone
+/// would leave out the MIR that generic and inline items need downstream, so
+/// it emits everything cargo's command does and skips code generation with
+/// `-Zno-codegen`, as buck2's own Rust rules do. That flag is unstable, hence
+/// `RUSTC_BOOTSTRAP`, which the full action must share: it changes the crate
+/// hash, and dependents compiled against this metadata link with that library.
+///
+/// The cost: such a library may use `#![feature]` on a stable toolchain,
+/// which cargo would refuse. Hence opt-in, with `BARGO_PIPELINE=on`.
+fn metadata_only(full: &Value, name: &str) -> CargoResult<Value> {
+    let mut meta = full.clone();
+    meta["name"] = json!(name);
+    let args = meta["args"].as_array_mut().context("unit without args")?;
+    args.push(json!(["-Zno-codegen"]));
+    meta["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
+    Ok(meta)
 }
 
 /// The command cargo would run for `unit`, and the [`Plan`] for adding what
@@ -868,6 +912,8 @@ struct Rewriter<'a> {
     prefix: &'a str,
     /// Name of the unit being rewritten.
     own: &'a str,
+    /// Libraries with a metadata-only action, and its name.
+    metas: &'a BTreeMap<&'a str, String>,
     /// Units whose output directory the command names, in order of first use.
     deps: Vec<&'a str>,
 }
@@ -900,7 +946,15 @@ impl<'a> Rewriter<'a> {
                     if !literal.is_empty() {
                         parts.push(json!(literal));
                     }
-                    parts.push(json!(self.reference(dir.unit)));
+                    // A `.rmeta` comes from the metadata-only action, if
+                    // the library has one; anything else from the full one.
+                    let file = after
+                        .strip_prefix('/')
+                        .and_then(|f| f.split([',', ':', '/']).next());
+                    let meta = file.filter(|f| f.ends_with(".rmeta") && dir.inside.is_none());
+                    let meta = meta.and_then(|_| self.metas.get(dir.unit));
+                    let unit = meta.map_or(dir.unit, String::as_str);
+                    parts.push(json!(self.reference(unit)));
                     literal = dir.inside.map(|sub| format!("/{sub}")).unwrap_or_default();
                     rest = after;
                     continue 'scan;

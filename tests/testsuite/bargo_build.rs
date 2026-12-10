@@ -750,3 +750,91 @@ fn build_script_shares_the_build_jobserver() {
     buck(&p, "build -j 2").run();
     p.process(p.bin("shares")).with_stdout_data("yes\n").run();
 }
+
+#[cargo_test]
+fn library_dependents_compile_against_metadata_only() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("base/src/lib.rs", "pub fn n() -> u32 { 2 }")
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6\n").run();
+
+    // `mid` needs only `base`'s metadata, so it does not wait for `base`'s
+    // code generation: it depends on an action that generates no code.
+    let graph: serde_json::Value = serde_json::from_str(&p.read_file(".bargo/units.json")).unwrap();
+    let units = graph["units"].as_array().unwrap();
+    let unit = |prefix: &str| {
+        units
+            .iter()
+            .find(|u| u["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("no unit named `{prefix}...`"))
+    };
+    let name = |u: &serde_json::Value| u["name"].as_str().unwrap().to_owned();
+    let base_meta = units
+        .iter()
+        .find(|u| name(u).starts_with("base-") && name(u).ends_with("-meta"))
+        .unwrap_or_else(|| panic!("no metadata action for `base`: {}", unit("base-base-")));
+    let emits = |u: &serde_json::Value| u["args"].to_string();
+    assert!(emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    let meta_name = base_meta["name"].as_str().unwrap();
+    let mid = unit("mid-mid-");
+    let deps: Vec<&str> = mid["deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        deps,
+        [meta_name],
+        "`mid` should depend on `base`'s metadata only"
+    );
+}
