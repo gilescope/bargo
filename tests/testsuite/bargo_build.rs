@@ -6,6 +6,7 @@
 
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::path::Path;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -1116,4 +1117,130 @@ fn tests_see_build_script_paths_under_the_project_at_run_time() {
     buck(&p, "test --lib")
         .with_stdout_contains("test data_dir_is_real_at_run_time ... ok")
         .run();
+}
+
+/// The JSON messages bargo printed on stdout, by `reason`.
+fn messages(stdout: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn with_reason<'a>(
+    messages: &'a [serde_json::Value],
+    reason: &'a str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    messages.iter().filter(move |m| m["reason"] == reason)
+}
+
+/// Each message's reason, target and diagnostic text: what both backends
+/// must agree on, unlike paths, timing and freshness.
+fn summary(messages: &[serde_json::Value]) -> Vec<String> {
+    let mut summary: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            let target = &m["target"];
+            let what = format!(
+                "{} {} {}",
+                target["kind"], target["name"], m["profile"]["test"]
+            );
+            match m["reason"].as_str().unwrap() {
+                "compiler-message" => format!("message {what} {}", m["message"]["rendered"]),
+                "compiler-artifact" => {
+                    format!("artifact {what} exe={}", m["executable"].is_string())
+                }
+                "build-script-executed" => format!("script {} {}", m["cfgs"], m["env"]),
+                reason => format!("{reason} {}", m["success"]),
+            }
+        })
+        .collect();
+    summary.sort();
+    summary
+}
+
+#[cargo_test]
+fn json_messages_match_the_job_queue() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rustc-cfg=from_script"); }"#,
+        )
+        .file("src/lib.rs", "pub fn unused_variable() { let x = 1; }")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    let out = buck(&p, "build --message-format=json").run();
+    let all = messages(&out.stdout);
+    let cargo = p
+        .cargo("build --message-format=json")
+        .env("BARGO_BACKEND", "cargo")
+        .run();
+    assert_eq!(summary(&all), summary(&messages(&cargo.stdout)));
+
+    let rendered = with_reason(&all, "compiler-message")
+        .filter_map(|m| m["message"]["rendered"].as_str())
+        .find(|r| r.contains("unused variable: `x`"))
+        .expect("no warning");
+    assert!(
+        !rendered.contains('\x1b'),
+        "colour is for json-diagnostic-rendered-ansi"
+    );
+    let script = with_reason(&all, "build-script-executed").next().unwrap();
+    assert!(Path::new(script["out_dir"].as_str().unwrap()).is_dir());
+    for artifact in with_reason(&all, "compiler-artifact") {
+        if let Some(exe) = artifact["executable"].as_str() {
+            assert!(Path::new(exe).is_file(), "{exe}");
+        }
+    }
+}
+
+#[cargo_test]
+fn json_render_diagnostics_renders_them_on_stderr() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/lib.rs", "pub fn unused_variable() { let x = 1; }")
+        .build();
+
+    let out = buck(&p, "build --message-format=json-render-diagnostics")
+        .with_stderr_contains("[WARNING] unused variable: `x`")
+        .run();
+    let all = messages(&out.stdout);
+    assert_eq!(with_reason(&all, "compiler-message").count(), 0);
+    assert_eq!(with_reason(&all, "compiler-artifact").count(), 1);
+}
+
+#[cargo_test]
+fn json_build_finished_reports_failure() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/lib.rs", "pub fn broken() -> u32 { \"not a number\" }")
+        .build();
+
+    let out = buck(&p, "build --message-format=json")
+        .with_status(101)
+        .with_stderr_contains("[..]buck2 build failed[..]")
+        .run();
+    let all = messages(&out.stdout);
+    let cargo = p
+        .cargo("build --message-format=json")
+        .env("BARGO_BACKEND", "cargo")
+        .with_status(101)
+        .with_stderr_contains("[..]could not compile[..]")
+        .run();
+    assert_eq!(summary(&all), summary(&messages(&cargo.stdout)));
+    let error = with_reason(&all, "compiler-message")
+        .next()
+        .expect("no error message");
+    assert_eq!(error["message"]["level"], "error");
+    let finished: Vec<_> = with_reason(&all, "build-finished").collect();
+    assert_eq!(
+        finished,
+        [&serde_json::json!({"reason": "build-finished", "success": false})]
+    );
 }

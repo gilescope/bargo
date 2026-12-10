@@ -364,13 +364,23 @@ fn emit_build_output(
     out_dir: &Path,
     package_id: PackageId,
 ) -> CargoResult<()> {
+    state.stdout(build_output_message(output, out_dir, package_id))?;
+    Ok(())
+}
+
+/// The [`machine_message::BuildScript`] JSON string for a build script's output.
+pub(super) fn build_output_message(
+    output: &BuildOutput,
+    out_dir: &Path,
+    package_id: PackageId,
+) -> String {
     let library_paths = output
         .library_paths
         .iter()
         .map(|l| l.as_ref().display().to_string())
         .collect::<Vec<_>>();
 
-    let msg = machine_message::BuildScript {
+    machine_message::BuildScript {
         package_id: package_id.to_spec(),
         linked_libs: &output.library_links,
         linked_paths: &library_paths,
@@ -378,9 +388,7 @@ fn emit_build_output(
         env: &output.env,
         out_dir,
     }
-    .to_json_string();
-    state.stdout(msg)?;
-    Ok(())
+    .to_json_string()
 }
 
 /// The command that runs `unit`'s build script, with every environment

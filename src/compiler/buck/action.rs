@@ -48,6 +48,12 @@ pub(super) const JOBSERVER: &str = "buck-out/bargo-jobserver";
 /// unit, then the three times in seconds since the Unix epoch.
 pub(super) const TIMINGS: &str = "buck-out/bargo-timings.tsv";
 
+/// Where a failed compile leaves rustc's diagnostics, one file per unit,
+/// if the directory exists: bargo creates it for `--message-format=json`.
+/// buck2 keeps no outputs of a failed action, so they cannot come back the
+/// way a successful action's do. Never stale: failures are not cached.
+pub(super) const FAILED: &str = "buck-out/bargo-failed";
+
 /// Seconds since the Unix epoch, for [`TIMINGS`].
 fn now() -> f64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -312,6 +318,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         std::io::stderr().write_all(&output.stderr)?;
     } else {
         show_diagnostics(&output.stderr)?;
+        let failed = Path::new(root).join(FAILED);
+        if !output.status.success()
+            && failed.is_dir()
+            && let Some(unit) = &unit
+        {
+            write(&failed.join(unit), &output.stderr)?;
+        }
     }
     write(&stderr, &output.stderr)?;
     Ok(output.status.code().unwrap_or(1))

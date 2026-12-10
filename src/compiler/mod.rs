@@ -711,6 +711,76 @@ fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option
     }
 }
 
+/// What a [`machine_message::Artifact`] says about a unit, but its files.
+///
+/// Owned, so that it can be moved into a [`Work`].
+pub(crate) struct ArtifactInfo {
+    package_id: PackageId,
+    manifest_path: PathBuf,
+    target: Target,
+    profile: Profile,
+    mode: CompileMode,
+    features: Vec<String>,
+    executable: Option<PathBuf>,
+}
+
+impl ArtifactInfo {
+    pub(crate) fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Self> {
+        let mut target = Target::clone(&unit.target);
+        if let TargetSourcePath::Metabuild = target.src_path() {
+            // Give it something to serialize.
+            let path = unit
+                .pkg
+                .manifest()
+                .metabuild_path(build_runner.bcx.ws.build_dir());
+            target.set_src_path(TargetSourcePath::Path(path));
+        }
+        Ok(ArtifactInfo {
+            package_id: unit.pkg.package_id(),
+            manifest_path: PathBuf::from(unit.pkg.manifest_path()),
+            target,
+            profile: unit.profile.clone(),
+            mode: unit.mode,
+            features: unit.features.iter().map(|s| s.to_string()).collect(),
+            executable: build_runner.get_executable(unit)?,
+        })
+    }
+
+    /// The `compiler-artifact` message for the unit's `filenames`.
+    pub(crate) fn message(&self, filenames: Vec<PathBuf>, fresh: bool) -> String {
+        let profile = &self.profile;
+        let debuginfo = match profile.debuginfo.into_inner() {
+            TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
+            TomlDebugInfo::Limited => machine_message::ArtifactDebuginfo::Int(1),
+            TomlDebugInfo::Full => machine_message::ArtifactDebuginfo::Int(2),
+            TomlDebugInfo::LineDirectivesOnly => {
+                machine_message::ArtifactDebuginfo::Named("line-directives-only")
+            }
+            TomlDebugInfo::LineTablesOnly => {
+                machine_message::ArtifactDebuginfo::Named("line-tables-only")
+            }
+        };
+        let art_profile = machine_message::ArtifactProfile {
+            opt_level: profile.opt_level.as_str(),
+            debuginfo: Some(debuginfo),
+            debug_assertions: profile.debug_assertions,
+            overflow_checks: profile.overflow_checks,
+            test: self.mode.is_any_test(),
+        };
+        machine_message::Artifact {
+            package_id: self.package_id.to_spec(),
+            manifest_path: self.manifest_path.clone(),
+            target: &self.target,
+            profile: art_profile,
+            features: self.features.clone(),
+            filenames,
+            executable: self.executable.clone(),
+            fresh,
+        }
+        .to_json_string()
+    }
+}
+
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
 fn link_targets(
@@ -721,22 +791,8 @@ fn link_targets(
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
     let export_dir = build_runner.files().export_dir();
-    let package_id = unit.pkg.package_id();
-    let manifest_path = PathBuf::from(unit.pkg.manifest_path());
-    let profile = unit.profile.clone();
-    let unit_mode = unit.mode;
-    let features = unit.features.iter().map(|s| s.to_string()).collect();
     let json_messages = bcx.build_config.emit_json();
-    let executable = build_runner.get_executable(unit)?;
-    let mut target = Target::clone(&unit.target);
-    if let TargetSourcePath::Metabuild = target.src_path() {
-        // Give it something to serialize.
-        let path = unit
-            .pkg
-            .manifest()
-            .metabuild_path(build_runner.bcx.ws.build_dir());
-        target.set_src_path(TargetSourcePath::Path(path));
-    }
+    let info = ArtifactInfo::new(build_runner, unit)?;
 
     Ok(Work::new(move |state| {
         // If we're a "root crate", e.g., the target of this compilation, then we
@@ -766,37 +822,7 @@ fn link_targets(
         }
 
         if json_messages {
-            let debuginfo = match profile.debuginfo.into_inner() {
-                TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
-                TomlDebugInfo::Limited => machine_message::ArtifactDebuginfo::Int(1),
-                TomlDebugInfo::Full => machine_message::ArtifactDebuginfo::Int(2),
-                TomlDebugInfo::LineDirectivesOnly => {
-                    machine_message::ArtifactDebuginfo::Named("line-directives-only")
-                }
-                TomlDebugInfo::LineTablesOnly => {
-                    machine_message::ArtifactDebuginfo::Named("line-tables-only")
-                }
-            };
-            let art_profile = machine_message::ArtifactProfile {
-                opt_level: profile.opt_level.as_str(),
-                debuginfo: Some(debuginfo),
-                debug_assertions: profile.debug_assertions,
-                overflow_checks: profile.overflow_checks,
-                test: unit_mode.is_any_test(),
-            };
-
-            let msg = machine_message::Artifact {
-                package_id: package_id.to_spec(),
-                manifest_path,
-                target: &target,
-                profile: art_profile,
-                features,
-                filenames: destinations,
-                executable,
-                fresh,
-            }
-            .to_json_string();
-            state.stdout(msg)?;
+            state.stdout(info.message(destinations, fresh))?;
         }
         Ok(())
     }))

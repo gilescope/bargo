@@ -51,7 +51,9 @@ use serde_json::json;
 
 use self::apply::Plan;
 use self::lockfile::BargoLock;
+use super::ArtifactInfo;
 use super::CompileKind;
+use super::MessageFormat;
 use super::Unit;
 use super::build_runner::BuildRunner;
 use super::build_runner::UnitHash;
@@ -62,6 +64,8 @@ use super::custom_build::Severity;
 use crate::context::GlobalContext;
 use crate::util;
 use crate::util::errors::CargoResult;
+use crate::util::machine_message;
+use crate::util::machine_message::Message as _;
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
 const BACKEND_ENV: &str = "BARGO_BACKEND";
@@ -181,6 +185,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     // library a doctest links, as rustdoc runs after the build with
     // `--extern` and `-L dependency=` naming those paths.
     let doctest_deps = doctest_libraries(runner);
+    let json = runner.bcx.build_config.emit_json();
     let mut uplifted: BTreeSet<&str> = BTreeSet::new();
     for name in all.iter().copied() {
         let unit = units[name];
@@ -188,7 +193,11 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         // asked for it, such as an integration test that runs the binary.
         let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
         let root = runner.bcx.roots.contains(unit);
-        if !unit.mode.is_run_custom_build() && (root || copied || doctest_deps.contains(&unit)) {
+        // JSON readers load proc-macros from the files they are told of,
+        // as rust-analyzer does.
+        let loaded = json && unit.target.proc_macro();
+        let doctest = doctest_deps.contains(&unit);
+        if !unit.mode.is_run_custom_build() && (root || copied || loaded || doctest) {
             uplifted.insert(name);
         }
     }
@@ -205,12 +214,28 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if let Some(recorder) = &recorder {
             recorder.ready()?;
         }
+        let failed = root.join(action::FAILED);
+        if json {
+            if failed.exists() {
+                paths::remove_dir_all(&failed)?;
+            }
+            paths::create_dir_all(&failed)?;
+        }
         // Only scripts and uplifted units are fetched in full. For the rest
         // the saved stderr is enough, so on a cache hit their libraries stay
         // in the cache unless an action that runs here needs them.
         let full = |name: &str| units[name].mode.is_run_custom_build() || uplifted.contains(name);
         let generation = graph["generation"].as_str().unwrap_or_default();
-        let outputs = match run_buck2(runner, root, generation, &targets, full)? {
+        let round = run_buck2(runner, root, generation, &targets, full);
+        if round.is_err() && json {
+            for name in all.iter().copied() {
+                let stderr = failed.join(name);
+                if stderr.exists() {
+                    replay_diagnostics(runner, units[name], &stderr)?;
+                }
+            }
+        }
+        let outputs = match round? {
             Round::Built(outputs) => outputs,
             Round::Denied(denied) => {
                 learn_reads(gctx, &units, &mut lock, denied)?;
@@ -259,7 +284,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             if let Some(stderr) = &out_of(name)?.stderr
                 && !unit.mode.is_run_custom_build()
             {
-                replay_diagnostics(gctx, &root.join(stderr))?;
+                replay_diagnostics(runner, unit, &root.join(stderr))?;
             }
             if uplifted.contains(name) {
                 let out = out_of(name)?.out.as_ref();
@@ -269,6 +294,12 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         }
         for (_, unit, out, parsed) in scripts {
             report_script(runner, unit, &parsed.log_messages)?;
+            if json {
+                let out_dir = runner.files().out_dir(unit);
+                let package_id = unit.pkg.package_id();
+                let msg = custom_build::build_output_message(&parsed, &out_dir, package_id);
+                writeln!(gctx.shell().out(), "{msg}")?;
+            }
             custom_build::record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
         }
@@ -278,6 +309,17 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     lock.save(gctx, &buck2_version())?;
     for (name, out) in &root_outputs {
         uplift(runner, units[*name], out)?;
+    }
+    if json {
+        for unit in units.values().filter(|u| !u.mode.is_run_custom_build()) {
+            // As the job queue does: the files that are there, at the paths
+            // they were copied to.
+            let outputs = runner.outputs(unit)?;
+            let there = outputs.iter().filter(|o| o.path.exists());
+            let files = there.map(|o| o.hardlink.as_ref().unwrap_or(&o.path).clone());
+            let msg = ArtifactInfo::new(runner, unit)?.message(files.collect(), false);
+            writeln!(gctx.shell().out(), "{msg}")?;
+        }
     }
     if let Some(recorder) = recorder {
         recorder.finish(runner, &units)?;
@@ -1310,14 +1352,48 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
 }
 
 /// Shows the warnings a unit's compilation produced, including on a cache hit.
-fn replay_diagnostics(gctx: &GlobalContext, stderr: &Path) -> CargoResult<()> {
+fn replay_diagnostics(runner: &BuildRunner<'_, '_>, unit: &Unit, stderr: &Path) -> CargoResult<()> {
     let Ok(diagnostics) = std::fs::read_to_string(stderr) else {
         return Ok(());
     };
-    for line in diagnostics.lines() {
-        if let Some(Some(text)) = action::rendered(line) {
-            gctx.shell().print_ansi_stderr(text.as_bytes())?;
+    let mut shell = runner.bcx.gctx.shell();
+    let MessageFormat::Json {
+        render_diagnostics: false,
+        ansi,
+        ..
+    } = runner.bcx.build_config.message_format
+    else {
+        for line in diagnostics.lines() {
+            if let Some(Some(text)) = action::rendered(line) {
+                shell.print_ansi_stderr(text.as_bytes())?;
+            }
         }
+        return Ok(());
+    };
+    for line in diagnostics.lines() {
+        let Ok(mut message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        // Not artifact notifications and the like, which cargo keeps to itself.
+        if message["$message_type"] != "diagnostic" {
+            continue;
+        }
+        // Nor rustc's summary, as the job queue leaves those out too.
+        let text = message["message"].as_str().unwrap_or_default();
+        if text.starts_with("aborting due to") || text.ends_with(" emitted") {
+            continue;
+        }
+        // rustc is always asked for colour, so the choice can be made here.
+        if !ansi && let Some(rendered) = message["rendered"].as_str() {
+            message["rendered"] = anstream::adapter::strip_str(rendered).to_string().into();
+        }
+        let msg = machine_message::FromCompiler {
+            package_id: unit.pkg.package_id().to_spec(),
+            manifest_path: unit.pkg.manifest_path(),
+            target: &unit.target,
+            message: serde_json::value::to_raw_value(&message)?,
+        };
+        writeln!(shell.out(), "{}", msg.to_json_string())?;
     }
     Ok(())
 }

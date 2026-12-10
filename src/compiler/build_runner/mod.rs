@@ -10,6 +10,7 @@ use crate::compiler::locking::LockManager;
 use crate::compiler::{self, Unit, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
+use crate::util::machine_message::{self, Message as _};
 use crate::workspace::PackageId;
 use anyhow::{Context as _, bail};
 use cargo_util::paths;
@@ -227,7 +228,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.prepare()?;
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
-        super::buck::build(&self)?;
+        let built = super::buck::build(&self);
+        if self.bcx.build_config.emit_json() {
+            let success = built.is_ok();
+            let msg = machine_message::BuildFinished { success }.to_json_string();
+            writeln!(self.bcx.gctx.shell().out(), "{msg}")?;
+        }
+        built?;
         self.finish(false)
     }
 
@@ -427,7 +434,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// Returns the executable for the specified unit (if any).
-    pub fn get_executable(&mut self, unit: &Unit) -> CargoResult<Option<PathBuf>> {
+    pub fn get_executable(&self, unit: &Unit) -> CargoResult<Option<PathBuf>> {
         let is_binary = unit.target.is_executable();
         let is_test = unit.mode.is_any_test();
         if !unit.mode.generates_executable() || !(is_binary || is_test) {
