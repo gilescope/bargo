@@ -212,7 +212,30 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         // Now that we've figured out everything that we're going to do, do it!
         queue.execute(&mut self)?;
+        self.finish(true)
+    }
 
+    /// Like [`BuildRunner::compile`], but the units are built by buck2.
+    #[tracing::instrument(skip_all)]
+    pub fn compile_buck(mut self) -> CargoResult<Compilation<'gctx>> {
+        let _lock = self
+            .bcx
+            .gctx
+            .acquire_package_cache_lock(CacheLockMode::Shared)?;
+        self.lto = super::lto::generate(self.bcx)?;
+        self.prepare_units()?;
+        self.prepare()?;
+        custom_build::build_map(&mut self)?;
+        self.check_collisions()?;
+        super::buck::build(&self)?;
+        self.finish(false)
+    }
+
+    /// Collects the result of a finished build into [`Compilation`].
+    ///
+    /// `depinfo` is false for the buck2 backend, which keeps no fingerprints
+    /// to derive dep-info files from.
+    fn finish(mut self, depinfo: bool) -> CargoResult<Compilation<'gctx>> {
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
             .bcx
@@ -297,7 +320,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 });
             }
 
-            super::output_depinfo(&mut self, unit)?;
+            if depinfo {
+                super::output_depinfo(&mut self, unit)?;
+            }
         }
 
         for (script_meta, output) in self.build_script_outputs.lock().unwrap().iter() {

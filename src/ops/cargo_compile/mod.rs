@@ -206,6 +206,8 @@ fn compile_ws<'a>(
     let build_runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
         build_runner.dry_run()
+    } else if crate::compiler::buck::enabled(bcx.gctx)? {
+        build_runner.compile_buck()
     } else {
         build_runner.compile(exec)
     }
