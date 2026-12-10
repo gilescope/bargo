@@ -45,6 +45,10 @@ fn skip_reason() -> Option<String> {
 macro_rules! require_buck {
     () => {
         if let Some(reason) = skip_reason() {
+            // Where buck2 is set up on purpose, as in bargo's CI, a skip is a failure.
+            if std::env::var_os("BARGO_TESTS_REQUIRE_BUCK").is_some() {
+                panic!("buck2 backend test cannot run: {reason}");
+            }
             eprintln!("skipping buck2 backend test: {reason}");
             return;
         }
@@ -1618,7 +1622,7 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
         )
         .file(
             ".gitignore",
-            "/target\n/buck-out\n/.bargo\n/.bargo.buck\n/.buckconfig\n",
+            "/target\n/buck-out\n/.bargo\n/.bargo.buck\n/.buckconfig\n/.buckroot\n",
         )
         .file("stamped/build.rs", &script)
         .file(
@@ -1716,4 +1720,43 @@ fn buck_backend_asked_for_requires_buck2() {
         .with_status(101)
         .with_stderr_contains("[ERROR] `buck2` is not on PATH[..]")
         .run();
+}
+
+/// Another build's `target/` can hold FIFOs (cargo's own testsuite leaves some);
+/// buck2 hashing one would block forever.
+#[cfg(unix)]
+#[cargo_test]
+fn default_target_dir_is_ignored_with_another_target_dir() {
+    require_buck!();
+    let p = workspace("foo", "10").build();
+    std::fs::create_dir_all(p.root().join("target/tmp")).unwrap();
+    let fifo = p.root().join("target/tmp/blocks-when-read");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    p.cargo("build --target-dir out")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .run();
+}
+
+/// buck2 takes the outermost `.buckconfig` as its project root; a workspace
+/// inside another buck2 project (or another bargo build) must stay its own root.
+#[cargo_test]
+fn workspace_inside_another_buck2_project_is_its_own_root() {
+    require_buck!();
+    let p = workspace("outer/foo", "11").build();
+    std::fs::write(p.root().join("../.buckconfig"), "[cells]\nroot = .\n").unwrap();
+    p.cargo("build")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 11\n")
+        .run();
+    assert!(!p.root().join("../buck-out").exists());
 }

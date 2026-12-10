@@ -1377,10 +1377,19 @@ fn write_project(
             buckconfig.display()
         );
     }
-    let mut ignore = vec![".git".to_owned(), "buck-out".to_owned()];
+    // `target` too when the build goes elsewhere: other builds' output there
+    // (FIFOs included, which block buck2's hashing forever) is never a source.
+    let mut ignore = vec![
+        ".git".to_owned(),
+        "buck-out".to_owned(),
+        "target".to_owned(),
+    ];
     let target_dir = runner.bcx.ws.target_dir();
     if let Ok(rel) = target_dir.as_path_unlocked().strip_prefix(root) {
-        ignore.push(utf8(rel)?.to_owned());
+        let rel = utf8(rel)?;
+        if !rel.starts_with("target/") && rel != "target" {
+            ignore.push(rel.to_owned());
+        }
     }
     let config = format!(
         "{GENERATED}\
@@ -1418,6 +1427,9 @@ fn write_project(
     paths::create_dir_all(root.join(".bargo/platforms"))?;
     // Unchanged files are left alone so the buck2 daemon keeps its state.
     paths::write_if_changed(buckconfig, config)?;
+    // buck2 takes the outermost `.buckconfig` as its root; this marker stops
+    // the search here when the workspace sits inside another buck2 project.
+    paths::write_if_changed(root.join(".buckroot"), "")?;
     // Buildfiles of earlier versions, named `BARGO`.
     let old_files = [
         ("BARGO", BUILD_FILE),
