@@ -415,6 +415,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         // Keeps the checkout's absolute path out of debuginfo and `file!()`.
         all.push(format!("--remap-path-prefix={root}=.").into());
     }
+    let programs = leading_programs(&all);
+    cmd.args(all.drain(..programs));
     match argfile_text(&all)?.filter(|_| !script) {
         Some(text) => {
             // In the action's own scratch, so it is not part of the output
@@ -616,6 +618,15 @@ const MAX_TEXT: u64 = 4 << 20;
 /// Windows refuses a command line over 32 KiB (os error 206).
 const ARGFILE_OVER: usize = 24 << 10;
 
+/// How many arguments come before the first flag: the programs a wrapper
+/// such as clippy-driver runs (`clippy-driver <rustc> <flags>`), which it
+/// reads from its command line, not from an argfile.
+fn leading_programs(args: &[OsString]) -> usize {
+    args.iter()
+        .take_while(|a| !a.to_string_lossy().starts_with('-'))
+        .count()
+}
+
 /// The text of an `@argfile` for `args`, one argument a line, if they are
 /// too long for a command line.
 fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
@@ -706,6 +717,15 @@ mod tests {
     fn a_long_command_line_goes_in_an_argfile_one_argument_a_line() {
         let long = "L".repeat(ARGFILE_OVER);
         let text = argfile_text(&os(&["--cfg", &long])).unwrap().unwrap();
+        assert_eq!(text, format!("--cfg\n{long}"));
+    }
+
+    #[test]
+    fn a_wrapper_keeps_the_rustc_it_wraps_on_the_command_line() {
+        let long = "L".repeat(ARGFILE_OVER);
+        let args = os(&["/toolchain/bin/rustc", "--cfg", &long]);
+        assert_eq!(leading_programs(&args), 1);
+        let text = argfile_text(&args[1..]).unwrap().unwrap();
         assert_eq!(text, format!("--cfg\n{long}"));
     }
 

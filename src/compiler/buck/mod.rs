@@ -493,13 +493,10 @@ fn run_buck2(
     );
     let argfile = root.join(".bargo/targets.args");
     paths::write(&argfile, wanted.join("\n") + "\n")?;
+    let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
     let mut buck2 = Command::new("buck2");
     buck2
-        .args(
-            gctx.get_env(BUCK2_ARGS_ENV)
-                .unwrap_or_default()
-                .split_whitespace(),
-        )
+        .args(buck2_args.split_whitespace())
         // All the scripts that are denied something report it in one go.
         .args(["build", "--console", "simple", "--keep-going"])
         .arg("--build-report")
@@ -527,6 +524,16 @@ fn run_buck2(
         let watcher = tries == 1 && text.contains(looped);
         if tries == 50 || !(text.contains(stale) || watcher) {
             break output;
+        }
+        if tries == 20 {
+            // Still the old graph after 2 s: the daemon's watcher has lost
+            // events (seen in CI after a test run's churn under `target/`).
+            // A new daemon reads the files afresh.
+            let _ = Command::new("buck2")
+                .args(buck2_args.split_whitespace())
+                .arg("kill")
+                .current_dir(root)
+                .output();
         }
         std::thread::sleep(Duration::from_millis(100));
     };
