@@ -127,16 +127,7 @@ impl BargoLock {
     /// absolute one is this machine's business.
     pub(super) fn learn_reads(&mut self, id: PackageId, paths: BTreeSet<String>) -> Vec<String> {
         let mut new = Vec::new();
-        // Whatever a script read in the repository, what it learned is the
-        // commit: the files git reads differ between clones of one commit.
-        let paths: BTreeSet<String> = paths
-            .into_iter()
-            .map(|path| match path.strip_prefix(GIT_DIR) {
-                Some(rest) if rest.is_empty() || rest.starts_with('/') => GIT_DIR.to_owned(),
-                _ => path,
-            })
-            .collect();
-        for path in paths {
+        for path in collapse_git(paths) {
             if self.reads(id).any(|known| known == path) {
                 continue;
             }
@@ -220,10 +211,36 @@ impl BargoLock {
 }
 
 /// Reads a lockfile; a missing one is empty.
+/// `reads` with every path in the repository as the repository: whatever a
+/// script read there, what it learned is the commit, and the files git
+/// reads differ between clones of one commit.
+fn collapse_git(reads: BTreeSet<String>) -> BTreeSet<String> {
+    let in_git = |path: &str| {
+        let rest = path.strip_prefix(GIT_DIR);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    reads
+        .into_iter()
+        .map(|path| {
+            if in_git(&path) {
+                GIT_DIR.to_owned()
+            } else {
+                path
+            }
+        })
+        .collect()
+}
+
 fn read(path: &Path) -> CargoResult<Contents> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            toml::from_str(&text).with_context(|| format!("failed to parse `{}`", path.display()))
+            let mut contents: Contents = toml::from_str(&text)
+                .with_context(|| format!("failed to parse `{}`", path.display()))?;
+            // Recorded before reads in the repository were collapsed.
+            for package in &mut contents.packages {
+                package.read = collapse_git(std::mem::take(&mut package.read));
+            }
+            Ok(contents)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Contents::default()),
         Err(e) => Err(e).with_context(|| format!("failed to read `{}`", path.display())),
@@ -252,5 +269,24 @@ impl Package {
 
     fn is(&self, id: PackageId) -> bool {
         self.name == id.name().as_str() && self.version == id.version().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_under_the_repository_collapse_to_it() {
+        let recorded = [
+            "Cargo.toml",
+            ".git/HEAD",
+            ".git/objects/19",
+            ".github/x",
+            ".git",
+        ];
+        let collapsed = collapse_git(recorded.iter().map(|s| s.to_string()).collect());
+        let expected = ["Cargo.toml", ".git", ".github/x"];
+        assert_eq!(collapsed, expected.iter().map(|s| s.to_string()).collect());
     }
 }
