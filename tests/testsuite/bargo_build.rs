@@ -30,6 +30,9 @@ fn skip_reason() -> Option<String> {
         return Some("`buck2` is not on PATH".to_string());
     }
     let address = std::env::var("BARGO_CACHE_ADDRESS").unwrap_or_else(|_| DEFAULT_CACHE.into());
+    if address == "off" {
+        return None;
+    }
     let host = address.rsplit("//").next().unwrap();
     let reachable = host
         .to_socket_addrs()
@@ -1759,4 +1762,29 @@ fn workspace_inside_another_buck2_project_is_its_own_root() {
         .with_stdout_data("answer 11\n")
         .run();
     assert!(!p.root().join("../buck-out").exists());
+}
+
+/// Where no REAPI cache can run (bazel-remote has no Windows build), buck2
+/// still builds, with its local cache only.
+#[cargo_test]
+fn cache_off_builds_with_buck2_alone() {
+    let found = std::process::Command::new("buck2")
+        .arg("--version")
+        .output();
+    if !found.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping buck2 backend test: `buck2` is not on PATH");
+        return;
+    }
+    let p = workspace("foo", "12").build();
+    p.cargo("build -v")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 12\n")
+        .run();
+    let config = std::fs::read_to_string(p.root().join(".buckconfig")).unwrap();
+    assert!(!config.contains("buck2_re_client"), "{config}");
 }

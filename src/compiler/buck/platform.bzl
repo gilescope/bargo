@@ -15,8 +15,8 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
         executor_config = CommandExecutorConfig(
             local_enabled = True,
             remote_enabled = False,
-            remote_cache_enabled = True,
-            allow_cache_uploads = True,
+            remote_cache_enabled = ctx.attrs.cache,
+            allow_cache_uploads = ctx.attrs.cache,
             remote_execution_use_case = "buck2-default",
             remote_execution_properties = {},
             use_windows_path_separators = False,
@@ -29,4 +29,4 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
         ExecutionPlatformRegistrationInfo(platforms = [platform]),
     ]
 
-cache_platform = rule(impl = _impl, attrs = {})
+cache_platform = rule(impl = _impl, attrs = {"cache": attrs.bool(default = True)})
