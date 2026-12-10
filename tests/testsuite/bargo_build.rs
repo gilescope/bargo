@@ -7,6 +7,8 @@
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crate::prelude::*;
 use cargo_test_support::Project;
@@ -335,6 +337,13 @@ fn plaintext_cache_on_another_host_is_refused() {
 #[cargo_test]
 fn bargo_lock_is_not_an_input_of_the_root_package() {
     require_buck!();
+    // The cache outlives the test run: without something new to compile, an
+    // earlier run's upload would hide a miss.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let main = format!(r#"fn main() {{ println!("rootpkg {nonce}"); }}"#);
     let package = |name: &str| {
         project()
             .at(name)
@@ -347,7 +356,7 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
                     edition = "2024"
                 "#,
             )
-            .file("src/main.rs", r#"fn main() { println!("rootpkg 7141"); }"#)
+            .file("src/main.rs", &main)
             // Something to learn, so that a `Bargo.lock` is written.
             .file(
                 "build.rs",
