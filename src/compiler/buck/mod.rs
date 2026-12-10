@@ -1150,6 +1150,11 @@ fn write_project(
          [buildfile]\n\
          name = BARGO\n\
          \n\
+         [buck2]\n\
+         # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
+         # under load slows each compiler 1.4-1.75x; cargo does not lower them.\n\
+         macos_qos_class = skip_lowering\n\
+         \n\
          [project]\n\
          ignore = {ignore}\n\
          \n\
