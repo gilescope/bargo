@@ -495,6 +495,10 @@ fn run_buck2(
     // starts. It then has the previous graph, without this generation.
     // buck2 names one missing target, not necessarily the generation's.
     let stale = "Unknown target `";
+    // The Linux file watcher fails the next build when a symbolic link loop
+    // turns up under the project, ignored parts included (cargo's testsuite
+    // makes one in `target/`), and is fine again after.
+    let looped = "symbolic link loop about";
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
     let output = loop {
@@ -502,7 +506,9 @@ fn run_buck2(
             .output()
             .context("failed to run `buck2`; is it installed and on PATH?")?;
         tries += 1;
-        if tries == 50 || !String::from_utf8_lossy(&output.stderr).contains(stale) {
+        let text = String::from_utf8_lossy(&output.stderr);
+        let watcher = tries == 1 && text.contains(looped);
+        if tries == 50 || !(text.contains(stale) || watcher) {
             break output;
         }
         std::thread::sleep(Duration::from_millis(100));

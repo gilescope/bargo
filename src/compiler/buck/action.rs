@@ -409,11 +409,25 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    cmd.args(args.map(|a| expand(a)));
-    cmd.args(extra_args);
+    let mut all: Vec<OsString> = args.map(|a| expand(a).into()).collect();
+    all.extend(extra_args);
     if !script {
         // Keeps the checkout's absolute path out of debuginfo and `file!()`.
-        cmd.arg(format!("--remap-path-prefix={root}=."));
+        all.push(format!("--remap-path-prefix={root}=.").into());
+    }
+    match argfile_text(&all)?.filter(|_| !script) {
+        Some(text) => {
+            // In the action's scratch, so it is not part of the output.
+            let scratch = std::env::var_os("BUCK_SCRATCH_PATH").map(PathBuf::from);
+            let dir = Path::new(root).join(scratch.unwrap_or_else(std::env::temp_dir));
+            let file = dir.join("rustc.args");
+            paths::create_dir_all(&dir)?;
+            paths::write(&file, text)?;
+            cmd.arg(format!("@{}", file.display()));
+        }
+        None => {
+            cmd.args(all);
+        }
     }
     if let Some(cwd) = &cwd {
         cmd.current_dir(cwd);
@@ -596,6 +610,30 @@ fn unroot(out: &Path, out_dir: Option<&str>, root: &str) -> CargoResult<()> {
 /// Larger files are left as they are: generated code is small.
 const MAX_TEXT: u64 = 4 << 20;
 
+/// Past this many bytes of arguments rustc gets them in an `@argfile`:
+/// Windows refuses a command line over 32 KiB (os error 206).
+const ARGFILE_OVER: usize = 24 << 10;
+
+/// The text of an `@argfile` for `args`, one argument a line, if they are
+/// too long for a command line.
+fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
+    let len: usize = args.iter().map(|a| a.len() + 1).sum();
+    if len <= ARGFILE_OVER {
+        return Ok(None);
+    }
+    let args = args
+        .iter()
+        .map(|a| a.to_str().context("an argument to rustc is not UTF-8"))
+        .collect::<CargoResult<Vec<_>>>()?;
+    if let Some(bad) = args.iter().find(|a| a.contains('\n')) {
+        bail!(
+            "the arguments to rustc are {len} bytes, too many for a command line, \
+             and `{bad}` holds a newline, which an argfile cannot"
+        );
+    }
+    Ok(Some(args.join("\n")))
+}
+
 /// A script's `OUT_DIR` as this checkout sees it: if a file in it names
 /// [`ROOT`] or [`OUT_DIR`], a copy of the directory with the paths put back in
 /// those files (`OUT_DIR` as the copy itself) and links to the rest, under
@@ -647,4 +685,32 @@ fn out_dir_view(out_dir: &Path, root: &str) -> CargoResult<Option<PathBuf>> {
         }
     }
     Ok(Some(view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_short_command_line_stays_on_the_command_line() {
+        assert_eq!(argfile_text(&os(&["--crate-name", "x"])).unwrap(), None);
+    }
+
+    #[test]
+    fn a_long_command_line_goes_in_an_argfile_one_argument_a_line() {
+        let long = "L".repeat(ARGFILE_OVER);
+        let text = argfile_text(&os(&["--cfg", &long])).unwrap().unwrap();
+        assert_eq!(text, format!("--cfg\n{long}"));
+    }
+
+    #[test]
+    fn an_argument_with_a_newline_cannot_go_in_an_argfile() {
+        let long = "L".repeat(ARGFILE_OVER);
+        let err = argfile_text(&os(&["a\nb", &long])).unwrap_err();
+        assert!(err.to_string().contains("newline"), "{err}");
+    }
 }
