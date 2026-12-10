@@ -429,8 +429,8 @@ fn learn_reads(
             let reads = format!("build script of `{}` reads `{path}`", id.name());
             // Only what `Bargo.lock` would hold: another machine has other
             // paths, and the flag is not about those.
-            if let Some(flag) = gctx
-                .locked_flag()
+            if let Some(flag) = lock
+                .locked_flag(gctx)
                 .filter(|_| Path::new(&path).is_relative())
             {
                 bail!(
