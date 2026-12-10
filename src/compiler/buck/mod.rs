@@ -758,7 +758,10 @@ fn export(
             let value = value
                 .to_str()
                 .with_context(|| format!("`{key}` is not UTF-8"))?;
-            let value = if key == paths::dylib_path_envvar() {
+            let value = if key == "CARGO" {
+                // Where bargo is installed differs between machines.
+                json!([format!("{}/{WRAPPER}", action::ROOT)])
+            } else if key == paths::dylib_path_envvar() {
                 // Build-directory entries would name cargo's layout, which is not built.
                 let kept = std::env::split_paths(value).filter(|p| !p.starts_with(target_dir));
                 paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?, true)
@@ -833,7 +836,7 @@ fn export(
         exported.push(full);
     }
     let mut graph = json!({
-        "bargo": utf8(gctx.cargo_exe()?)?,
+        "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
         "units": exported,
     });
@@ -1023,6 +1026,38 @@ fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> Carg
             built.display()
         )
     })
+}
+
+/// Where actions find bargo, relative to the workspace root: a link to the
+/// running bargo. Its path is in every action's key, so it is the same
+/// wherever bargo is installed; what bargo's actions do is keyed by
+/// [`EPOCH`].
+const WRAPPER: &str = ".bargo/bin/bargo";
+
+/// Points [`WRAPPER`] at `exe`, replacing it in one step: another bargo may
+/// be building in this checkout.
+fn link_wrapper(root: &Path, exe: &Path) -> CargoResult<()> {
+    let link = root.join(WRAPPER);
+    if std::fs::read_link(&link).is_ok_and(|to| to == exe) {
+        return Ok(());
+    }
+    let dir = link.parent().expect("WRAPPER is in a directory");
+    paths::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".bargo.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    symlink_file(exe, &tmp)
+        .and_then(|()| std::fs::rename(&tmp, &link))
+        .with_context(|| format!("failed to link `{}` to `{}`", link.display(), exe.display()))
+}
+
+#[cfg(unix)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(original, link)
 }
 
 #[cfg(unix)]
@@ -1295,6 +1330,7 @@ fn write_project(
     let units = serde_json::to_string_pretty(graph)? + "\n";
 
     link_buck_out(root, target_dir.as_path_unlocked())?;
+    link_wrapper(root, runner.bcx.gctx.cargo_exe()?)?;
     paths::create_dir_all(root.join(".bargo/platforms"))?;
     // Unchanged files are left alone so the buck2 daemon keeps its state.
     paths::write_if_changed(buckconfig, config)?;

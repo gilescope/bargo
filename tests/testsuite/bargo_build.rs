@@ -128,17 +128,21 @@ fn builds_workspace_and_runs() {
 fn second_checkout_hits_cache() {
     require_buck!();
     // The same sources in two directories: the second must compile nothing.
-    let a = workspace("a", "4242").build();
-    buck(&a, "build -v").run();
+    // The same command in both: a whole-workspace build makes `util` a
+    // primary package, which is part of its key.
+    // Unique, so nothing an earlier run cached is reused.
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app").run();
 
-    let b = workspace("b", "4242").build();
+    let b = workspace("b", &answer).build();
     // Only `app` is asked for, so `util` is an intermediate: a whole-workspace
     // build would rightly fetch its library into `target/debug`.
     buck(&b, "build -v -p app")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("app"))
-        .with_stdout_data("answer 4242\n")
+        .with_stdout_data(format!("answer {answer}\n"))
         .run();
 
     // On a full hit only the binary is wanted: the library it was linked
@@ -1639,4 +1643,33 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("stamped")).with_stdout_data("7").run();
+}
+
+#[cargo_test]
+fn bargo_installed_elsewhere_hits_cache() {
+    require_buck!();
+    // As a CI image installing bargo where a laptop builds it: where bargo
+    // lives is not what its actions do.
+    // Unique, so nothing an earlier run cached is reused.
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app").run();
+
+    let elsewhere = paths::root().join("installed/bin");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let bargo = elsewhere.join("bargo");
+    std::fs::copy(crate::utils::cargo_exe(), &bargo).unwrap();
+    let b = workspace("b", &answer).build();
+    b.process(&bargo)
+        .arg("build")
+        .arg("-v")
+        .arg("-p")
+        .arg("app")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
 }
