@@ -1244,3 +1244,109 @@ fn json_build_finished_reports_failure() {
         [&serde_json::json!({"reason": "build-finished", "success": false})]
     );
 }
+
+#[cargo_test]
+fn doctests_match_the_job_queue_in_awkward_cases() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "awkward"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                shout = { path = "shout" }
+
+                [dev-dependencies]
+                only_in_docs = { path = "only_in_docs" }
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/generated.txt"), "from the script").unwrap();
+                    println!("cargo::rustc-cfg=scripted");
+                    println!("cargo::rustc-check-cfg=cfg(scripted)");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// Reads what the build script wrote, at doctest compile time.
+                /// ```
+                /// let text = include_str!(concat!(env!("OUT_DIR"), "/generated.txt"));
+                /// assert_eq!(text, "from the script");
+                /// assert!(awkward::scripted());
+                /// ```
+                pub fn scripted() -> bool { cfg!(scripted) }
+
+                /// A proc-macro dependency and a dev-dependency.
+                /// ```
+                /// assert_eq!(shout::shout!(), "LOUD");
+                /// assert_eq!(only_in_docs::VALUE, 3);
+                /// ```
+                /// ```compile_fail
+                /// let x: u32 = "not a number";
+                /// ```
+                /// ```should_panic
+                /// panic!("expected");
+                /// ```
+                /// ```no_run
+                /// loop {}
+                /// ```
+                pub fn uses_macros() {}
+            "#,
+        )
+        .file(
+            "shout/Cargo.toml",
+            r#"
+                [package]
+                name = "shout"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "shout/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn shout(_: TokenStream) -> TokenStream { "\"LOUD\"".parse().unwrap() }
+            "#,
+        )
+        .file(
+            "only_in_docs/Cargo.toml",
+            &basic_manifest("only_in_docs", "0.1.0"),
+        )
+        .file("only_in_docs/src/lib.rs", "pub const VALUE: u32 = 3;")
+        .build();
+
+    let results = |stdout: &[u8]| {
+        let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|l| l.starts_with("test ") || l.starts_with("test result"))
+            .map(|l| l.split("; finished").next().unwrap().to_owned())
+            .collect();
+        lines.sort();
+        lines
+    };
+    let buck = buck(&p, "test --doc").run();
+    let cargo = p.cargo("test --doc").env("BARGO_BACKEND", "cargo").run();
+    let buck = results(&buck.stdout);
+    assert_eq!(buck, results(&cargo.stdout));
+    // Edition 2024 merges doctests into groups, each with its own summary.
+    let ok = buck
+        .iter()
+        .filter(|l| l.starts_with("test src/") && l.ends_with("... ok"));
+    assert_eq!(ok.count(), 5, "{buck:#?}");
+}
