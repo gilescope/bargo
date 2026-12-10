@@ -96,6 +96,19 @@ impl Drop for Token {
     }
 }
 
+/// Runs the wrapper and exits if bargo was started as one, as buck2 starts
+/// it for each action: no configuration to load, and the environment is set
+/// by the wrapper, not inherited. Otherwise returns.
+pub fn dispatch() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == SUBCOMMAND) {
+        match main(args) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => crate::exit_with_error(e.into(), &mut cargo_util_terminal::Shell::new()),
+        }
+    }
+}
+
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
     clippy::disallowed_methods,

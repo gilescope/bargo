@@ -29,6 +29,7 @@ mod apply;
 mod lockfile;
 mod seal;
 mod timing;
+mod upstream;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -52,21 +53,24 @@ use serde_json::json;
 
 use self::apply::Plan;
 use self::lockfile::BargoLock;
-use super::ArtifactInfo;
+use super::BuildOutput;
 use super::CompileKind;
 use super::MessageFormat;
 use super::Unit;
 use super::build_runner::BuildRunner;
 use super::build_runner::UnitHash;
 use super::custom_build;
-use super::custom_build::LinkConsumer;
-use super::custom_build::ScriptTargets;
 use super::custom_build::Severity;
+use crate::compiler::Compilation;
 use crate::context::GlobalContext;
 use crate::util;
+use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use upstream::ArtifactInfo;
+use upstream::LinkConsumer;
+use upstream::ScriptTargets;
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
 pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
@@ -165,7 +169,29 @@ pub(crate) fn enabled(gctx: &GlobalContext) -> CargoResult<bool> {
 
 /// Builds every unit of `runner` with buck2 and puts the root units' outputs
 /// where the rest of cargo expects to find them.
-pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+/// Like [`BuildRunner::compile`], but the units are built by buck2.
+#[tracing::instrument(skip_all)]
+pub(crate) fn compile<'gctx>(
+    mut runner: BuildRunner<'_, 'gctx>,
+) -> CargoResult<Compilation<'gctx>> {
+    let gctx = runner.bcx.gctx;
+    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+    runner.lto = super::lto::generate(runner.bcx)?;
+    runner.prepare_units()?;
+    runner.prepare()?;
+    custom_build::build_map(&mut runner)?;
+    runner.check_collisions()?;
+    let built = build(&runner);
+    if runner.bcx.build_config.emit_json() {
+        let success = built.is_ok();
+        let msg = machine_message::BuildFinished { success }.to_json_string();
+        writeln!(gctx.shell().out(), "{msg}")?;
+    }
+    built?;
+    runner.finish(false)
+}
+
+fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
     let units = named_units(runner)?;
@@ -270,7 +296,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             let stdout = paths::read_bytes(&root.join(out).join(action::SCRIPT_STDOUT))?;
             let stdout = action::replace(&stdout, generated.as_bytes(), utf8(&out_dir)?.as_bytes());
             let stdout = action::replace(&stdout, action::ROOT.as_bytes(), utf8(root)?.as_bytes());
-            let parsed = custom_build::parse_script_output(runner, unit, &stdout, &out_dir)?;
+            let parsed = parse_script_output(runner, unit, &stdout, &out_dir)?;
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
             let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
@@ -301,10 +327,10 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             if json {
                 let out_dir = runner.files().out_dir(unit);
                 let package_id = unit.pkg.package_id();
-                let msg = custom_build::build_output_message(&parsed, &out_dir, package_id);
+                let msg = upstream::build_output_message(&parsed, &out_dir, package_id);
                 writeln!(gctx.shell().out(), "{msg}")?;
             }
-            custom_build::record_script_output(runner, unit, parsed);
+            record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
         }
         break;
@@ -545,6 +571,35 @@ fn buck2_version() -> String {
     let output = Command::new("buck2").arg("--version").output();
     let version = output.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     version.unwrap_or_default()
+}
+
+/// Parses what `unit`'s build script printed, as it was saved to `stdout`.
+///
+/// `generated_out_dir` is the `OUT_DIR` the script saw; paths under it are
+/// reported relative to the unit's own `OUT_DIR` instead.
+fn parse_script_output(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    stdout: &[u8],
+    generated_out_dir: &Path,
+) -> CargoResult<BuildOutput> {
+    BuildOutput::parse(
+        stdout,
+        unit.pkg.library().map(|t| t.crate_name()),
+        &unit.pkg.to_string(),
+        generated_out_dir,
+        &runner.files().out_dir(unit),
+        runner.bcx.gctx.nightly_features_allowed,
+        unit.pkg.targets(),
+        &unit.pkg.rust_version().cloned(),
+    )
+}
+
+/// Makes a build script's parsed output available to the units that use it.
+fn record_script_output(runner: &BuildRunner<'_, '_>, unit: &Unit, output: BuildOutput) {
+    let metadata = runner.get_run_build_script_metadata(unit);
+    let mut outputs = runner.build_script_outputs.lock().unwrap();
+    outputs.insert(unit.pkg.package_id(), metadata, output);
 }
 
 /// Whether `unit`, a build script run, already has its output.
@@ -930,7 +985,7 @@ fn command<'a>(
         let known = known.iter();
         let known = known.map(|(output, links, name)| (*output, links.as_deref(), name.as_str()));
         let any = gctx.cli_unstable().any_build_script_metadata;
-        custom_build::apply_dep_metadata_env(&mut cmd, known, any);
+        upstream::apply_dep_metadata_env(&mut cmd, known, any);
         plan.any_build_script_metadata = any;
         return Ok((cmd, plan, names));
     }
@@ -955,7 +1010,7 @@ fn command<'a>(
                 )),
             }
         }
-        super::apply_native_deps(&mut cmd, &known, pass_l_flag, &consumer);
+        upstream::apply_native_deps(&mut cmd, &known, pass_l_flag, &consumer);
         plan.pass_l_flag = pass_l_flag;
         plan.consumer = Some(consumer);
 
@@ -970,7 +1025,7 @@ fn command<'a>(
                     None => known.push(outputs.get(*hash).with_context(|| missing(*hash))?),
                 }
             }
-            super::apply_plugin_deps(&mut cmd, known.into_iter(), host)?;
+            upstream::apply_plugin_deps(&mut cmd, known.into_iter(), host)?;
         }
     }
     let mut known = Vec::new();
@@ -983,7 +1038,7 @@ fn command<'a>(
             None => known.extend(outputs.get(hash)),
         }
     }
-    super::apply_custom_flags(&mut cmd, known.into_iter());
+    upstream::apply_custom_flags(&mut cmd, known.into_iter());
     Ok((cmd, plan, names))
 }
 

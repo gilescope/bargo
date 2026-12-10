@@ -19,10 +19,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::action;
-use crate::compiler::custom_build;
+use super::upstream;
+use super::upstream::LinkConsumer;
+use super::upstream::ScriptTargets;
 use crate::compiler::custom_build::BuildOutput;
-use crate::compiler::custom_build::LinkConsumer;
-use crate::compiler::custom_build::ScriptTargets;
 use crate::util::errors::CargoResult;
 
 /// How to apply build-script output to one unit's command.
@@ -97,17 +97,17 @@ impl Plan {
                 .map(|(at, own)| (&parsed[*at], *own))
                 .collect();
             let consumer = self.consumer.clone().unwrap_or_default();
-            crate::compiler::apply_native_deps(cmd, &to_link, self.pass_l_flag, &consumer);
+            upstream::apply_native_deps(cmd, &to_link, self.pass_l_flag, &consumer);
         }
         if !self.plugins.is_empty() {
             let plugins = self.plugins.iter().map(|at| &parsed[*at]);
             // Paths a host dependency's script reports in the build output.
-            crate::compiler::apply_plugin_deps(cmd, plugins, Path::new(root))?;
+            upstream::apply_plugin_deps(cmd, plugins, Path::new(root))?;
         }
-        crate::compiler::apply_custom_flags(cmd, self.custom.iter().map(|at| &parsed[*at]));
+        upstream::apply_custom_flags(cmd, self.custom.iter().map(|at| &parsed[*at]));
         let deps = self.dep_metadata.iter();
         let deps = deps.map(|(at, links, name)| (&parsed[*at], links.as_deref(), name.as_str()));
-        custom_build::apply_dep_metadata_env(cmd, deps, self.any_build_script_metadata);
+        upstream::apply_dep_metadata_env(cmd, deps, self.any_build_script_metadata);
         Ok(())
     }
 }
@@ -133,7 +133,7 @@ impl Script {
             &out_dir,
             &out_dir,
             self.nightly_features_allowed,
-            &self.targets,
+            &self.targets.targets(),
             &msrv,
         )
     }

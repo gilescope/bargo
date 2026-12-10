@@ -585,78 +585,74 @@ fn rustc(
 
         Ok(())
     }));
-}
 
-// Add all relevant `-L` and `-l` flags from dependencies (now calculated and
-// present in `state`) to the command provided.
-fn add_native_deps(
-    rustc: &mut ProcessBuilder,
-    build_script_outputs: &BuildScriptOutputs,
-    build_scripts: &BuildScripts,
-    pass_l_flag: bool,
-    target: &Target,
-    current_id: PackageId,
-    mode: CompileMode,
-) -> CargoResult<()> {
-    let mut to_link = Vec::new();
-    for key in build_scripts.to_link.iter() {
-        let output = build_script_outputs.get(key.1).ok_or_else(|| {
-            internal(format!(
-                "couldn't find build script output for {}/{}",
-                key.0, key.1
-            ))
-        })?;
-        to_link.push((output, key.0 == current_id));
-    }
-    let consumer = custom_build::LinkConsumer::new(target, mode);
-    apply_native_deps(rustc, &to_link, pass_l_flag, &consumer);
-    Ok(())
-}
+    // Add all relevant `-L` and `-l` flags from dependencies (now calculated and
+    // present in `state`) to the command provided.
+    fn add_native_deps(
+        rustc: &mut ProcessBuilder,
+        build_script_outputs: &BuildScriptOutputs,
+        build_scripts: &BuildScripts,
+        pass_l_flag: bool,
+        target: &Target,
+        current_id: PackageId,
+        mode: CompileMode,
+    ) -> CargoResult<()> {
+        let mut library_paths = vec![];
 
-/// The core of [`add_native_deps`], free of the build context: the script
-/// outputs to link, in order, each with whether it is the current package's.
-pub(crate) fn apply_native_deps(
-    rustc: &mut ProcessBuilder,
-    to_link: &[(&BuildOutput, bool)],
-    pass_l_flag: bool,
-    consumer: &custom_build::LinkConsumer,
-) {
-    let mut library_paths = vec![];
-    for (output, _) in to_link {
-        library_paths.extend(output.library_paths.iter());
-    }
-
-    // NOTE: This very intentionally does not use the derived ord from LibraryPath because we need to
-    // retain relative ordering within the same type (i.e. not lexicographic). The use of a stable sort
-    // is also important here because it ensures that paths of the same type retain the same relative
-    // ordering (for an unstable sort to work here, the list would need to retain the idx of each element
-    // and then sort by that idx when the type is equivalent.
-    library_paths.sort_by_key(|p| match p {
-        LibraryPath::CargoArtifact(_) => 0,
-        LibraryPath::External(_) => 1,
-    });
-
-    for path in library_paths.iter() {
-        rustc.arg("-L").arg(path.as_ref());
-    }
-
-    for (output, current) in to_link {
-        if *current && pass_l_flag {
-            for name in output.library_links.iter() {
-                rustc.arg("-l").arg(name);
-            }
+        for key in build_scripts.to_link.iter() {
+            let output = build_script_outputs.get(key.1).ok_or_else(|| {
+                internal(format!(
+                    "couldn't find build script output for {}/{}",
+                    key.0, key.1
+                ))
+            })?;
+            library_paths.extend(output.library_paths.iter());
         }
 
-        for (lt, arg) in &output.linker_args {
-            // There was an unintentional change where cdylibs were
-            // allowed to be passed via transitive dependencies. This
-            // clause should have been kept in the `if` block above. For
-            // now, continue allowing it for cdylib only.
-            // See https://github.com/rust-lang/cargo/issues/9562
-            if lt.applies(consumer) && (*current || *lt == LinkArgTarget::Cdylib) {
-                rustc.arg("-C").arg(format!("link-arg={}", arg));
+        // NOTE: This very intentionally does not use the derived ord from LibraryPath because we need to
+        // retain relative ordering within the same type (i.e. not lexicographic). The use of a stable sort
+        // is also important here because it ensures that paths of the same type retain the same relative
+        // ordering (for an unstable sort to work here, the list would need to retain the idx of each element
+        // and then sort by that idx when the type is equivalent.
+        library_paths.sort_by_key(|p| match p {
+            LibraryPath::CargoArtifact(_) => 0,
+            LibraryPath::External(_) => 1,
+        });
+
+        for path in library_paths.iter() {
+            rustc.arg("-L").arg(path.as_ref());
+        }
+
+        for key in build_scripts.to_link.iter() {
+            let output = build_script_outputs.get(key.1).ok_or_else(|| {
+                internal(format!(
+                    "couldn't find build script output for {}/{}",
+                    key.0, key.1
+                ))
+            })?;
+
+            if key.0 == current_id {
+                if pass_l_flag {
+                    for name in output.library_links.iter() {
+                        rustc.arg("-l").arg(name);
+                    }
+                }
+            }
+
+            for (lt, arg) in &output.linker_args {
+                // There was an unintentional change where cdylibs were
+                // allowed to be passed via transitive dependencies. This
+                // clause should have been kept in the `if` block above. For
+                // now, continue allowing it for cdylib only.
+                // See https://github.com/rust-lang/cargo/issues/9562
+                if lt.applies_to(target, mode)
+                    && (key.0 == current_id || *lt == LinkArgTarget::Cdylib)
+                {
+                    rustc.arg("-C").arg(format!("link-arg={}", arg));
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -711,76 +707,6 @@ fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option
     }
 }
 
-/// What a [`machine_message::Artifact`] says about a unit, but its files.
-///
-/// Owned, so that it can be moved into a [`Work`].
-pub(crate) struct ArtifactInfo {
-    package_id: PackageId,
-    manifest_path: PathBuf,
-    target: Target,
-    profile: Profile,
-    mode: CompileMode,
-    features: Vec<String>,
-    executable: Option<PathBuf>,
-}
-
-impl ArtifactInfo {
-    pub(crate) fn new(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Self> {
-        let mut target = Target::clone(&unit.target);
-        if let TargetSourcePath::Metabuild = target.src_path() {
-            // Give it something to serialize.
-            let path = unit
-                .pkg
-                .manifest()
-                .metabuild_path(build_runner.bcx.ws.build_dir());
-            target.set_src_path(TargetSourcePath::Path(path));
-        }
-        Ok(ArtifactInfo {
-            package_id: unit.pkg.package_id(),
-            manifest_path: PathBuf::from(unit.pkg.manifest_path()),
-            target,
-            profile: unit.profile.clone(),
-            mode: unit.mode,
-            features: unit.features.iter().map(|s| s.to_string()).collect(),
-            executable: build_runner.get_executable(unit)?,
-        })
-    }
-
-    /// The `compiler-artifact` message for the unit's `filenames`.
-    pub(crate) fn message(&self, filenames: Vec<PathBuf>, fresh: bool) -> String {
-        let profile = &self.profile;
-        let debuginfo = match profile.debuginfo.into_inner() {
-            TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
-            TomlDebugInfo::Limited => machine_message::ArtifactDebuginfo::Int(1),
-            TomlDebugInfo::Full => machine_message::ArtifactDebuginfo::Int(2),
-            TomlDebugInfo::LineDirectivesOnly => {
-                machine_message::ArtifactDebuginfo::Named("line-directives-only")
-            }
-            TomlDebugInfo::LineTablesOnly => {
-                machine_message::ArtifactDebuginfo::Named("line-tables-only")
-            }
-        };
-        let art_profile = machine_message::ArtifactProfile {
-            opt_level: profile.opt_level.as_str(),
-            debuginfo: Some(debuginfo),
-            debug_assertions: profile.debug_assertions,
-            overflow_checks: profile.overflow_checks,
-            test: self.mode.is_any_test(),
-        };
-        machine_message::Artifact {
-            package_id: self.package_id.to_spec(),
-            manifest_path: self.manifest_path.clone(),
-            target: &self.target,
-            profile: art_profile,
-            features: self.features.clone(),
-            filenames,
-            executable: self.executable.clone(),
-            fresh,
-        }
-        .to_json_string()
-    }
-}
-
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
 fn link_targets(
@@ -791,8 +717,22 @@ fn link_targets(
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
     let export_dir = build_runner.files().export_dir();
+    let package_id = unit.pkg.package_id();
+    let manifest_path = PathBuf::from(unit.pkg.manifest_path());
+    let profile = unit.profile.clone();
+    let unit_mode = unit.mode;
+    let features = unit.features.iter().map(|s| s.to_string()).collect();
     let json_messages = bcx.build_config.emit_json();
-    let info = ArtifactInfo::new(build_runner, unit)?;
+    let executable = build_runner.get_executable(unit)?;
+    let mut target = Target::clone(&unit.target);
+    if let TargetSourcePath::Metabuild = target.src_path() {
+        // Give it something to serialize.
+        let path = unit
+            .pkg
+            .manifest()
+            .metabuild_path(build_runner.bcx.ws.build_dir());
+        target.set_src_path(TargetSourcePath::Path(path));
+    }
 
     Ok(Work::new(move |state| {
         // If we're a "root crate", e.g., the target of this compilation, then we
@@ -822,7 +762,37 @@ fn link_targets(
         }
 
         if json_messages {
-            state.stdout(info.message(destinations, fresh))?;
+            let debuginfo = match profile.debuginfo.into_inner() {
+                TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
+                TomlDebugInfo::Limited => machine_message::ArtifactDebuginfo::Int(1),
+                TomlDebugInfo::Full => machine_message::ArtifactDebuginfo::Int(2),
+                TomlDebugInfo::LineDirectivesOnly => {
+                    machine_message::ArtifactDebuginfo::Named("line-directives-only")
+                }
+                TomlDebugInfo::LineTablesOnly => {
+                    machine_message::ArtifactDebuginfo::Named("line-tables-only")
+                }
+            };
+            let art_profile = machine_message::ArtifactProfile {
+                opt_level: profile.opt_level.as_str(),
+                debuginfo: Some(debuginfo),
+                debug_assertions: profile.debug_assertions,
+                overflow_checks: profile.overflow_checks,
+                test: unit_mode.is_any_test(),
+            };
+
+            let msg = machine_message::Artifact {
+                package_id: package_id.to_spec(),
+                manifest_path,
+                target: &target,
+                profile: art_profile,
+                features,
+                filenames: destinations,
+                executable,
+                fresh,
+            }
+            .to_json_string();
+            state.stdout(msg)?;
         }
         Ok(())
     }))
@@ -837,27 +807,13 @@ fn add_plugin_deps(
     build_scripts: &BuildScripts,
     root_output: &Path,
 ) -> CargoResult<()> {
-    let mut outputs = Vec::new();
+    let var = paths::dylib_path_envvar();
+    let search_path = rustc.get_env(var).unwrap_or_default();
+    let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
     for (pkg_id, metadata) in &build_scripts.plugins {
         let output = build_script_outputs
             .get(*metadata)
             .ok_or_else(|| internal(format!("couldn't find libs for plugin dep {}", pkg_id)))?;
-        outputs.push(output);
-    }
-    apply_plugin_deps(rustc, outputs.into_iter(), root_output)
-}
-
-/// The core of [`add_plugin_deps`]: the outputs of the build scripts of
-/// host-only dependencies.
-pub(crate) fn apply_plugin_deps<'a>(
-    rustc: &mut ProcessBuilder,
-    outputs: impl Iterator<Item = &'a BuildOutput>,
-    root_output: &Path,
-) -> CargoResult<()> {
-    let var = paths::dylib_path_envvar();
-    let search_path = rustc.get_env(var).unwrap_or_default();
-    let mut search_path = env::split_paths(&search_path).collect::<Vec<_>>();
-    for output in outputs {
         search_path.append(&mut filter_dynamic_search_path(
             output.library_paths.iter().map(AsRef::as_ref),
             root_output,
@@ -1830,30 +1786,22 @@ fn add_custom_flags(
     metadata_vec: Option<Vec<UnitHash>>,
 ) -> CargoResult<()> {
     if let Some(metadata_vec) = metadata_vec {
-        let outputs = metadata_vec.into_iter();
-        let outputs = outputs.filter_map(|metadata| build_script_outputs.get(metadata));
-        apply_custom_flags(cmd, outputs);
+        for metadata in metadata_vec {
+            if let Some(output) = build_script_outputs.get(metadata) {
+                for cfg in output.cfgs.iter() {
+                    cmd.arg("--cfg").arg(cfg);
+                }
+                for check_cfg in &output.check_cfgs {
+                    cmd.arg("--check-cfg").arg(check_cfg);
+                }
+                for (name, value) in output.env.iter() {
+                    cmd.env(name, value);
+                }
+            }
+        }
     }
 
     Ok(())
-}
-
-/// The core of [`add_custom_flags`]: the outputs of the package's own build scripts.
-pub(crate) fn apply_custom_flags<'a>(
-    cmd: &mut ProcessBuilder,
-    outputs: impl Iterator<Item = &'a BuildOutput>,
-) {
-    for output in outputs {
-        for cfg in output.cfgs.iter() {
-            cmd.arg("--cfg").arg(cfg);
-        }
-        for check_cfg in &output.check_cfgs {
-            cmd.arg("--check-cfg").arg(check_cfg);
-        }
-        for (name, value) in output.env.iter() {
-            cmd.env(name, value);
-        }
-    }
 }
 
 /// Generate a list of `-L` arguments

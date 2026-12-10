@@ -10,7 +10,6 @@ use crate::compiler::locking::LockManager;
 use crate::compiler::{self, Unit, UserIntent, artifact};
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::errors::CargoResult;
-use crate::util::machine_message::{self, Message as _};
 use crate::workspace::PackageId;
 use anyhow::{Context as _, bail};
 use cargo_util::paths;
@@ -216,33 +215,11 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.finish(true)
     }
 
-    /// Like [`BuildRunner::compile`], but the units are built by buck2.
-    #[tracing::instrument(skip_all)]
-    pub fn compile_buck(mut self) -> CargoResult<Compilation<'gctx>> {
-        let _lock = self
-            .bcx
-            .gctx
-            .acquire_package_cache_lock(CacheLockMode::Shared)?;
-        self.lto = super::lto::generate(self.bcx)?;
-        self.prepare_units()?;
-        self.prepare()?;
-        custom_build::build_map(&mut self)?;
-        self.check_collisions()?;
-        let built = super::buck::build(&self);
-        if self.bcx.build_config.emit_json() {
-            let success = built.is_ok();
-            let msg = machine_message::BuildFinished { success }.to_json_string();
-            writeln!(self.bcx.gctx.shell().out(), "{msg}")?;
-        }
-        built?;
-        self.finish(false)
-    }
-
     /// Collects the result of a finished build into [`Compilation`].
     ///
     /// `depinfo` is false for the buck2 backend, which keeps no fingerprints
     /// to derive dep-info files from.
-    fn finish(mut self, depinfo: bool) -> CargoResult<Compilation<'gctx>> {
+    pub(crate) fn finish(mut self, depinfo: bool) -> CargoResult<Compilation<'gctx>> {
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
             .bcx
@@ -632,7 +609,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// Check if any output file name collision happens.
     /// See <https://github.com/rust-lang/cargo/issues/6313> for more.
     #[tracing::instrument(skip_all)]
-    fn check_collisions(&self) -> CargoResult<()> {
+    pub(crate) fn check_collisions(&self) -> CargoResult<()> {
         let mut output_collisions = HashMap::default();
         let describe_collision = |unit: &Unit, other_unit: &Unit| -> String {
             format!(

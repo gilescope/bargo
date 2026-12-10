@@ -1,4 +1,3 @@
-use cargo::compiler::buck::action;
 use cargo::util::{self, CargoResult, closest_msg, command_prelude};
 use cargo::workspace::features;
 use cargo_util::{ProcessBuilder, ProcessError};
@@ -25,15 +24,7 @@ mod commands;
 use crate::command_prelude::*;
 
 fn main() {
-    // An action buck2 runs for one unit: no configuration to load, and its
-    // environment is set by the wrapper, not inherited.
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == action::SUBCOMMAND) {
-        match action::main(args) {
-            Ok(code) => std::process::exit(code),
-            Err(e) => cargo::exit_with_error(e.into(), &mut Shell::new()),
-        }
-    }
+    cargo::compiler::buck::action::dispatch(); // bargo: returns unless run as a buck2 action
 
     let _guard = setup_logger();
 
