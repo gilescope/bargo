@@ -1,0 +1,191 @@
+name: setup-bargo
+description: >-
+  bargo, a drop-in cargo that builds with buck2, plus a build cache kept between
+  runs: bazel-remote on Linux and macOS, buck2's local cache on Windows (bazel-remote
+  does not build there).
+author: gilescope
+branding:
+  icon: package
+  color: purple
+
+inputs:
+  as-cargo:
+    description: >-
+      Put bargo first on PATH as `cargo`, so every later `cargo` (and anything
+      that runs cargo by name) is bargo.
+    default: "false"
+  max-size-gb:
+    description: bazel-remote's on-disk cap in GiB; keep it inside the GHA cache budget.
+    default: "2"
+  grpc-port:
+    description: Localhost port bazel-remote serves the REAPI on.
+    default: "9092"
+
+outputs:
+  bargo:
+    description: Path of the installed bargo binary.
+    value: ${{ steps.bargo.outputs.path }}
+
+# Pins: buck2 2026-12-01 and bazel-remote 2.6.4. Neither publishes checksums;
+# these are the SHA-256 of the assets as first downloaded. To bump, download each
+# asset, hash it, and replace version and sums together.
+
+runs:
+  using: composite
+  steps:
+    - name: Platform
+      id: os
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) triple=x86_64-unknown-linux-gnu; br=linux-amd64 ;;
+          Linux-ARM64) triple=aarch64-unknown-linux-gnu; br=linux-arm64 ;;
+          macOS-ARM64) triple=aarch64-apple-darwin; br=darwin-arm64 ;;
+          macOS-X64) triple=x86_64-apple-darwin; br=darwin-amd64 ;;
+          Windows-X64) triple=x86_64-pc-windows-msvc; br= ;;
+          Windows-ARM64) triple=aarch64-pc-windows-msvc; br= ;;
+          *) echo "::error::setup-bargo: unsupported runner $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+        exe=
+        if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+        { echo "triple=$triple"; echo "br=$br"; echo "exe=$exe"; } >> "$GITHUB_OUTPUT"
+
+    - name: Install buck2
+      shell: bash
+      env:
+        TRIPLE: ${{ steps.os.outputs.triple }}
+        EXE: ${{ steps.os.outputs.exe }}
+      # Writes only runner-owned paths and validated numbers to env files.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        case "$TRIPLE" in
+          x86_64-unknown-linux-gnu) sum=bee8117b790b6bf39f6c94ae2c4e3a1105db940c2fd4ede2e8624b34acb0d8e8 ;;
+          aarch64-unknown-linux-gnu) sum=65aca6adfae6d56642eab59eef1f5cd69f148e8f8bef2eb601a0963674782a1f ;;
+          aarch64-apple-darwin) sum=4bc5ccbb9bb5362391b5009735e6afb30f59b3b22407ddaf5819b566d678f937 ;;
+          x86_64-apple-darwin) sum=d4c0f2f43d70a71e25107849d0bb7e04fa01a8f051a4c6f84efd69a747610d4a ;;
+          x86_64-pc-windows-msvc) sum=a7d8010ba158a396cdf76ab7b6cbd4d89ff3bca99f753c9d3760d0129dac1423 ;;
+          aarch64-pc-windows-msvc) sum=9acbb697495579c1c0dfd4dbc76fbe703c59759bf82f86338b60902689093d6f ;;
+        esac
+        dir="$RUNNER_TOOL_CACHE/buck2/2026-12-01"
+        mkdir -p "$dir"
+        curl -sSfL --retry 3 -o "$dir/buck2.zst" \
+          "https://github.com/facebook/buck2/releases/download/2026-12-01/buck2-$TRIPLE$EXE.zst"
+        got=$(openssl dgst -sha256 -r "$dir/buck2.zst" | cut -d' ' -f1)
+        if [ "$got" != "$sum" ]; then
+          echo "::error::setup-bargo: buck2 for $TRIPLE has sha256 $got, expected $sum"
+          exit 1
+        fi
+        zstd -dqf "$dir/buck2.zst" -o "$dir/buck2$EXE"
+        chmod +x "$dir/buck2$EXE"
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: Restore the build cache
+      if: steps.os.outputs.br != ''
+      # The full action, not restore/save: its post step saves the cache when the job ends.
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bargo-cache
+        key: bargo-cache-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: bargo-cache-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Start bazel-remote
+      if: steps.os.outputs.br != ''
+      shell: bash
+      env:
+        BR: ${{ steps.os.outputs.br }}
+        MAX_SIZE: ${{ inputs.max-size-gb }}
+        PORT: ${{ inputs.grpc-port }}
+      # Writes only runner-owned paths and validated numbers to env files.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        # Both reach GITHUB_ENV or a command line: digits only.
+        [[ "$PORT" =~ ^[0-9]+$ && "$MAX_SIZE" =~ ^[0-9]+$ ]] || {
+          echo "::error::setup-bargo: grpc-port and max-size-gb must be whole numbers"
+          exit 1
+        }
+        case "$BR" in
+          linux-amd64) sum=6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876 ;;
+          linux-arm64) sum=295e54fd58841211b00fb204cafc13affc6a13d8946a4520c0ecdce22626ef93 ;;
+          darwin-amd64) sum=e67468c004d0bd727371e9aed39b529518f483d635fc62bddbe468d4e125d80f ;;
+          darwin-arm64) sum=ebde44a9dd6fd645b1ee36b6bf5fe141c3e5aa193ae59f031b50cc390cd1a0a2 ;;
+        esac
+        bin="$RUNNER_TOOL_CACHE/bazel-remote/2.6.4/bazel-remote"
+        mkdir -p "$(dirname "$bin")" "$RUNNER_TEMP/bargo-cache"
+        curl -sSfL --retry 3 -o "$bin" \
+          "https://github.com/buchgr/bazel-remote/releases/download/v2.6.4/bazel-remote-2.6.4-$BR"
+        got=$(openssl dgst -sha256 -r "$bin" | cut -d' ' -f1)
+        if [ "$got" != "$sum" ]; then
+          echo "::error::setup-bargo: bazel-remote for $BR has sha256 $got, expected $sum"
+          exit 1
+        fi
+        chmod +x "$bin"
+        nohup "$bin" --dir "$RUNNER_TEMP/bargo-cache" --max_size "$MAX_SIZE" \
+          --grpc_address "127.0.0.1:$PORT" --http_address 127.0.0.1:0 \
+          > "$RUNNER_TEMP/bazel-remote.log" 2>&1 &
+        up() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+        for _ in $(seq 50); do up && break; sleep 0.2; done
+        if ! up; then
+          cat "$RUNNER_TEMP/bazel-remote.log"
+          echo "::error::setup-bargo: bazel-remote did not start on port $PORT"
+          exit 1
+        fi
+        echo "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$PORT" >> "$GITHUB_ENV"
+
+    - name: No remote cache on Windows
+      if: steps.os.outputs.br == ''
+      shell: bash
+      run: echo "BARGO_CACHE_ADDRESS=off" >> "$GITHUB_ENV"
+
+    - name: Key bargo's sources
+      id: key
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        sum=$(find Cargo.toml Cargo.lock build.rs src crates -type f -print0 \
+          | LC_ALL=C sort -z | xargs -0 cat | openssl dgst -sha256 -r | cut -c1-16)
+        echo "key=bargo-bin-$RUNNER_OS-$RUNNER_ARCH-$sum" >> "$GITHUB_OUTPUT"
+
+    - name: Restore bargo
+      id: restore
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.tool_cache }}/bargo/bin
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Build bargo
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        # Built by cargo's own job queue: buck2 is for what bargo builds.
+        BARGO_BACKEND: cargo
+        EXE: ${{ steps.os.outputs.exe }}
+      run: |
+        set -euo pipefail
+        cargo build --release --locked --bin bargo --target-dir "$RUNNER_TEMP/bargo-target"
+        mkdir -p "$RUNNER_TOOL_CACHE/bargo/bin"
+        cp "$RUNNER_TEMP/bargo-target/release/bargo$EXE" "$RUNNER_TOOL_CACHE/bargo/bin/"
+
+    - name: Put bargo on PATH
+      id: bargo
+      shell: bash
+      env:
+        AS_CARGO: ${{ inputs.as-cargo }}
+        EXE: ${{ steps.os.outputs.exe }}
+      # Writes only runner-owned paths and validated numbers to env files.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        bin="$RUNNER_TOOL_CACHE/bargo/bin"
+        echo "$bin" >> "$GITHUB_PATH"
+        if [ "$AS_CARGO" = true ]; then
+          # Apart from the cached bin directory, so it never leaks into other jobs.
+          shim="$RUNNER_TEMP/bargo-as-cargo"
+          mkdir -p "$shim"
+          # A copy, not a link: Windows runners do not reliably allow symlinks.
+          cp "$bin/bargo$EXE" "$shim/cargo$EXE"
+          # Added last, so first on PATH: ahead of rustup's cargo.
+          echo "$shim" >> "$GITHUB_PATH"
+        fi
+        echo "path=$bin/bargo$EXE" >> "$GITHUB_OUTPUT"
