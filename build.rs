@@ -3,11 +3,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    include!("src/compiler/buck/build_witness.rs"); // bargo: one line, for clean merges
     commit_info();
     windows_manifest();
     windows_delay_load();
-    // bargo: see the file. One line here, so merges from upstream stay clean.
-    include!("src/compiler/buck/build_witness.rs");
     let target = input::target();
     output::rustc_env("RUST_HOST_TARGET", &target);
 }

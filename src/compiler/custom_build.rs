@@ -42,7 +42,6 @@ use crate::util::machine_message::{self, Message};
 use crate::workspace::{PackageId, Target, profiles::ProfileRoot};
 use anyhow::{Context as _, bail};
 use cargo_platform::Cfg;
-use cargo_util::ProcessBuilder;
 use cargo_util::collections::HashMap;
 use cargo_util::collections::HashSet;
 use cargo_util::paths;
@@ -329,7 +328,7 @@ pub(super) fn script_command(
     unit: &Unit,
     script_dir: &Path,
     script_out_dir: &Path,
-) -> CargoResult<ProcessBuilder> {
+) -> CargoResult<cargo_util::ProcessBuilder> {
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
     // Building the command to execute
