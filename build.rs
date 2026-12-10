@@ -104,13 +104,13 @@ fn windows_manifest() {
 
         output::rerun_if_changed(WINDOWS_MANIFEST_FILE);
         // Embed the Windows application manifest file.
-        output::rustc_link_arg_bin("cargo", "/MANIFEST:EMBED");
+        output::rustc_link_arg_bin("bargo", "/MANIFEST:EMBED");
         output::rustc_link_arg_bin(
-            "cargo",
+            "bargo",
             &format!("/MANIFESTINPUT:{}", manifest.to_str().unwrap()),
         );
         // Turn linker warnings into errors.
-        output::rustc_link_arg_bin("cargo", "/WX");
+        output::rustc_link_arg_bin("bargo", "/WX");
     }
 }
 
@@ -135,9 +135,9 @@ fn windows_delay_load() {
             "user32", "shell32", "ole32", "winhttp", "iphlpapi", "crypt32", "secur32", "ws2_32",
             "userenv",
         ] {
-            output::rustc_link_arg_bin("cargo", &format!("/DELAYLOAD:{dll}.dll"));
+            output::rustc_link_arg_bin("bargo", &format!("/DELAYLOAD:{dll}.dll"));
         }
-        output::rustc_link_arg_bin("cargo", "delayimp.lib");
-        output::rustc_link_arg_bin("cargo", "/IGNORE:4199");
+        output::rustc_link_arg_bin("bargo", "delayimp.lib");
+        output::rustc_link_arg_bin("bargo", "/IGNORE:4199");
     }
 }
