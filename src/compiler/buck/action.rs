@@ -493,7 +493,9 @@ fn out_dir_view(out_dir: &Path, root: &str) -> CargoResult<Option<PathBuf>> {
         } else if let Some((_, text)) = rewritten.iter().find(|(p, _)| *p == entry.path()) {
             paths::write(&here, text)?;
         } else {
-            std::os::unix::fs::symlink(entry.path(), &here)
+            // Windows allows symlinks only with developer mode or as admin.
+            super::symlink_file(entry.path(), &here)
+                .or_else(|_| std::fs::copy(entry.path(), &here).map(drop))
                 .with_context(|| format!("failed to link `{}`", here.display()))?;
         }
     }
