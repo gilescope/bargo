@@ -412,6 +412,11 @@ fn reads_outside(outside: &std::path::Path) -> Project {
         .build()
 }
 
+/// Where paths outside a workspace that build scripts look at are recorded.
+fn observed_file() -> std::path::PathBuf {
+    paths::home().join(".cargo/bargo-observed.toml")
+}
+
 /// Why the sealing tests cannot run here, if they cannot.
 fn seal_skip_reason() -> Option<String> {
     skip_reason().or_else(|| {
@@ -466,4 +471,139 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     std::fs::write(&outside, &second).unwrap();
     buck(&p, "build").env("BARGO_SEAL", "strict").run();
     p.process(p.bin("nosy")).with_stdout_data(second).run();
+}
+
+#[cargo_test]
+fn build_script_read_outside_the_workspace_is_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+
+    // The script is refused the file. That is witnessed, the path recorded,
+    // and the script run again with it allowed.
+    buck(&p, "build")
+        .with_stderr_contains("[..]build script of `nosy`[..]outside.txt[..]")
+        .run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+    // A path outside the workspace is this machine's, not the project's.
+    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    assert!(
+        observed.contains("outside.txt"),
+        "the path is not recorded:\n{observed}"
+    );
+    assert!(!p.root().join("Bargo.lock").exists());
+}
+
+#[cargo_test]
+fn build_script_read_outside_its_package_is_refused_when_locked() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let shared = concat!(env!("CARGO_MANIFEST_DIR"), "/../shared.txt");
+                let found = std::fs::read_to_string(shared).unwrap();
+                println!("cargo::rustc-env=FOUND={{}}", found.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["nosy"]
+            "#,
+        )
+        .file("shared.txt", "shared\n")
+        .file(
+            "nosy/Cargo.toml",
+            r#"
+                [package]
+                name = "nosy"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nosy/build.rs", &script)
+        .file(
+            "nosy/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    // A file elsewhere in the workspace is the project's business, and
+    // `Bargo.lock` is where it would be recorded.
+    buck(&p, "build --locked")
+        .with_status(101)
+        .with_stderr_contains("[..]build script of `nosy`[..]shared.txt[..]")
+        .with_stderr_contains("[..]--locked[..]")
+        .run();
+
+    buck(&p, "build").run();
+    p.process(p.bin("nosy")).with_stdout_data("shared\n").run();
+    let lock = p.read_file("Bargo.lock");
+    assert!(
+        lock.contains("read = [\"shared.txt\"]"),
+        "Bargo.lock does not record the path relative to the workspace:\n{lock}"
+    );
+}
+
+#[cargo_test]
+fn check_for_a_missing_file_is_recorded_and_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("maybe.txt");
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let there = std::path::Path::new({outside:?}).exists();
+                println!("cargo::rustc-env=THERE={{there}}");
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "peeks"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("THERE")); }"#,
+        )
+        .build();
+
+    // Finding nothing is an observation too: without it, the script's result
+    // would be served from the cache after the file had appeared.
+    buck(&p, "build").run();
+    p.process(p.bin("peeks")).with_stdout_data("false\n").run();
+    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    assert!(
+        observed.contains("maybe.txt"),
+        "the path that was looked for is not recorded:\n{observed}"
+    );
+
+    std::fs::write(&outside, "").unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("peeks")).with_stdout_data("true\n").run();
 }

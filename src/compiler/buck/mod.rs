@@ -46,6 +46,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use self::lockfile::BargoLock;
+use super::CompileKind;
 use super::Unit;
 use super::build_runner::BuildRunner;
 use super::custom_build;
@@ -58,10 +59,23 @@ use crate::util::errors::CargoResult;
 const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
 const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
-/// How build scripts are sealed. Unset, a script that is denied a path has
-/// it recorded in `Bargo.lock` and is run again. `strict` only denies: what
-/// `Bargo.lock` lists is all a script can read. `off` lets scripts read anything.
+/// How build scripts are watched. Unset, the paths a script looks at are
+/// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
+/// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
+/// The library that watches what a build script looks at; empty where there
+/// is none. Built by `build.rs` from `witness.c`.
+const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness.dylib"));
+/// Part of every action's command, so of its cache key: retires what earlier
+/// versions of bargo put in the cache.
+///
+/// Bump it when a defect may have written wrong entries, or when what an
+/// action does changes without its command changing. Such entries cannot be
+/// told apart by looking, so the generation is retired: one cold build.
+///
+/// 1. Build scripts are watched by the witness. Before, a script's result was
+///    cached without the paths it looked at in its key.
+const EPOCH: u32 = 1;
 /// Starts the name of the target that identifies a unit graph.
 const GENERATION: &str = "generation-";
 /// Address of the REAPI cache (bazel-remote).
@@ -168,7 +182,12 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
                     let id = unit.pkg.package_id();
                     for path in lock.learn_reads(id, paths) {
                         let reads = format!("build script of `{}` reads `{path}`", id.name());
-                        if let Some(flag) = gctx.locked_flag() {
+                        // Only what `Bargo.lock` would hold: another machine
+                        // has other paths, and the flag is not about those.
+                        if let Some(flag) = gctx
+                            .locked_flag()
+                            .filter(|_| Path::new(&path).is_relative())
+                        {
                             bail!(
                                 "{reads}, which `Bargo.lock` does not allow\n\
                                  note: {flag} was passed, so the path cannot be added\n\
@@ -181,9 +200,9 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
                 }
                 if !learned {
                     bail!(
-                        "sealed build scripts were denied paths that `Bargo.lock` already \
-                         allows them:{again}\n\
-                         help: set {SEAL_ENV}=off to build without sealing"
+                        "build scripts still report paths that `Bargo.lock` already \
+                         lists for them:{again}\n\
+                         help: set {SEAL_ENV}=off to build without watching them"
                     );
                 }
                 // Again, with the new paths allowed and in the scripts' cache keys.
@@ -245,7 +264,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             stuck.join(", ")
         );
     }
-    lock.save(gctx.locked_flag(), &buck2_version())?;
+    lock.save(gctx, &buck2_version())?;
     for (name, unit) in &units {
         if runner.bcx.roots.contains(unit) {
             uplift(runner, unit, &root_outputs[name.as_str()])?;
@@ -307,7 +326,7 @@ fn run_buck2(
     if !output.status.success() {
         let mut denied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for line in stderr.lines() {
-            let fields = line.split_once(seal::DENIED).map(|(_, rest)| rest);
+            let fields = line.split_once(seal::UNLISTED).map(|(_, rest)| rest);
             let fields = fields.and_then(|rest| rest.strip_prefix('\t'));
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
                 // In the workspace: recorded relative to its root.
@@ -334,7 +353,8 @@ fn run_buck2(
 enum Round {
     /// Each unit's outputs.
     Built(BTreeMap<String, Outputs>),
-    /// Sealed build scripts, by unit name, and the paths they were denied.
+    /// Build scripts, by unit name, and the paths they looked at that are
+    /// not listed for them.
     Denied(BTreeMap<String, BTreeSet<String>>),
 }
 
@@ -494,6 +514,14 @@ fn export(
     out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
     let prefix = common_prefix(out_dirs.iter().map(|dir| dir.path.as_str()));
 
+    // The toolchain in use, if it is one of rustup's.
+    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
+    let rustup = sysroot
+        .parent()
+        .is_some_and(|dir| dir.ends_with("toolchains"));
+    let toolchain = sysroot.file_name().filter(|_| rustup);
+    let toolchain = toolchain.and_then(|name| name.to_str());
+
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -533,6 +561,13 @@ fn export(
             if let Ok(value) = gctx.get_env(key) {
                 env.insert(key.to_owned(), json!([value]));
             }
+        }
+        // Named, rustup does not go looking for a `rust-toolchain` file in
+        // every directory above the one a tool runs in.
+        if let Some(toolchain) = toolchain {
+            let toolchain = json!([toolchain]);
+            env.entry("RUSTUP_TOOLCHAIN".to_owned())
+                .or_insert(toolchain);
         }
         for (key, value) in cmd.get_envs() {
             let Some(value) = value else {
@@ -594,6 +629,7 @@ fn export(
     }
     let mut graph = json!({
         "bargo": utf8(gctx.cargo_exe()?)?,
+        "epoch": EPOCH.to_string(),
         "units": exported,
     });
     let generation = Sha256::new()
@@ -945,6 +981,9 @@ fn write_project(
     paths::write_if_changed(root.join(".bargo/platforms/BARGO"), PLATFORM_BUILD_FILE)?;
     paths::write_if_changed(root.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(root.join(".bargo/units.json"), units)?;
+    if !WITNESS.is_empty() {
+        paths::write_if_changed(root.join(seal::WITNESS_LIB), WITNESS)?;
+    }
     Ok(())
 }
 

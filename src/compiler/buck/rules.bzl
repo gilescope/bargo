@@ -26,6 +26,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     deps = ctx.attrs.deps
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
     cmd.add("--stderr", stderr.as_output())
+    cmd.add("--epoch", ctx.attrs.epoch)
     if ctx.attrs.script:
         cmd.add("--script")
     if ctx.attrs.seal != None:
@@ -64,6 +65,8 @@ bargo_unit = rule(
         "deps": attrs.list(attrs.dep(providers = [UnitInfo]), default = []),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
         "program": attrs.list(_PART),
+        # Retires cache entries written by earlier versions of bargo.
+        "epoch": attrs.string(),
         # Paths outside its package a sealed build script may read, each
         # followed by `=` and what was there when the command was written.
         "reads": attrs.list(attrs.string(), default = []),
@@ -96,6 +99,7 @@ def bargo_units(graph):
             args = unit["args"],
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
+            epoch = graph["epoch"],
             env = unit["env"],
             cwd = unit.get("cwd"),
             program = unit["program"],

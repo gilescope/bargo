@@ -11,8 +11,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
-use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context as _;
 use anyhow::bail;
@@ -61,6 +59,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--stderr") => stderr = args.next().map(PathBuf::from),
             Some("--cwd") => cwd = args.next().map(|dir| expand(dir)),
             Some("--script") => script = true,
+            // Only here to be part of the command.
+            Some("--epoch") => drop(args.next()),
             Some("--seal") => sealed = args.next(),
             Some("--strict") => strict = true,
             Some("--read") => {
@@ -96,9 +96,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .with_context(|| format!("failed to create `{}`", made.display()))?;
 
     let sealed = sealed.filter(|_| cfg!(target_os = "macos"));
-    let tag = format!("bargo-seal-{}-{:?}", std::process::id(), Instant::now());
-    let tag: String = tag.chars().filter(char::is_ascii_alphanumeric).collect();
-    let mut cmd = if sealed.is_some() {
+    // What a script may look at without it being recorded: its package, its
+    // output, the other units' outputs, bargo's own files, and the toolchain.
+    let mut given = Vec::new();
+    let mut witness_log = None;
+    let mut cmd = Command::new(&program);
+    if sealed.is_some() {
         let real = |path: &Path| -> CargoResult<String> {
             let path = path
                 .canonicalize()
@@ -110,42 +113,51 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let home = var(name).cloned();
             home.or_else(|| var("HOME").map(|home| format!("{home}/{default}")))
         };
-        // The script's package, its output, the other units' outputs, and the toolchain.
-        let mut allowed = vec![
+        given = vec![
             real(Path::new(cwd.as_deref().unwrap_or(root)))?,
             real(&out)?,
             real(&Path::new(root).join("buck-out"))?,
+            // The link, which is not under what it points to.
+            format!("{root}/buck-out"),
+            format!("{root}/.bargo"),
         ];
-        allowed.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/bin")));
-        allowed.extend(home("RUSTUP_HOME", ".rustup"));
-        // The link itself, which is not under what it points to.
-        reads.push(format!("{root}/buck-out"));
+        given.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/bin")));
+        given.extend(home("RUSTUP_HOME", ".rustup"));
         // Read by the system's libraries when a process starts.
-        reads.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
-        // Looking for a program looks at each directory on PATH. Finding
-        // one there is another matter: reading it is denied like any file.
-        let mut searched = Vec::new();
+        given.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
+        let tmp = std::env::var_os("TMPDIR").and_then(|tmp| tmp.into_string().ok());
+        given.extend(tmp);
+
         let path = var("PATH").map(|path| std::env::split_paths(path).collect::<Vec<_>>());
-        for dir in path.unwrap_or_default() {
-            let way = seal::resolution(&dir);
-            searched.extend(way.passed);
-            reads.extend(way.links);
+        let witness = format!("{root}/{}", seal::WITNESS_LIB);
+        if strict {
+            // Looking for a program looks at each directory on PATH. Finding
+            // one there is another matter: reading it is denied like any file.
+            let mut literals = reads.clone();
+            let mut searched = Vec::new();
+            for dir in path.unwrap_or_default() {
+                let way = seal::resolution(&dir);
+                searched.extend(way.passed);
+                literals.extend(way.links);
+            }
+            // An allowed path that is a link, or is reached through one.
+            for read in reads.iter().chain(&given) {
+                let way = seal::resolution(Path::new(read));
+                searched.extend(way.passed);
+                literals.extend(way.links);
+                literals.extend(way.end);
+            }
+            cmd = Command::new(seal::SANDBOX_EXEC);
+            cmd.arg("-p")
+                .arg(seal::profile(&given, &literals, &searched))
+                .arg(&program);
+        } else if Path::new(&witness).exists() {
+            let log = format!("{}/bargo-witness.log", real(&out)?);
+            env.push((seal::WITNESS_LOAD_ENV, witness));
+            env.push((seal::WITNESS_LOG_ENV, log.clone()));
+            witness_log = Some(log);
         }
-        // An allowed path that is a link, or is reached through one.
-        for read in reads.clone() {
-            let way = seal::resolution(Path::new(&read));
-            searched.extend(way.passed);
-            reads.extend(way.links);
-            reads.extend(way.end);
-        }
-        let mut cmd = Command::new(seal::SANDBOX_EXEC);
-        cmd.arg("-p")
-            .arg(seal::profile(&tag, &allowed, &reads, &searched));
-        cmd.arg(seal::logged(Path::new(&program), &out)?);
-        cmd
-    } else {
-        Command::new(&program)
-    };
+    }
     cmd.args(args.map(|a| expand(a)));
     if !script {
         // Keeps the checkout's absolute path out of debuginfo and `file!()`.
@@ -159,25 +171,23 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
     cmd.envs(env);
     cmd.stdin(Stdio::null());
-    let started = Instant::now();
     let output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
 
-    if sealed.is_some() {
-        seal::forget(&out);
-    }
-    if let Some(unit) = sealed.filter(|_| !strict) {
-        // The log is written asynchronously.
-        std::thread::sleep(Duration::from_millis(200));
-        let denied = seal::denials(&tag, started.elapsed())?;
-        if !denied.is_empty() {
-            // A script that carried on after a denial did not see what it
-            // would have seen: its result is not to be kept either way.
+    if let (Some(unit), Some(log)) = (sealed, &witness_log) {
+        let seen = seal::witnessed(Path::new(log));
+        let unlisted = seen
+            .iter()
+            .filter(|path| !seal::given(path, &given) && !reads.contains(path));
+        let unlisted: Vec<_> = unlisted.collect();
+        if !unlisted.is_empty() {
+            // Not kept: the command did not name these paths, so its cache
+            // key says nothing about what is at them.
             let mut err = std::io::stderr().lock();
-            for path in denied {
+            for path in unlisted {
                 let path = path.replace(root, ROOT);
-                writeln!(err, "{}\t{unit}\t{path}", seal::DENIED)?;
+                writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
             }
             return Ok(1);
         }

@@ -1,33 +1,40 @@
-//! Sealing a build script: it may read only what it has been allowed.
+//! Knowing what a build script depends on.
 //!
 //! A build script does not declare what it reads, so nothing else can say
-//! when its result is stale. Run sealed, a read or an existence check
-//! outside the allowed set fails, and the kernel logs the path. bargo records
-//! that path in `Bargo.lock` and runs the script again with it allowed and
-//! with what is at the path in the script's cache key.
+//! when its result is stale. bargo watches instead: a script runs with a
+//! [witness](WITNESS_LIB) loaded into it that writes down every path it, and
+//! what it starts, looks at. A path outside what every script is
+//! [given](given) is recorded in `Bargo.lock`, and what is at that path - a
+//! file's hash, a directory's entry names, or nothing - joins the script's
+//! cache key. Looking and not finding counts: a result cached without it would
+//! still be served after the file had appeared.
 //!
-//! macOS only, through `sandbox-exec`.
+//! A script that turns out to have looked at a path not yet recorded is run
+//! again, because its command, and so its cache key, now names that path.
 //!
-//! The log is not a dependable witness: the kernel limits how many denials
-//! it reports, across the whole machine, and drops the rest. A dropped denial
-//! is not learned, and the script carries on as if the path could not be
-//! read. So learning is a convenience; what holds is the denial itself.
+//! Watching is not stopping. `strict` mode instead denies a script
+//! everything it was not given, with `sandbox-exec`, and records nothing.
+//!
+//! macOS only. The witness does not see inside Apple's own binaries, such as
+//! `/bin/sh` and the `/usr/bin/cc` shim; see `witness.c`.
 
 use std::collections::BTreeSet;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::time::Duration;
 
-use anyhow::Context as _;
-
-use crate::util::errors::CargoResult;
-
-/// Starts each line the wrapper prints for a denied path:
-/// `bargo-denied<TAB>unit<TAB>path`.
-pub(super) const DENIED: &str = "bargo-denied";
+/// Starts each line the wrapper prints for a path a script looked at that
+/// was not listed for it: `bargo-unlisted<TAB>unit<TAB>path`.
+pub(super) const UNLISTED: &str = "bargo-unlisted";
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The witness library, relative to the workspace root.
+pub(super) const WITNESS_LIB: &str = ".bargo/libbargo_witness.dylib";
+/// Tells the witness where to write.
+pub(super) const WITNESS_LOG_ENV: &str = "BARGO_WITNESS_LOG";
+/// Loads the witness into a process and, through the environment, its children.
+pub(super) const WITNESS_LOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
 
 /// The operating system and the developer tools. These are not hashed: like
 /// the toolchain, they are taken to be the same for everyone on the machine.
@@ -42,42 +49,68 @@ const SYSTEM: &[&str] = &[
     "/Library",
     "/Applications",
 ];
+/// Other names for parts of [`SYSTEM`].
+const SYSTEM_LINKS: &[&str] = &["/var", "/etc"];
+/// Not part of the system: whatever was installed there is somebody's choice.
+const NOT_SYSTEM: &str = "/usr/local";
+
+/// Whether `path` is one every script may look at unrecorded: the system,
+/// something under one of `given`, or a directory above one.
+pub(super) fn given(path: &str, given: &[String]) -> bool {
+    let path = Path::new(path);
+    let mut system = SYSTEM.iter().chain(SYSTEM_LINKS);
+    let system = system.any(|dir| path.starts_with(dir)) && !path.starts_with(NOT_SYSTEM);
+    // A directory above a given one is only passed through on the way to it.
+    let above = |dir: &String| Path::new(dir).starts_with(path);
+    system || given.iter().any(|dir| path.starts_with(dir) || above(dir))
+}
+
+/// The paths the witness wrote to `log`, which is removed.
+pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
+    let seen = std::fs::read(log).unwrap_or_default();
+    let _ = std::fs::remove_file(log);
+    let seen = String::from_utf8_lossy(&seen);
+    seen.lines().filter_map(normalize).collect()
+}
+
+/// `path` without `.` and `..`, as text. Links are left alone: the name a
+/// script used is the name it depends on.
+fn normalize(path: &str) -> Option<String> {
+    let mut normal = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::CurDir => {}
+            other => normal.push(other),
+        }
+    }
+    Some(normal.to_str()?.to_owned())
+}
 
 /// A `sandbox-exec` profile that denies every read except the system,
 /// everything under `subpaths`, and exactly the paths in `literals`. The
 /// directories in `searched` can be looked at, but not into.
-///
-/// `tag` is added to the log entry of each denial, so [`denials`] can tell
-/// this script's from any other's.
-pub(super) fn profile(
-    tag: &str,
-    subpaths: &[String],
-    literals: &[String],
-    searched: &[String],
-) -> String {
-    let mut profile = format!(
-        "(version 1)\n\
-         (allow default)\n\
-         (deny file-read* (subpath \"/\") (with message \"{tag}\"))\n\
-         (allow file-read* (literal \"/\"))\n"
-    );
+pub(super) fn profile(subpaths: &[String], literals: &[String], searched: &[String]) -> String {
+    let mut profile = "(version 1)\n\
+                       (allow default)\n\
+                       (deny file-read* (subpath \"/\"))\n\
+                       (allow file-read* (literal \"/\"))\n"
+        .to_owned();
     // Later rules win.
     for path in SYSTEM {
         profile += &format!("(allow file-read* (subpath \"{path}\"))\n");
     }
-    // Not part of the system: whatever was installed there is somebody's choice.
-    profile += &format!("(deny file-read* (subpath \"/usr/local\") (with message \"{tag}\"))\n");
+    profile += &format!("(deny file-read* (subpath \"{NOT_SYSTEM}\"))\n");
     let mut ancestors = BTreeSet::new();
     for path in subpaths.iter().chain(literals) {
         ancestors.extend(Path::new(path).ancestors().skip(1).filter_map(Path::to_str));
     }
     // Resolving a path looks at each directory above it.
     let searched = searched.iter().map(String::as_str);
-    for path in ["/tmp", "/var", "/etc"]
-        .into_iter()
-        .chain(ancestors)
-        .chain(searched)
-    {
+    let looked_at = SYSTEM_LINKS.iter().copied().chain(["/tmp"]);
+    for path in looked_at.chain(ancestors).chain(searched) {
         profile += &format!("(allow file-read-metadata (literal \"{}\"))\n", quote(path));
     }
     for path in subpaths {
@@ -146,64 +179,6 @@ pub(super) struct Resolution {
     pub(super) end: Option<String>,
 }
 
-/// Name of the copy of the script that is run, in its output directory.
-const SIGNED: &str = "bargo-sealed-script";
-
-/// A copy of `program`, in `out`, whose denials the kernel will log.
-///
-/// It logs nothing for a binary that carries only the signature the linker
-/// gave it, which is what rustc produces. Signing it again is enough.
-pub(super) fn logged(program: &Path, out: &Path) -> CargoResult<std::path::PathBuf> {
-    let signed = out.canonicalize()?.join(SIGNED);
-    std::fs::copy(program, &signed)
-        .with_context(|| format!("failed to copy `{}`", program.display()))?;
-    let status = Command::new("/usr/bin/codesign")
-        .args(["--sign", "-", "--force"])
-        .arg(&signed)
-        .output()
-        .context("failed to run `/usr/bin/codesign`")?;
-    anyhow::ensure!(
-        status.status.success(),
-        "`codesign` failed on `{}`: {}",
-        signed.display(),
-        String::from_utf8_lossy(&status.stderr)
-    );
-    Ok(signed)
-}
-
-/// Removes what [`logged`] made, so that it is not kept with the output.
-pub(super) fn forget(out: &Path) {
-    let _ = std::fs::remove_file(out.join(SIGNED));
-}
-
 fn quote(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// The paths the script tagged `tag` was denied in the last `window`.
-pub(super) fn denials(tag: &str, window: Duration) -> CargoResult<BTreeSet<String>> {
-    let output = Command::new("/usr/bin/log")
-        .args(["show", "--style", "ndjson", "--last"])
-        .arg(format!("{}s", window.as_secs() + 3))
-        .arg("--predicate")
-        .arg(format!("eventMessage CONTAINS \"{tag}\""))
-        .output()
-        .context("failed to run `/usr/bin/log` to read what the sealed build script was denied")?;
-    let mut denied = BTreeSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let message = entry["eventMessage"].as_str().unwrap_or_default();
-        // `Sandbox: cat(733) deny(1) file-read-data /some/path`, then the tag.
-        let report = message.lines().next().unwrap_or_default();
-        let path = report
-            .split_once(" deny(")
-            .and_then(|(_, rest)| rest.split_once(") "))
-            .and_then(|(_, rest)| rest.split_once(' '));
-        if let Some((_operation, path)) = path {
-            denied.insert(path.to_owned());
-        }
-    }
-    Ok(denied)
 }
