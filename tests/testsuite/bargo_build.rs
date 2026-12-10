@@ -13,6 +13,7 @@ use std::time::UNIX_EPOCH;
 use crate::prelude::*;
 use cargo_test_support::Project;
 use cargo_test_support::ProjectBuilder;
+use cargo_test_support::basic_manifest;
 use cargo_test_support::paths;
 use cargo_test_support::project;
 
@@ -913,4 +914,206 @@ fn embedded_audit_data(binary: &[u8]) -> Option<String> {
             std::io::Read::read_to_string(&mut inflate, &mut json).ok()?;
             json.contains(r#""packages""#).then_some(json)
         })
+}
+
+#[cargo_test]
+fn test_runs_doctests_against_dependencies_buck2_built() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "documented"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                helper = { path = "helper" }
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// assert_eq!(documented::twice(helper::ONE), 2);
+                /// ```
+                pub fn twice(n: u32) -> u32 { 2 * n }
+
+                #[test]
+                fn unit_test_passes() {
+                    assert_eq!(twice(helper::ONE), 2);
+                }
+            "#,
+        )
+        .file(
+            "helper/Cargo.toml",
+            r#"
+                [package]
+                name = "helper"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                leaf = { path = "../leaf" }
+            "#,
+        )
+        // rustdoc finds `leaf`, a dependency of a dependency, through `-L`.
+        .file("helper/src/lib.rs", "pub const ONE: u32 = leaf::ONE;")
+        .file("leaf/Cargo.toml", &basic_manifest("leaf", "0.1.0"))
+        .file("leaf/src/lib.rs", "pub const ONE: u32 = 1;")
+        .build();
+
+    // A fresh target directory: no rlib left behind by another backend.
+    buck(&p, "test")
+        .with_stderr_contains("[DOCTEST] documented")
+        .with_stdout_contains("test src/lib.rs - twice (line 2) ... ok")
+        .with_stdout_contains("test unit_test_passes ... ok")
+        .run();
+}
+
+#[cargo_test]
+fn nextest_runs_tests_built_by_buck2() {
+    require_buck!();
+    let nextest = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-nextest"))
+        .find(|path| path.is_file());
+    if nextest.is_none() {
+        eprintln!("skipping buck2 backend test: cargo-nextest is not on PATH");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "tested"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/answer.txt"), "42").unwrap();
+                    println!("cargo::rustc-env=FROM_SCRIPT=yes");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                pub fn answer() -> u32 { 42 }
+
+                #[cfg(test)]
+                mod tests {
+                    #[test]
+                    fn unit_test_passes() {
+                        assert_eq!(super::answer(), 42);
+                        assert_eq!(env!("FROM_SCRIPT"), "yes");
+                    }
+                }
+            "#,
+        )
+        .file(
+            "tests/integration.rs",
+            r#"
+                #[test]
+                fn integration_test_passes() {
+                    assert_eq!(tested::answer(), 42);
+                }
+
+                #[test]
+                fn sees_its_out_dir_at_run_time() {
+                    // nextest sets OUT_DIR from cargo's build-script message.
+                    let out = std::env::var("OUT_DIR").expect("no OUT_DIR at run time");
+                    let answer = std::fs::read_to_string(format!("{out}/answer.txt")).unwrap();
+                    assert_eq!(answer, "42");
+                }
+            "#,
+        )
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    buck(&p, "nextest run --no-fail-fast")
+        .with_stderr_contains("[..]PASS[..]tested::integration integration_test_passes[..]")
+        .with_stderr_contains("[..]PASS[..]tested::integration sees_its_out_dir_at_run_time[..]")
+        .with_stderr_contains("[..]PASS[..]tested tests::unit_test_passes[..]")
+        .with_stderr_contains("[..]3 tests run: 3 passed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn project_may_have_its_own_bargo_directory() {
+    require_buck!();
+    // macOS file systems ignore case: a `bargo` directory is `BARGO` too.
+    let p = project()
+        .file("src/lib.rs", "pub fn f() {}")
+        .file("bargo/notes.txt", "the project's own files")
+        .file("nonce.txt", &nonce().to_string())
+        .build();
+
+    buck(&p, "build").run();
+    assert!(p.root().join("bargo").is_dir());
+}
+
+#[cargo_test]
+fn integration_tests_can_run_the_package_binary() {
+    require_buck!();
+    let p = project()
+        .file("src/main.rs", "fn main() { std::process::exit(7) }")
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "tests/runs_binary.rs",
+            r#"
+                #[test]
+                fn binary_is_in_target_debug() {
+                    let status = std::process::Command::new("target/debug/foo").status().unwrap();
+                    assert_eq!(status.code(), Some(7));
+                }
+            "#,
+        )
+        .build();
+
+    buck(&p, "test --test runs_binary")
+        .with_stdout_contains("test binary_is_in_target_debug ... ok")
+        .run();
+}
+
+#[cargo_test]
+fn tests_see_build_script_paths_under_the_project_at_run_time() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("data/answer.txt", "42")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    println!("cargo::rustc-env=DATA_DIR={dir}/data");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[test]
+                fn data_dir_is_real_at_run_time() {
+                    // `cargo test` sets the script's variables when it runs tests.
+                    let dir = std::env::var("DATA_DIR").unwrap();
+                    assert_eq!(dir, env!("DATA_DIR"));
+                    assert_eq!(std::fs::read_to_string(format!("{dir}/answer.txt")).unwrap(), "42");
+                }
+            "#,
+        )
+        .build();
+
+    buck(&p, "test --lib")
+        .with_stdout_contains("test data_dir_is_real_at_run_time ... ok")
+        .run();
 }

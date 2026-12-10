@@ -535,10 +535,10 @@ pub fn apply_dep_metadata_env<'a>(
 pub(super) fn parse_script_output(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
-    stdout: &Path,
+    stdout: &[u8],
     generated_out_dir: &Path,
 ) -> CargoResult<BuildOutput> {
-    BuildOutput::parse_file(
+    BuildOutput::parse(
         stdout,
         unit.pkg.library().map(|t| t.crate_name()),
         &unit.pkg.to_string(),

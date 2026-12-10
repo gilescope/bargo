@@ -65,6 +65,10 @@ use crate::util::errors::CargoResult;
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
 const BACKEND_ENV: &str = "BARGO_BACKEND";
+/// Name of the generated buildfiles. Hidden, as the root one sits among the
+/// project's own files: `BARGO` collided with a `bargo` directory on macOS,
+/// whose file systems ignore case.
+const BUILDFILE: &str = ".bargo.buck";
 /// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
 const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// How build scripts are watched. Unset, the paths a script looks at are
@@ -173,7 +177,23 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         .filter(|name| !overridden.contains(name))
         .collect();
     let targets: Vec<&str> = all.iter().copied().collect();
-    // Output directories of the root units, which are all that is fetched in full.
+    // Units whose outputs are copied to cargo's paths: the roots, and every
+    // library a doctest links, as rustdoc runs after the build with
+    // `--extern` and `-L dependency=` naming those paths.
+    let doctest_deps = doctest_libraries(runner);
+    let mut uplifted: BTreeSet<&str> = BTreeSet::new();
+    for name in all.iter().copied() {
+        let unit = units[name];
+        // cargo copies a binary or dylib into the target directory whatever
+        // asked for it, such as an integration test that runs the binary.
+        let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
+        let root = runner.bcx.roots.contains(unit);
+        if !unit.mode.is_run_custom_build() && (root || copied || doctest_deps.contains(&unit)) {
+            uplifted.insert(name);
+        }
+    }
+    // Output directories of the uplifted units, which with the scripts are
+    // all that is fetched in full.
     let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
@@ -185,13 +205,10 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if let Some(recorder) = &recorder {
             recorder.ready()?;
         }
-        // Only scripts and root units are fetched in full. For the rest the
-        // saved stderr is enough, so on a cache hit their libraries stay in
-        // the cache unless an action that runs here needs them.
-        let full = |name: &str| {
-            let unit = units[name];
-            unit.mode.is_run_custom_build() || runner.bcx.roots.contains(unit)
-        };
+        // Only scripts and uplifted units are fetched in full. For the rest
+        // the saved stderr is enough, so on a cache hit their libraries stay
+        // in the cache unless an action that runs here needs them.
+        let full = |name: &str| units[name].mode.is_run_custom_build() || uplifted.contains(name);
         let generation = graph["generation"].as_str().unwrap_or_default();
         let outputs = match run_buck2(runner, root, generation, &targets, full)? {
             Round::Built(outputs) => outputs,
@@ -217,10 +234,14 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             let unit = units[name];
             let out = out_of(name)?.out.as_ref();
             let out = out.with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
+            // Saved with the checkout's path replaced. Paths in `OUT_DIR` go
+            // to cargo's copy of it, any other path to this checkout.
             let generated = format!("{}/{out}/{}", action::ROOT, action::SCRIPT_OUT_DIR);
-            let stdout = root.join(out).join(action::SCRIPT_STDOUT);
-            let parsed =
-                custom_build::parse_script_output(runner, unit, &stdout, Path::new(&generated))?;
+            let out_dir = runner.files().out_dir(unit);
+            let stdout = paths::read_bytes(&root.join(out).join(action::SCRIPT_STDOUT))?;
+            let stdout = action::replace(&stdout, generated.as_bytes(), utf8(&out_dir)?.as_bytes());
+            let stdout = action::replace(&stdout, action::ROOT.as_bytes(), utf8(root)?.as_bytes());
+            let parsed = custom_build::parse_script_output(runner, unit, &stdout, &out_dir)?;
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
             let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
@@ -240,7 +261,7 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             {
                 replay_diagnostics(gctx, &root.join(stderr))?;
             }
-            if runner.bcx.roots.contains(unit) && !unit.mode.is_run_custom_build() {
+            if uplifted.contains(name) {
                 let out = out_of(name)?.out.as_ref();
                 let out = out.with_context(|| format!("buck2 reported no output for `{name}`"))?;
                 root_outputs.insert(name, root.join(out));
@@ -255,10 +276,8 @@ pub(crate) fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     }
 
     lock.save(gctx, &buck2_version())?;
-    for (name, unit) in &units {
-        if runner.bcx.roots.contains(unit) {
-            uplift(runner, unit, &root_outputs[name.as_str()])?;
-        }
+    for (name, out) in &root_outputs {
+        uplift(runner, units[*name], out)?;
     }
     if let Some(recorder) = recorder {
         recorder.finish(runner, &units)?;
@@ -472,6 +491,27 @@ fn script_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
         .is_some()
 }
 
+/// The libraries that doctests link, directly or through other libraries.
+fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
+    let mut found: Vec<&Unit> = Vec::new();
+    let mut todo: Vec<&Unit> = runner
+        .bcx
+        .roots
+        .iter()
+        .filter(|root| root.mode.is_doc_test())
+        .collect();
+    while let Some(unit) = todo.pop() {
+        for dep in runner.unit_deps(unit) {
+            let dep = &dep.unit;
+            if dep.target.is_lib() && !dep.mode.is_run_custom_build() && !found.contains(&dep) {
+                found.push(dep);
+                todo.push(dep);
+            }
+        }
+    }
+    found
+}
+
 /// Every unit to build, under a name that is the same in every checkout.
 fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<String, &'a Unit>> {
     let mut units = BTreeMap::new();
@@ -486,7 +526,12 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
                 unit.pkg.name()
             );
         }
-        if mode.is_doc() || mode.is_doc_test() || mode.is_doc_scrape() {
+        // Nothing to build: cargo only records a doctest unit, for
+        // `cargo test` to run rustdoc on once the build is done.
+        if mode.is_doc_test() {
+            continue;
+        }
+        if mode.is_doc() || mode.is_doc_scrape() {
             bail!(
                 "the buck2 backend does not build documentation yet\n\
                  help: build with {BACKEND_ENV}=cargo"
@@ -1148,7 +1193,7 @@ fn write_project(
          root = .\n\
          \n\
          [buildfile]\n\
-         name = BARGO\n\
+         name = {BUILDFILE}\n\
          \n\
          [buck2]\n\
          # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
@@ -1177,10 +1222,23 @@ fn write_project(
     paths::create_dir_all(root.join(".bargo/platforms"))?;
     // Unchanged files are left alone so the buck2 daemon keeps its state.
     paths::write_if_changed(buckconfig, config)?;
-    paths::write_if_changed(root.join("BARGO"), BUILD_FILE)?;
-    paths::write_if_changed(root.join(".bargo/BARGO"), GENERATED)?;
+    // Buildfiles of earlier versions, named `BARGO`.
+    let old_files = [
+        ("BARGO", BUILD_FILE),
+        (".bargo/BARGO", GENERATED),
+        (".bargo/platforms/BARGO", PLATFORM_BUILD_FILE),
+    ];
+    for (old, content) in old_files {
+        let old = root.join(old);
+        if paths::read(&old).is_ok_and(|text| text == content) {
+            paths::remove_file(&old)?;
+        }
+    }
+    paths::write_if_changed(root.join(BUILDFILE), BUILD_FILE)?;
+    paths::write_if_changed(root.join(".bargo").join(BUILDFILE), GENERATED)?;
     paths::write_if_changed(root.join(".bargo/rules.bzl"), RULES)?;
-    paths::write_if_changed(root.join(".bargo/platforms/BARGO"), PLATFORM_BUILD_FILE)?;
+    let platforms = root.join(".bargo/platforms");
+    paths::write_if_changed(platforms.join(BUILDFILE), PLATFORM_BUILD_FILE)?;
     paths::write_if_changed(root.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(root.join(".bargo/units.json"), units)?;
     if !WITNESS.is_empty() {

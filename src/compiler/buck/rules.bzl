@@ -91,7 +91,7 @@ bargo_unit = rule(
 
 # Generated files must not count as a package's sources.
 # `Bargo.lock` is bargo's own record: what it holds is already in the commands.
-_GENERATED = [".bargo/**", ".buckconfig", "BARGO", "Bargo.lock", "buck-out/**"]
+_GENERATED = [".bargo/**", ".bargo.buck", ".buckconfig", "Bargo.lock", "buck-out/**"]
 
 def _generation_impl(_ctx):
     return [DefaultInfo()]
