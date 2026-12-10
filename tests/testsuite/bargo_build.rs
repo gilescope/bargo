@@ -1378,3 +1378,98 @@ fn doctests_match_the_job_queue_in_awkward_cases() {
         .filter(|l| l.starts_with("test src/") && l.ends_with("... ok"));
     assert_eq!(ok.count(), 5, "{buck:#?}");
 }
+
+#[cargo_test]
+fn build_script_may_run_a_nested_build_as_the_wasm_builder_does() {
+    require_buck!();
+    // substrate-wasm-builder finds the target directory as the parent of
+    // the `build` directory above OUT_DIR, builds the runtime with $CARGO
+    // in `wbuild/` there, and includes the result by absolute path.
+    let script = format!(
+        r##"
+            use std::path::PathBuf;
+            fn main() {{
+                // {nonce}
+                let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                let target = out_dir
+                    .ancestors()
+                    .find(|dir| dir.ends_with("build"))
+                    .and_then(|build| build.parent())
+                    .expect("no `build` directory above OUT_DIR")
+                    .to_path_buf();
+                let project = target.join("wbuild/inner");
+                std::fs::create_dir_all(project.join("src")).unwrap();
+                std::fs::write(
+                    project.join("Cargo.toml"),
+                    "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    project.join("src/main.rs"),
+                    "fn main() {{ print!(\"nested ok\") }}",
+                )
+                .unwrap();
+                let cargo = std::env::var("CARGO").unwrap();
+                let status = std::process::Command::new(&cargo)
+                    .args(["build", "--quiet", "--manifest-path"])
+                    .arg(project.join("Cargo.toml"))
+                    .env("CARGO_TARGET_DIR", project.join("target"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let built = project.join("target/debug/inner");
+                let blob = std::process::Command::new(built).output().unwrap().stdout;
+                let blob_path = project.join("blob.bin");
+                std::fs::write(&blob_path, blob).unwrap();
+                std::fs::write(
+                    out_dir.join("blob.rs"),
+                    format!("pub const BLOB: &[u8] = include_bytes!({{:?}});", blob_path),
+                )
+                .unwrap();
+            }}
+        "##,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "runtime"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/blob.rs"));
+                fn main() { print!("{}", std::str::from_utf8(BLOB).unwrap()); }
+            "#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    p.process(p.bin("runtime"))
+        .with_stdout_data("nested ok")
+        .run();
+
+    // The nested build ran on the job queue, not as a buck2 project inside
+    // buck2's output; and its target directory, a cache by its CACHEDIR.TAG,
+    // is not kept as part of the script's output.
+    // Action outputs; buck2 tags `v2` itself as a cache.
+    let buck_out = p.root().join("target/buck_out/v2/art");
+    assert!(buck_out.is_dir());
+    let found = |name: &str| {
+        walkdir::WalkDir::new(&buck_out)
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name() == name)
+    };
+    assert!(!found(".bargo.buck"), "the nested build used buck2");
+    assert!(
+        !found("CACHEDIR.TAG"),
+        "the nested target directory was kept"
+    );
+}

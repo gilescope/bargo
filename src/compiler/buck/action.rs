@@ -31,7 +31,11 @@ pub(super) const ROOT: &str = "@BARGO_ROOT@";
 /// What a build script printed, with the checkout's path replaced by [`ROOT`].
 pub(super) const SCRIPT_STDOUT: &str = "output";
 /// A build script's `OUT_DIR`, inside its unit's output directory.
-pub(super) const SCRIPT_OUT_DIR: &str = "out";
+///
+/// Below a `build` directory, as under cargo: scripts such as
+/// substrate-wasm-builder take the parent of the `build` directory above
+/// `OUT_DIR` as the target directory, and build in it.
+pub(super) const SCRIPT_OUT_DIR: &str = "build/out";
 
 /// The build's jobserver: a named pipe holding a byte per job that may run,
 /// relative to the workspace root. In `buck-out`, which buck2 does not watch.
@@ -198,6 +202,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut given = Vec::new();
     let mut witness_log = None;
     let mut cmd = Command::new(&program);
+    if script {
+        // A script that runs `$CARGO` builds on the job queue: as a buck2
+        // project it would sit inside this one's output.
+        cmd.env(super::BACKEND_ENV, "cargo");
+    }
     if sealed.is_some() {
         let real = |path: &Path| -> CargoResult<String> {
             let path = path
@@ -317,6 +326,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     if script {
+        drop_caches(&out)?;
         // The script saw absolute paths; what is saved must not name the checkout.
         let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
@@ -374,4 +384,20 @@ pub(super) fn replace(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     }
     replaced.extend_from_slice(rest);
     replaced
+}
+
+/// Removes the cache directories a script left in its output, such as the
+/// target directory of a build it ran, which cargo marks with a
+/// [`CACHEDIR.TAG`](https://bford.info/cachedir/). They are what its result
+/// was made from, not its result, and can be large.
+fn drop_caches(out: &Path) -> CargoResult<()> {
+    let mut walk = walkdir::WalkDir::new(out).into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        if entry.file_type().is_dir() && entry.path().join("CACHEDIR.TAG").is_file() {
+            walk.skip_current_dir();
+            paths::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }

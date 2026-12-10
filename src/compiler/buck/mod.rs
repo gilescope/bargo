@@ -68,7 +68,7 @@ use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
-const BACKEND_ENV: &str = "BARGO_BACKEND";
+pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// Name of the generated buildfiles. Hidden, as the root one sits among the
 /// project's own files: `BARGO` collided with a `bargo` directory on macOS,
 /// whose file systems ignore case.
