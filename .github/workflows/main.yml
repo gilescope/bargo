@@ -183,6 +183,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_PUBLIC_NETWORK_TESTS: 1
       CARGO_TEST_REQUIRE_EXTERNAL_TOOLS: 1
+      # bargo: upstream's tests on the job queue until they pass on buck2;
+      # bargo_build's choose their backend themselves.
+      BARGO_TEST_BACKEND: cargo
       MATRIX_RUST: ${{ matrix.rust }}
       MATRIX_OTHER: ${{ matrix.other }}
     strategy:
@@ -290,6 +293,13 @@ jobs:
       run: echo CARGO_CONTAINER_TESTS=1 >> $GITHUB_ENV
       if: matrix.os == 'ubuntu-latest'
     - run: cargo test -p cargo
+    # bargo: how far upstream's tests are from passing on buck2. Not a gate yet.
+    - name: Upstream tests on buck2
+      if: matrix.name == 'Linux x86_64 stable'
+      continue-on-error: true
+      run: cargo test -p cargo --test testsuite -- --skip close_output_during_drain
+      env:
+        BARGO_TEST_BACKEND: buck
     # The testsuite generates a huge amount of data, and fetch-smoke-test was
     # running out of disk space.
     - name: Clear test output
