@@ -923,8 +923,11 @@ fn export(
     let root = utf8(runner.bcx.ws.root())?;
     let target_dir = runner.bcx.ws.target_dir();
     let target_dir = utf8(target_dir.as_path_unlocked())?;
+    // On Windows the search path is PATH, which tools are found on too:
+    // rustup puts the toolchain's `dlltool` there. Its entries stay.
     let mut inherited: BTreeSet<PathBuf> = gctx
         .get_env_os(paths::dylib_path_envvar())
+        .filter(|_| paths::dylib_path_envvar() != "PATH")
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default();
     if cfg!(target_os = "macos") {
