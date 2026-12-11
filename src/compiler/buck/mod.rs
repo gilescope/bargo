@@ -1571,6 +1571,9 @@ mod tests {
 struct Cache<'a> {
     address: &'a str,
     tls: bool,
+    /// On this machine, where what limits it is each connection's
+    /// throughput, not the network.
+    local: bool,
 }
 
 /// Checks the cache address: fails early, and helpfully, if nothing is
@@ -1613,7 +1616,11 @@ fn check_cache<'a>(gctx: &GlobalContext, address: &'a str) -> CargoResult<Option
              help: start one, or point {CACHE_ENV} at it (for example {DEFAULT_CACHE})"
         );
     }
-    Ok(Some(Cache { address, tls }))
+    Ok(Some(Cache {
+        address,
+        tls,
+        local,
+    }))
 }
 
 /// buck2's project: in the target directory, out of the workspace's way.
@@ -1656,15 +1663,30 @@ fn write_project(
     );
     let config = match cache {
         None => config,
-        Some(Cache { address, tls }) => format!(
-            "{config}\n\
-             [buck2_re_client]\n\
-             action_cache_address = {address}\n\
-             cas_address = {address}\n\
-             engine_address = {address}\n\
-             tls = {tls}\n\
-             capabilities = false\n"
-        ),
+        Some(Cache {
+            address,
+            tls,
+            local,
+        }) => {
+            // buck2's defaults are 100 connections of 100 requests each; a
+            // cache on this machine moves more over more, narrower connections.
+            let connections = if *local {
+                "max_connections = 400\n\
+                 max_concurrency_per_connection = 25\n"
+            } else {
+                ""
+            };
+            format!(
+                "{config}\n\
+                 [buck2_re_client]\n\
+                 action_cache_address = {address}\n\
+                 cas_address = {address}\n\
+                 engine_address = {address}\n\
+                 tls = {tls}\n\
+                 capabilities = false\n\
+                 {connections}"
+            )
+        }
     };
     let units = serde_json::to_string_pretty(graph)? + "\n";
 

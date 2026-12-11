@@ -2543,3 +2543,18 @@ fn fix_runs_on_buck2() {
         "the job queue built it"
     );
 }
+
+/// A cache on this machine is limited by each connection's throughput, not
+/// by the network: many connections, each carrying fewer requests.
+#[cargo_test]
+fn a_local_cache_gets_many_narrow_connections() {
+    require_buck!();
+    let p = workspace("foo", "16").build();
+    buck(&p, "build").run();
+    let config = p.read_file("target/bargo/.buckconfig");
+    assert!(config.contains("max_connections = 400\n"), "{config}");
+    assert!(
+        config.contains("max_concurrency_per_connection = 25\n"),
+        "{config}"
+    );
+}
