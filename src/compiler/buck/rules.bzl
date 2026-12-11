@@ -4,12 +4,17 @@
 # arguments are lists of parts so that paths can be buck2 artifacts: a string is
 # literal text, -1 is this unit's own output directory, and N >= 0 is the output
 # directory of dependency N.
+#
+# The tool runs in the workspace, not in this project, so artifacts are given
+# as absolute paths, under a placeholder the wrapper resolves. Sources are not
+# inputs: what is in a package's directory is in the command, as a digest.
 
 UnitInfo = provider(fields = ["out"])
 
 # Stands for this unit's own output directory in the arguments file, which,
 # an input, cannot name an output; the wrapper puts `--out` in its place.
 _OWN_OUT = "@BARGO_OUT@"
+_PROJECT = "@BARGO_PROJECT@/"
 
 def _resolve(parts, deps):
     resolved = []
@@ -19,6 +24,7 @@ def _resolve(parts, deps):
         elif part < 0:
             resolved.append(_OWN_OUT)
         else:
+            resolved.append(_PROJECT)
             resolved.append(deps[part][UnitInfo].out)
     return cmd_args(resolved, delimiter = "")
 
@@ -60,7 +66,6 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd = cmd_args(ctx.attrs.bargo, "__bargo-action", "--out", out.as_output())
     cmd.add("--stderr", stderr.as_output())
     cmd.add("--args-file", args_file)
-    cmd.add(cmd_args(hidden = ctx.attrs.srcs))
     ctx.actions.run(
         cmd,
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
@@ -96,8 +101,9 @@ bargo_unit = rule(
         "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
-        # Paths outside its package a sealed build script may read, each
-        # followed by `=` and what was there when the command was written.
+        # Paths a unit reads, each followed by `=` and what was there when
+        # the command was written: its package's directory, and the paths
+        # outside it a sealed build script reads.
         "reads": attrs.list(attrs.string(), default = []),
         # Set to the unit's name to run a build script sealed.
         "seal": attrs.option(attrs.string(), default = None),
@@ -107,13 +113,8 @@ bargo_unit = rule(
         "script": attrs.bool(default = False),
         # Output directories of the build scripts whose output this unit uses.
         "script_outputs": attrs.list(attrs.list(_PART), default = []),
-        "srcs": attrs.list(attrs.source(), default = []),
     },
 )
-
-# Generated files must not count as a package's sources.
-# `Bargo.lock` is bargo's own record: what it holds is already in the commands.
-_GENERATED = [".bargo/**", ".bargo.buck", ".buckconfig", ".buckroot", "Bargo.lock", "buck-out/**"]
 
 def _generation_impl(_ctx):
     return [DefaultInfo()]
@@ -144,6 +145,5 @@ def bargo_units(graph):
             script_outputs = unit.get("script_outputs", []),
             seal = unit.get("seal"),
             strict = unit.get("strict", False),
-            srcs = glob(unit["srcs"], exclude = _GENERATED),
             visibility = ["PUBLIC"],
         )

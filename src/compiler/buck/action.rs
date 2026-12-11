@@ -3,7 +3,11 @@
 //! buck2 hashes the command line, not the environment the daemon happened to
 //! start with, so the wrapper clears the inherited environment and sets only
 //! what the command line names. Anything that names the checkout arrives as
-//! [`ROOT`] and is resolved here, after the action's cache key is fixed.
+//! [`ROOT`] or [`PROJECT`] and is resolved here, after the action's cache key
+//! is fixed.
+//!
+//! buck2 runs the wrapper in its project, in the target directory; the tool
+//! runs in the workspace, as under cargo.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -28,6 +32,46 @@ pub const SUBCOMMAND: &str = "__bargo-action";
 /// Stands for the workspace root in a unit's arguments and environment, and
 /// in the build-script output the wrapper saves.
 pub(super) const ROOT: &str = "@BARGO_ROOT@";
+/// Stands for buck2's project, which holds `buck-out`, where [`ROOT`] does.
+pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
+/// Names the workspace root, in buck2's project: not an input of any action,
+/// so a cache hit in another checkout is still a hit.
+pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
+
+/// Where [`ROOT`] and [`PROJECT`] are in this checkout.
+pub(super) struct Roots {
+    pub(super) project: String,
+    pub(super) workspace: String,
+}
+
+impl Roots {
+    /// Puts this checkout's paths in place of the placeholders.
+    pub(super) fn expand(&self, text: &[u8]) -> Vec<u8> {
+        let text = replace(text, PROJECT.as_bytes(), self.project.as_bytes());
+        replace(&text, ROOT.as_bytes(), self.workspace.as_bytes())
+    }
+
+    pub(super) fn expand_str(&self, text: &str) -> String {
+        text.replace(PROJECT, &self.project)
+            .replace(ROOT, &self.workspace)
+    }
+
+    /// Puts the placeholders in place of this checkout's paths: the project
+    /// first, as it is often inside the workspace.
+    fn unroot(&self, text: &[u8]) -> Vec<u8> {
+        let text = replace(text, self.project.as_bytes(), PROJECT.as_bytes());
+        replace(&text, self.workspace.as_bytes(), ROOT.as_bytes())
+    }
+
+    fn unroot_str(&self, text: &str) -> String {
+        text.replace(&self.project, PROJECT)
+            .replace(&self.workspace, ROOT)
+    }
+
+    fn named_in(&self, text: &str) -> bool {
+        text.contains(&self.project) || text.contains(&self.workspace)
+    }
+}
 /// Stands for a build script's own `OUT_DIR` in what it wrote there: where
 /// buck2 puts an output below the root differs between a run and a cache hit.
 const OUT_DIR: &str = "@BARGO_OUT_DIR@";
@@ -42,7 +86,7 @@ pub(super) const SCRIPT_STDOUT: &str = "output";
 pub(super) const SCRIPT_OUT_DIR: &str = "build/out";
 
 /// The build's jobserver: a named pipe holding a byte per job that may run,
-/// relative to the workspace root. In `buck-out`, which buck2 does not watch.
+/// relative to buck2's project. In `buck-out`, which buck2 does not watch.
 ///
 /// buck2 runs an action per core. A build script that compiles C, left to
 /// itself, then starts a compiler per core as well. Each action takes a
@@ -195,6 +239,10 @@ fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
         .position(|a| a == "--out")
         .and_then(|i| args.get(i + 1));
     let out = out.context("`--args-file` without `--out`")?;
+    // Absolute: the tool runs in the workspace, the wrapper in the project.
+    let cwd = std::env::current_dir().context("failed to read the action's working directory")?;
+    let out = cwd.join(out);
+    let out = out.to_str().context("buck2's project path is not UTF-8")?;
     let one = |item: &serde_json::Value| -> CargoResult<String> {
         let text = match item {
             serde_json::Value::String(s) => s.clone(),
@@ -286,9 +334,18 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|a| anyhow::format_err!("non-UTF-8 argument to {SUBCOMMAND}: {a:?}"))?;
     let args = with_args_file(args)?;
-    let root = std::env::current_dir().context("failed to read the action's working directory")?;
-    let root = root.to_str().context("workspace root is not UTF-8")?;
-    let expand = |s: &str| s.replace(ROOT, root);
+    let project =
+        std::env::current_dir().context("failed to read the action's working directory")?;
+    let project = project
+        .to_str()
+        .context("buck2's project path is not UTF-8")?;
+    let workspace = paths::read(&Path::new(project).join(WORKSPACE_FILE))?;
+    let roots = Roots {
+        project: project.to_owned(),
+        workspace: workspace.trim_end().to_owned(),
+    };
+    let root = roots.workspace.as_str();
+    let expand = |s: &str| roots.expand_str(s);
 
     let started = now();
     let mut unit = None;
@@ -308,8 +365,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
-            Some("--out") => out = args.next().map(PathBuf::from),
-            Some("--stderr") => stderr = args.next().map(PathBuf::from),
+            // Absolute: the tool runs in the workspace.
+            Some("--out") => out = args.next().map(|out| Path::new(project).join(out)),
+            Some("--stderr") => stderr = args.next().map(|err| Path::new(project).join(err)),
             Some("--cwd") => cwd = args.next().map(|dir| expand(dir)),
             Some("--script") => script = true,
             // Only here to be part of the command.
@@ -338,9 +396,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             }
             Some("--script-output") => {
                 let dir = args.next().context("--script-output needs a directory")?;
-                script_outputs.push(PathBuf::from(dir));
+                script_outputs.push(PathBuf::from(expand(dir)));
             }
-            Some("--seed") => seed = args.next().map(PathBuf::from),
+            Some("--seed") => seed = args.next().map(|dir| PathBuf::from(expand(dir))),
             Some("--pages") => pages = args.next(),
             Some("--linked") => linked.extend(args.next()),
             Some("--") => break,
@@ -362,7 +420,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some((_, value)) => applied.env(dylib, value),
             None => applied.env_remove(dylib),
         };
-        plan.apply(&mut applied, root, &script_outputs)?;
+        plan.apply(&mut applied, &roots, &script_outputs)?;
         extra_args.extend(applied.get_args().cloned());
         for (key, value) in applied.get_envs() {
             let value = value.as_ref().and_then(|v| v.to_str());
@@ -412,10 +470,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given = vec![
             real(Path::new(cwd.as_deref().unwrap_or(root)))?,
             real(&out)?,
-            real(&Path::new(root).join("buck-out"))?,
-            // The link, which is not under what it points to.
-            format!("{root}/buck-out"),
-            format!("{root}/.bargo"),
+            real(&Path::new(project).join("buck-out"))?,
+            real(&Path::new(project).join(".bargo"))?,
+            // As given, if reached through a link.
+            format!("{project}/buck-out"),
+            format!("{project}/.bargo"),
         ];
         // Downloaded sources are named by version or commit, so Cargo.lock
         // fixes what is in them: recording what `cargo metadata` in a script
@@ -436,7 +495,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
 
         let path = var("PATH").map(|path| std::env::split_paths(path).collect::<Vec<_>>());
-        let witness = format!("{root}/{}", seal::WITNESS_LIB);
+        let witness = format!("{project}/{}", seal::WITNESS_LIB);
         if strict {
             // Looking for a program looks at each directory on PATH. Finding
             // one there is another matter: reading it is denied like any file.
@@ -468,8 +527,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut all: Vec<OsString> = args.map(|a| expand(a).into()).collect();
     all.extend(extra_args);
     if !script {
-        // Keeps the checkout's absolute path out of debuginfo and `file!()`.
+        // Keeps the checkout's absolute paths out of debuginfo and `file!()`.
+        // The last that matches wins: the project is often in the workspace.
         all.push(format!("--remap-path-prefix={root}=.").into());
+        all.push(format!("--remap-path-prefix={project}=.").into());
     }
     let programs = leading_programs(&all);
     cmd.args(all.drain(..programs));
@@ -479,7 +540,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             // and no other action shares it. buck2 always sets it.
             let scratch = std::env::var_os("BUCK_SCRATCH_PATH")
                 .context("BUCK_SCRATCH_PATH is unset: is buck2 running this action?")?;
-            let dir = Path::new(root).join(scratch);
+            let dir = Path::new(project).join(scratch);
             let file = dir.join("rustc.args");
             paths::create_dir_all(&dir)?;
             paths::write(&file, text)?;
@@ -489,9 +550,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             cmd.args(all);
         }
     }
-    if let Some(cwd) = &cwd {
-        cmd.current_dir(cwd);
-    }
+    // In the workspace, as cargo runs rustc, for its relative paths.
+    cmd.current_dir(cwd.as_deref().unwrap_or(root));
     cmd.env_clear();
     // buck2 sets this per action; it is absolute, so it survives `--cwd`.
     cmd.envs(std::env::var_os("TMPDIR").map(|tmp| ("TMPDIR", tmp)));
@@ -504,7 +564,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 .filter_map(|key| Some((*key, std::env::var_os(key)?))),
         );
     }
-    let jobserver = Path::new(root).join(JOBSERVER);
+    let jobserver = Path::new(project).join(JOBSERVER);
     let token = Token::take(&jobserver)?;
     let running = now();
     if let Some(token) = &token {
@@ -518,7 +578,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         env.retain(|(key, _)| key != super::BACKEND_ENV);
         env.push((super::BACKEND_ENV.to_owned(), "cargo".to_owned()));
     } else if let Some((_, out_dir)) = env.iter_mut().find(|(key, _)| key == "OUT_DIR") {
-        if let Some(view) = out_dir_view(Path::new(out_dir.as_str()), root)? {
+        if let Some(view) = out_dir_view(Path::new(out_dir.as_str()), &roots)? {
             *out_dir = view.to_str().context("path is not UTF-8")?.to_owned();
         }
     }
@@ -536,7 +596,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let line = format!("{unit}\t{started}\t{running}\t{}\n", now());
         let file = std::fs::OpenOptions::new()
             .append(true)
-            .open(Path::new(root).join(TIMINGS));
+            .open(Path::new(project).join(TIMINGS));
         // Absent unless timings were asked for; a lost line only thins the report.
         if let Ok(mut file) = file {
             let _ = file.write_all(line.as_bytes());
@@ -554,7 +614,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             // key says nothing about what is at them.
             let mut err = std::io::stderr().lock();
             for path in unlisted {
-                let path = path.replace(root, ROOT);
+                let path = roots.unroot_str(path);
                 writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
             }
             return Ok(1);
@@ -563,16 +623,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     if !output.status.success()
         && let Some(unit) = &unit
     {
-        save_failure(root, unit, &output)?;
+        save_failure(project, unit, &output)?;
     }
     if let Some(crate_name) = pages.filter(|_| output.status.success()) {
         split_pages(&out, crate_name)?;
     }
     if script {
         drop_caches(&out)?;
-        unroot(&out, script_out_dir.as_deref(), root)?;
+        unroot(&out, script_out_dir.as_deref(), &roots)?;
         // The script saw absolute paths; what is saved must not name the checkout.
-        let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
+        let stdout = roots.unroot(&output.stdout);
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
         let mut err = std::io::stderr().lock();
         if output.status.success() {
@@ -667,8 +727,8 @@ pub(super) fn with_stdout(stdout: &[u8], stderr: &[u8]) -> CargoResult<Vec<u8>> 
 
 /// Keeps what a failed action printed and how it ended, for bargo to report
 /// as cargo would: buck2 keeps no output of a failed action.
-fn save_failure(root: &str, unit: &str, output: &std::process::Output) -> CargoResult<()> {
-    let failed = Path::new(root).join(FAILED);
+fn save_failure(project: &str, unit: &str, output: &std::process::Output) -> CargoResult<()> {
+    let failed = Path::new(project).join(FAILED);
     paths::create_dir_all(&failed)?;
     write(&failed.join(format!("{unit}.{STDOUT}")), &output.stdout)?;
     write(&failed.join(format!("{unit}.{STDERR}")), &output.stderr)?;
@@ -755,7 +815,7 @@ fn drop_caches(out: &Path) -> CargoResult<()> {
 /// every checkout. Generated code often names a file it includes by absolute
 /// path, as substrate-wasm-builder's `wasm_binary.rs` does; [`out_dir_view`]
 /// puts the paths back.
-fn unroot(out: &Path, out_dir: Option<&str>, root: &str) -> CargoResult<()> {
+fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
     for entry in walkdir::WalkDir::new(out) {
         let entry = entry?;
         if !entry.file_type().is_file() || entry.metadata()?.len() > MAX_TEXT {
@@ -765,13 +825,13 @@ fn unroot(out: &Path, out_dir: Option<&str>, root: &str) -> CargoResult<()> {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        if text.contains(root) {
-            // `OUT_DIR` first: it is inside the root.
+        if roots.named_in(text) {
+            // `OUT_DIR` first: it is inside the project.
             let text = match out_dir {
                 Some(dir) => text.replace(dir, OUT_DIR),
                 None => text.to_owned(),
             };
-            paths::write(entry.path(), text.replace(root, ROOT))?;
+            paths::write(entry.path(), roots.unroot_str(&text))?;
         }
     }
     Ok(())
@@ -821,10 +881,10 @@ fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
     clippy::disallowed_methods,
     reason = "the wrapper runs without a `GlobalContext` to read the environment through"
 )]
-fn out_dir_view(out_dir: &Path, root: &str) -> CargoResult<Option<PathBuf>> {
-    // Relative to the action's working directory, the workspace root.
+fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
+    // Relative to buck2's project, where the wrapper runs.
     let scratch = std::env::var_os("BUCK_SCRATCH_PATH");
-    let view = scratch.map(|scratch| Path::new(root).join(scratch).join("out_dir"));
+    let view = scratch.map(|scratch| Path::new(&roots.project).join(scratch).join("out_dir"));
     let view_str = view.as_deref().and_then(Path::to_str).unwrap_or_default();
     let named = |path: &Path| -> CargoResult<Option<String>> {
         if std::fs::metadata(path)?.len() > MAX_TEXT {
@@ -833,8 +893,8 @@ fn out_dir_view(out_dir: &Path, root: &str) -> CargoResult<Option<PathBuf>> {
         let bytes = paths::read_bytes(path)?;
         let text = std::str::from_utf8(&bytes).ok();
         Ok(text
-            .filter(|t| t.contains(ROOT) || t.contains(OUT_DIR))
-            .map(|t| t.replace(OUT_DIR, view_str).replace(ROOT, root)))
+            .filter(|t| t.contains(ROOT) || t.contains(PROJECT) || t.contains(OUT_DIR))
+            .map(|t| roots.expand_str(&t.replace(OUT_DIR, view_str))))
     };
     let files: Vec<_> = walkdir::WalkDir::new(out_dir)
         .into_iter()

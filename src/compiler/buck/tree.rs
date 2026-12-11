@@ -1,5 +1,6 @@
-//! The contents of a directory as one digest: for path dependencies outside
-//! the workspace, which buck2 cannot track (a cell must be inside the project).
+//! The contents of a package's directory as one digest, in the cache key of
+//! its units. buck2 does not track the files: its project, in the target
+//! directory, holds none of the workspace's.
 //!
 //! Each file counts by its git blob id, `sha1("blob <len>\0" + contents)`, so
 //! that in a git checkout the ids git already has can stand in for reading
@@ -11,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::Context as _;
@@ -34,19 +36,43 @@ const SKIPPED: &[&str] = &[
 /// A file's git mode and blob id.
 type Entry = (String, String);
 
-/// The digest of everything under `dir`: see the module docs.
-pub(super) fn identity(dir: &Path) -> CargoResult<String> {
-    let files = match from_git(dir)? {
-        Some(files) => files,
-        None => walk(dir, "")?,
-    };
-    let mut hash = Sha256::new();
-    for (path, (mode, id)) in &files {
-        hash.update(path.as_bytes()).update(b"\0");
-        hash.update(mode.as_bytes()).update(b"\0");
-        hash.update(id.as_bytes()).update(b"\0");
+/// Directories already listed, so that a workspace's packages, each a
+/// directory in it, cost one listing between them.
+#[derive(Default)]
+pub(super) struct Trees {
+    listed: BTreeMap<PathBuf, BTreeMap<String, Entry>>,
+}
+
+impl Trees {
+    /// The digest of everything under `dir`: see the module docs.
+    pub(super) fn identity(&mut self, dir: &Path) -> CargoResult<String> {
+        let top = self.listed.keys().find(|top| dir.starts_with(top)).cloned();
+        let top = match top {
+            Some(top) => top,
+            None => {
+                let files = match from_git(dir)? {
+                    Some(files) => files,
+                    None => walk(dir, "")?,
+                };
+                self.listed.insert(dir.to_owned(), files);
+                dir.to_owned()
+            }
+        };
+        let rel = dir.strip_prefix(&top).expect("`top` holds `dir`");
+        let prefix = match rel.to_string_lossy().replace('\\', "/") {
+            rel if rel.is_empty() => rel,
+            rel => rel + "/",
+        };
+        let files = self.listed[&top].range(prefix.clone()..);
+        let files = files.take_while(|(path, _)| path.starts_with(&prefix));
+        let mut hash = Sha256::new();
+        for (path, (mode, id)) in files {
+            hash.update(path[prefix.len()..].as_bytes()).update(b"\0");
+            hash.update(mode.as_bytes()).update(b"\0");
+            hash.update(id.as_bytes()).update(b"\0");
+        }
+        Ok(format!("tree-{}", hash.finish_hex()))
     }
-    Ok(format!("tree-{}", hash.finish_hex()))
 }
 
 /// Whether `path`, relative to the package, is the build's rather than source.
@@ -83,26 +109,36 @@ fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
         }
         let rel = entry.path().strip_prefix(dir).expect("walked under `dir`");
         let rel = rel.to_string_lossy().replace('\\', "/");
-        files.insert(rel, read(entry.path())?);
+        if let Some(read) = read(entry.path())? {
+            files.insert(rel, read);
+        }
     }
     Ok(files)
 }
 
 /// A file's or symbolic link's git mode and blob id, from what is on disk.
-fn read(path: &Path) -> CargoResult<Entry> {
+/// `None` for anything else: a named pipe, which reading would block on
+/// until it is written, a socket or a device is no source.
+fn read(path: &Path) -> CargoResult<Option<Entry>> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("failed to read `{}`", path.display()))?;
     if metadata.file_type().is_symlink() {
         let to = std::fs::read_link(path)?;
         let to = to.to_string_lossy().replace('\\', "/");
-        return Ok(("120000".to_owned(), blob_id(&mut to.as_bytes(), to.len())?));
+        return Ok(Some((
+            "120000".to_owned(),
+            blob_id(&mut to.as_bytes(), to.len())?,
+        )));
+    }
+    if !metadata.is_file() {
+        return Ok(None);
     }
     let file = std::fs::File::open(path)
         .with_context(|| format!("failed to read `{}`", path.display()))?;
     let len = usize::try_from(metadata.len()).context("file too large")?;
     let id = blob_id(&mut std::io::BufReader::new(file), len)
         .with_context(|| format!("failed to read `{}`", path.display()))?;
-    Ok((mode(&metadata).to_owned(), id))
+    Ok(Some((mode(&metadata).to_owned(), id)))
 }
 
 #[cfg(unix)]
@@ -191,7 +227,7 @@ fn from_git(dir: &Path) -> CargoResult<Option<BTreeMap<String, Entry>>> {
                 files.remove(&changed);
                 let path = dir.join(&changed);
                 if std::fs::symlink_metadata(&path).is_ok() && !skipped(dir, &changed) {
-                    files.insert(changed, read(&path)?);
+                    files.extend(read(&path)?.map(|read| (changed, read)));
                 }
             }
         }
@@ -268,6 +304,7 @@ fn parse_status(status: &[u8], prefix: &str) -> Vec<String> {
 mod tests {
     use std::process::Command;
 
+    use super::Trees;
     use super::blob_id;
     use super::from_git;
     use super::parse_ls_files;
@@ -311,6 +348,34 @@ mod tests {
         // The package is inside an ignored directory of an enclosing repository.
         let changed = parse_status(b"! target/\0", "target/tmp/lib/");
         assert_eq!(changed, ["/"]);
+    }
+
+    #[test]
+    fn a_directory_inside_a_listed_one_has_its_own_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        std::fs::create_dir_all(top.join("sub/src")).unwrap();
+        std::fs::write(top.join("a.rs"), "a").unwrap();
+        std::fs::write(top.join("sub/src/lib.rs"), "lib").unwrap();
+        std::fs::write(top.join("subway.rs"), "not in sub").unwrap();
+        let mut both = Trees::default();
+        let whole = both.identity(top).unwrap();
+        let inside = both.identity(&top.join("sub")).unwrap();
+        let alone = Trees::default().identity(&top.join("sub")).unwrap();
+        assert_eq!(inside, alone);
+        assert_ne!(inside, whole);
+    }
+
+    /// A named pipe is no source, and reading one blocks until it is written.
+    #[cfg(unix)]
+    #[test]
+    fn pipes_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.rs"), "a").unwrap();
+        let made = Command::new("mkfifo").arg(tmp.path().join("pipe")).status();
+        assert!(made.unwrap().success());
+        let files = walk(tmp.path(), "").unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["a.rs"]);
     }
 
     #[test]

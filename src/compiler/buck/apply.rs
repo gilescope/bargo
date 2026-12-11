@@ -71,11 +71,11 @@ impl Plan {
     }
 
     /// Adds the flags and environment to `cmd`. `outputs` are the scripts'
-    /// output directories, relative to `root`.
+    /// output directories.
     pub(super) fn apply(
         &self,
         cmd: &mut ProcessBuilder,
-        root: &str,
+        roots: &action::Roots,
         outputs: &[PathBuf],
     ) -> CargoResult<()> {
         anyhow::ensure!(
@@ -88,7 +88,7 @@ impl Plan {
             .scripts
             .iter()
             .zip(outputs)
-            .map(|(script, dir)| script.parse(root, dir))
+            .map(|(script, dir)| script.parse(roots, dir))
             .collect::<CargoResult<Vec<_>>>()?;
         if !self.to_link.is_empty() {
             let to_link: Vec<_> = self
@@ -102,7 +102,7 @@ impl Plan {
         if !self.plugins.is_empty() {
             let plugins = self.plugins.iter().map(|at| &parsed[*at]);
             // Paths a host dependency's script reports in the build output.
-            upstream::apply_plugin_deps(cmd, plugins, Path::new(root))?;
+            upstream::apply_plugin_deps(cmd, plugins, Path::new(&roots.workspace))?;
         }
         upstream::apply_custom_flags(cmd, self.custom.iter().map(|at| &parsed[*at]));
         let deps = self.dep_metadata.iter();
@@ -114,11 +114,10 @@ impl Plan {
 
 impl Script {
     /// Parses what the script saved in `dir`, as cargo would have.
-    fn parse(&self, root: &str, dir: &Path) -> CargoResult<BuildOutput> {
-        let dir = Path::new(root).join(dir);
+    fn parse(&self, roots: &action::Roots, dir: &Path) -> CargoResult<BuildOutput> {
         let saved = paths::read_bytes(&dir.join(action::SCRIPT_STDOUT))?;
-        // Saved with the checkout's path replaced; this is the checkout.
-        let saved = action::replace(&saved, action::ROOT.as_bytes(), root.as_bytes());
+        // Saved with the checkout's paths replaced; this is the checkout.
+        let saved = roots.expand(&saved);
         let out_dir = dir.join(action::SCRIPT_OUT_DIR);
         let msrv: Option<RustVersion> = self
             .msrv
