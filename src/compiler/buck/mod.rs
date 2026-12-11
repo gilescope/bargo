@@ -986,8 +986,14 @@ fn export(
                 // calling `cargo run` passes its own on, and on macOS cargo
                 // adds dyld's defaults only when nothing was inherited: cargo
                 // fingerprints none of them, and rustc needs none.
-                let kept = std::env::split_paths(value)
-                    .filter(|p| !p.starts_with(target_dir) && !inherited.contains(p));
+                let mut kept: Vec<PathBuf> = std::env::split_paths(value)
+                    .filter(|p| !p.starts_with(target_dir) && !inherited.contains(p))
+                    .collect();
+                if kept.is_empty() {
+                    // Never empty: a crate may read it with `env!`, and cargo's has entries.
+                    let info = runner.bcx.target_data.info(unit.kind);
+                    kept.push(info.sysroot_target_libdir.clone());
+                }
                 paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?, true)
             } else {
                 // `OUT_DIR` is read by `include!`, which resolves a relative
