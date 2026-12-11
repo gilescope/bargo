@@ -135,7 +135,7 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    then win, as `trim-paths` needs. Before, they went last.
 /// 5. A script's stdout is saved with its `OUT_DIR` as the placeholder.
 ///    Before, `DEP_*_ROOT` could name buck2's scratch directory for the run.
-/// 6. A path spelled as a string literal (each `\\` doubled, on Windows) is
+/// 6. A path spelled as a string literal (each `\` doubled, on Windows) is
 ///    saved with a placeholder too. Before, it kept the scratch directory.
 const EPOCH: u32 = 6;
 /// Starts the name of the target that identifies a unit graph.
