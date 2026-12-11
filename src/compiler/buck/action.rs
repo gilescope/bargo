@@ -19,8 +19,8 @@ use std::sync::OnceLock;
 
 use anyhow::Context as _;
 use anyhow::bail;
-use cargo_util::ProcessBuilder;
 use cargo_util::paths;
+use cargo_util::{ProcessBuilder, ProcessError};
 
 use super::apply::Plan;
 use super::seal;
@@ -310,17 +310,28 @@ const WINDOWS_ENV: &[&str] = &[
 /// Runs bargo again under `rustup run <toolchain>`, which puts that
 /// toolchain's tools first on `PATH`, as `cargo +toolchain` does through
 /// rustup's proxy.
+///
+/// On Windows nothing replaces the process: rustup runs as a child, and its
+/// exit code becomes bargo's, as the replaced process's would have.
 fn with_toolchain(toolchain: &str, args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let exe = std::env::current_exe().context("cannot find bargo's own path")?;
-    ProcessBuilder::new("rustup")
+    let run = ProcessBuilder::new("rustup")
         .args(&["run", toolchain])
         .arg(exe)
         .args(&args.collect::<Vec<_>>())
-        .exec_replace()
-        .with_context(|| {
-            format!("`+{toolchain}` needs rustup, which runs bargo with that toolchain")
-        })?;
+        .exec_replace();
+    // A code means rustup ran, and has said why it failed itself.
+    if let Some(code) = run.as_ref().err().and_then(exit_code) {
+        return Ok(code);
+    }
+    run.with_context(|| {
+        format!("`+{toolchain}` needs rustup, which runs bargo with that toolchain")
+    })?;
     Ok(0)
+}
+
+fn exit_code(e: &anyhow::Error) -> Option<i32> {
+    e.downcast_ref::<ProcessError>()?.code
 }
 
 /// buck2 starts each action in a process group of its own, so a buck2 that
