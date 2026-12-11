@@ -398,6 +398,12 @@ fn killing_cargo_releases_the_lock() {
         .env("A", "a");
     b.env("ADDR", l.local_addr().unwrap().to_string())
         .env_remove("A");
+    // bargo: the script reads `A` and `ADDR` without declaring them, and the
+    // buck2 backend gives a script only what is in its key: it would never
+    // connect, and this would wait for ever. Cargo's job queue it is.
+    for c in [&mut a, &mut b] {
+        c.env("BARGO_BACKEND", "cargo");
+    }
 
     // Spawn `a`, wait for it to get to the build script (at which point the
     // lock is held), then kill it.
