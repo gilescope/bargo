@@ -107,7 +107,8 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 /// 2. A script's `OUT_DIR` moved under `build/`, its output drops cache
 ///    directories, and text naming the checkout is saved with the
 ///    placeholder. Before, a cached result could name another checkout.
-const EPOCH: u32 = 2;
+/// 3. rustc's stdout is saved with its diagnostics. Before, it was lost.
+const EPOCH: u32 = 3;
 /// Starts the name of the target that identifies a unit graph.
 /// Set to `on` to compile a library's dependents before its code generation
 /// ends. Off by default: see [`metadata_only`] for what it costs.

@@ -241,7 +241,7 @@ pub(super) fn report(
             failed,
             built.outputs.get(name).and_then(|o| o.stderr.as_ref()),
         ) {
-            (Some(failure), _) => failure.stderr.clone(),
+            (Some(failure), _) => action::with_stdout(&failure.stdout, &failure.stderr)?,
             (None, Some(stderr)) => std::fs::read(root.join(stderr)).unwrap_or_default(),
             (None, None) => Vec::new(),
         };
@@ -408,7 +408,19 @@ fn replay(
             shell.err().write_all(b"\n")?;
             continue;
         }
-        let Ok(diag) = serde_json::from_str::<Diagnostic>(line) else {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            // Looks like JSON but is not, such as a proc macro's `{`: as it is.
+            let mut shell = gctx.shell();
+            shell.print_ansi_stderr(line.as_bytes())?;
+            shell.err().write_all(b"\n")?;
+            continue;
+        };
+        if let Some(stdout) = value[action::STDOUT_LINE].as_str() {
+            writeln!(gctx.shell().out(), "{stdout}")?;
+            continue;
+        }
+        let Ok(diag) = serde_json::from_value::<Diagnostic>(value) else {
+            // An artifact notification and the like, which cargo keeps to itself.
             continue;
         };
         let Some(rendered) = diag.rendered else {

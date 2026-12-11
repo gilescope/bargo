@@ -64,6 +64,8 @@ pub(super) const FAILED: &str = "buck-out/bargo-failed";
 pub(super) const STDOUT: &str = "stdout";
 pub(super) const STDERR: &str = "stderr";
 pub(super) const STATUS: &str = "status";
+/// Key of a line of rustc's stdout saved among its diagnostics: see [`with_stdout`].
+pub(super) const STDOUT_LINE: &str = "$bargo_stdout";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
 fn now() -> f64 {
@@ -550,11 +552,25 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             err.write_all(b"\n--- stderr\n")?;
             err.write_all(&output.stderr)?;
         }
+        write(&stderr, &output.stderr)?;
     } else {
         show_diagnostics(&output.stderr)?;
+        write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
     }
-    write(&stderr, &output.stderr)?;
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// rustc's `stderr` with its `stdout` before it, each line of that marked
+/// with [`STDOUT_LINE`]: what a proc macro prints, which cargo passes on to
+/// its own stdout, comes back with a cache hit like the diagnostics do.
+pub(super) fn with_stdout(stdout: &[u8], stderr: &[u8]) -> CargoResult<Vec<u8>> {
+    let mut saved = Vec::with_capacity(stdout.len() + stderr.len());
+    for line in String::from_utf8_lossy(stdout).lines() {
+        serde_json::to_writer(&mut saved, &serde_json::json!({ STDOUT_LINE: line }))?;
+        saved.push(b'\n');
+    }
+    saved.extend_from_slice(stderr);
+    Ok(saved)
 }
 
 /// Keeps what a failed action printed and how it ended, for bargo to report
