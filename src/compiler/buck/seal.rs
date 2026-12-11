@@ -1,0 +1,198 @@
+//! Knowing what a build script depends on.
+//!
+//! A build script does not declare what it reads, so nothing else can say
+//! when its result is stale. bargo watches instead: a script runs with a
+//! [witness](WITNESS_LIB) loaded into it that writes down every path it, and
+//! what it starts, looks at. A path outside what every script is
+//! [given] is recorded in `Bargo.lock`, and what is at that path - a
+//! file's hash, a directory's entry names, or nothing - joins the script's
+//! cache key. Looking and not finding counts: a result cached without it would
+//! still be served after the file had appeared.
+//!
+//! A script that turns out to have looked at a path not yet recorded is run
+//! again, because its command, and so its cache key, now names that path.
+//!
+//! Watching is not stopping. `strict` mode instead denies a script
+//! everything it was not given, with `sandbox-exec`, and records nothing.
+//!
+//! macOS only. The witness does not see inside Apple's own binaries, such as
+//! `/bin/sh` and the `/usr/bin/cc` shim; see `witness.c`.
+
+use std::collections::BTreeSet;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+/// Starts each line the wrapper prints for a path a script looked at that
+/// was not listed for it: `bargo-unlisted<TAB>unit<TAB>path`.
+pub(super) const UNLISTED: &str = "bargo-unlisted";
+
+pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The witness library, relative to the workspace root.
+pub(super) const WITNESS_LIB: &str = ".bargo/libbargo_witness.dylib";
+/// Tells the witness where to write.
+pub(super) const WITNESS_LOG_ENV: &str = "BARGO_WITNESS_LOG";
+/// Loads the witness into a process and, through the environment, its children.
+pub(super) const WITNESS_LOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+
+/// The operating system and the developer tools. These are not hashed: like
+/// the toolchain, they are taken to be the same for everyone on the machine.
+const SYSTEM: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/dev",
+    "/private/var",
+    "/private/etc",
+    "/Library",
+    "/Applications",
+];
+/// Other names for parts of [`SYSTEM`].
+const SYSTEM_LINKS: &[&str] = &["/var", "/etc"];
+/// Not part of the system: whatever was installed there is somebody's choice.
+const NOT_SYSTEM: &str = "/usr/local";
+
+/// cargo's own bookkeeping, which a script running `$CARGO` reads and which
+/// changes with every run: never what its result depends on.
+pub(super) const CARGO_CACHES: &[&str] = &[
+    ".rustc_info.json",
+    ".global-cache",
+    ".package-cache",
+    ".package-cache-mutate",
+];
+
+/// Whether `path` is one every script may look at unrecorded: the system,
+/// something under one of `given`, a directory above one, or one of
+/// [`CARGO_CACHES`].
+pub(super) fn given(path: &str, given: &[String]) -> bool {
+    let path = Path::new(path);
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(|name| CARGO_CACHES.contains(&name)) {
+        return true;
+    }
+    let mut system = SYSTEM.iter().chain(SYSTEM_LINKS);
+    let system = system.any(|dir| path.starts_with(dir)) && !path.starts_with(NOT_SYSTEM);
+    // A directory above a given one is only passed through on the way to it.
+    let above = |dir: &String| Path::new(dir).starts_with(path);
+    system || given.iter().any(|dir| path.starts_with(dir) || above(dir))
+}
+
+/// The paths the witness wrote to `log`, which is removed.
+pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
+    let seen = std::fs::read(log).unwrap_or_default();
+    let _ = std::fs::remove_file(log);
+    let seen = String::from_utf8_lossy(&seen);
+    seen.lines().filter_map(normalize).collect()
+}
+
+/// `path` without `.` and `..`, as text. Links are left alone: the name a
+/// script used is the name it depends on.
+fn normalize(path: &str) -> Option<String> {
+    let mut normal = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::CurDir => {}
+            other => normal.push(other),
+        }
+    }
+    Some(normal.to_str()?.to_owned())
+}
+
+/// A `sandbox-exec` profile that denies every read except the system,
+/// everything under `subpaths`, and exactly the paths in `literals`. The
+/// directories in `searched` can be looked at, but not into.
+pub(super) fn profile(subpaths: &[String], literals: &[String], searched: &[String]) -> String {
+    let mut profile = "(version 1)\n\
+                       (allow default)\n\
+                       (deny file-read* (subpath \"/\"))\n\
+                       (allow file-read* (literal \"/\"))\n"
+        .to_owned();
+    // Later rules win.
+    for path in SYSTEM {
+        profile += &format!("(allow file-read* (subpath \"{path}\"))\n");
+    }
+    profile += &format!("(deny file-read* (subpath \"{NOT_SYSTEM}\"))\n");
+    let mut ancestors = BTreeSet::new();
+    for path in subpaths.iter().chain(literals) {
+        ancestors.extend(Path::new(path).ancestors().skip(1).filter_map(Path::to_str));
+    }
+    // Resolving a path looks at each directory above it.
+    let searched = searched.iter().map(String::as_str);
+    let looked_at = SYSTEM_LINKS.iter().copied().chain(["/tmp"]);
+    for path in looked_at.chain(ancestors).chain(searched) {
+        profile += &format!("(allow file-read-metadata (literal \"{}\"))\n", quote(path));
+    }
+    for path in subpaths {
+        profile += &format!("(allow file-read* (subpath \"{}\"))\n", quote(path));
+    }
+    for path in literals {
+        profile += &format!("(allow file-read* (literal \"{}\"))\n", quote(path));
+    }
+    profile
+}
+
+/// Every path the system looks at to resolve `path`: each directory on the
+/// way, each symbolic link, and each link's target in turn.
+///
+/// A sandbox rule names one path, and a link is a different path from what
+/// it points to, so allowing only `path` would deny the way there.
+pub(super) fn resolution(path: &Path) -> Resolution {
+    let mut seen = Resolution::default();
+    let parts = |path: &Path| {
+        let parts = path.components().rev();
+        parts
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect::<Vec<_>>()
+    };
+    // What is left to walk, last part first.
+    let mut todo = parts(path);
+    let mut at = PathBuf::new();
+    // Bounded, so that a loop of links ends.
+    for _ in 0..4096 {
+        let Some(part) = todo.pop() else { break };
+        if part == Path::new("..") {
+            at.pop();
+            continue;
+        }
+        if part != Path::new(".") {
+            // Pushing the root starts again from it.
+            at.push(part);
+        }
+        let Some(here) = at.to_str().map(str::to_owned) else {
+            return seen;
+        };
+        match std::fs::read_link(&at) {
+            Ok(target) => {
+                seen.links.insert(here);
+                // The target is resolved from the directory the link is in.
+                at.pop();
+                todo.extend(parts(&target));
+            }
+            Err(_) => {
+                seen.passed.insert(here);
+            }
+        }
+    }
+    seen.end = at.to_str().map(str::to_owned);
+    seen
+}
+
+/// What [`resolution`] found.
+#[derive(Default)]
+pub(super) struct Resolution {
+    /// Directories, and at the end the file, that are not links.
+    pub(super) passed: BTreeSet<String>,
+    /// Symbolic links that were followed.
+    pub(super) links: BTreeSet<String>,
+    /// Where it all leads, if that could be worked out.
+    pub(super) end: Option<String>,
+}
+
+fn quote(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}

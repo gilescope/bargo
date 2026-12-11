@@ -366,7 +366,8 @@ fn custom_calls_other_cargo() {
     custom_bin.mkdir_p();
     // `cargo` points to the real cargo.
     let cargo_exe = crate::utils::cargo_exe();
-    fs::hard_link(&cargo_exe, custom_bin.join(cargo_exe.file_name().unwrap())).unwrap();
+    let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    fs::hard_link(&cargo_exe, custom_bin.join(name)).unwrap();
     // `rustc` executes the real rustc.
     real_rustc_wrapper(&custom_bin, "custom toolchain rustc running");
 
@@ -425,7 +426,7 @@ fn cargo_install_with_toolchain_source_unset() {
     cargo_install_with_toolchain_source(
         None,
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -445,7 +446,7 @@ fn cargo_install_with_toolchain_source_default() {
     cargo_install_with_toolchain_source(
         Some("default"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -465,7 +466,7 @@ fn cargo_install_with_toolchain_source_cli() {
     cargo_install_with_toolchain_source(
         Some("cli"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -485,7 +486,7 @@ fn cargo_install_with_toolchain_source_env() {
     cargo_install_with_toolchain_source(
         Some("env"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -509,7 +510,7 @@ fn cargo_install_with_toolchain_source_path_override() {
     cargo_install_with_toolchain_source(
         Some("path-override"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -533,7 +534,7 @@ fn cargo_install_with_toolchain_source_toolchain_file() {
     cargo_install_with_toolchain_source(
         Some("toolchain-file"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)
@@ -557,7 +558,7 @@ fn cargo_install_with_toolchain_source_unrecognized() {
     cargo_install_with_toolchain_source(
         Some("unrecognized source"),
         str![[r#"
-[..]/cargo[EXE]` proxy running
+[..]/bargo[EXE]` proxy running
 [UPDATING] `dummy-registry` index
 [DOWNLOADING] crates ...
 [DOWNLOADED] foo v0.0.1 (registry `dummy-registry`)

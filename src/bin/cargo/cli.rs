@@ -640,6 +640,9 @@ pub fn cli(gctx: &GlobalContext) -> Command {
     };
 
     Command::new("cargo")
+        // The binary is `bargo`, but everything it prints still says `cargo`,
+        // so upstream's expected output stays usable as a regression suite.
+        .bin_name(format!("cargo{}", std::env::consts::EXE_SUFFIX))
         // Subcommands all count their args' display order independently (from 0),
         // which makes their args interspersed with global args. This puts global args last.
         //

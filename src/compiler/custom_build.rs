@@ -56,17 +56,17 @@ use std::sync::{Arc, Mutex};
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-error
-const CARGO_ERROR_SYNTAX: &str = "cargo::error=";
+pub(crate) const CARGO_ERROR_SYNTAX: &str = "cargo::error=";
 /// Deprecated: A build script instruction that tells Cargo to display a warning after the
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-warning
-const OLD_CARGO_WARNING_SYNTAX: &str = "cargo:warning=";
+pub(crate) const OLD_CARGO_WARNING_SYNTAX: &str = "cargo:warning=";
 /// A build script instruction that tells Cargo to display a warning after the
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-warning
-const NEW_CARGO_WARNING_SYNTAX: &str = "cargo::warning=";
+pub(crate) const NEW_CARGO_WARNING_SYNTAX: &str = "cargo::warning=";
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -321,31 +321,16 @@ fn emit_build_output(
     Ok(())
 }
 
-/// Constructs the unit of work of running a build script.
-///
-/// The construction includes:
-///
-/// * Set environment variables for the build script run.
-/// * Create the output dir (`OUT_DIR`) for the build script output.
-/// * Determine if the build script needs a re-run.
-/// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
-    assert!(unit.mode.is_run_custom_build());
+/// The command that runs `unit`'s build script, with every environment
+/// variable that is known before its dependencies' build scripts have run.
+pub(super) fn script_command(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    script_dir: &Path,
+    script_out_dir: &Path,
+) -> CargoResult<cargo_util::ProcessBuilder> {
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
-    let build_script_unit = dependencies
-        .iter()
-        .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
-        .map(|d| &d.unit)
-        .expect("running a script not depending on an actual script");
-    let script_dir = build_runner.files().build_script_dir(build_script_unit);
-
-    let script_out_dir = build_runner.files().out_dir(unit);
-
-    if let Some(deps) = unit.pkg.manifest().metabuild() {
-        prepare_metabuild(build_runner, build_script_unit, deps)?;
-    }
-
     // Building the command to execute
     let bin_name = unit.target.crate_name();
     let to_exec = script_dir.join(bin_name);
@@ -457,6 +442,35 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     }
     cmd.env("CARGO_ENCODED_RUSTFLAGS", unit.rustflags.join("\x1f"));
     cmd.env_remove("RUSTFLAGS");
+    Ok(cmd)
+}
+
+/// Constructs the unit of work of running a build script.
+///
+/// The construction includes:
+///
+/// * Set environment variables for the build script run.
+/// * Create the output dir (`OUT_DIR`) for the build script output.
+/// * Determine if the build script needs a re-run.
+/// * Run the build script and store its output.
+fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+    assert!(unit.mode.is_run_custom_build());
+    let bcx = &build_runner.bcx;
+    let dependencies = build_runner.unit_deps(unit);
+    let build_script_unit = dependencies
+        .iter()
+        .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
+        .map(|d| &d.unit)
+        .expect("running a script not depending on an actual script");
+    let script_dir = build_runner.files().build_script_dir(build_script_unit);
+
+    let script_out_dir = build_runner.files().out_dir(unit);
+
+    if let Some(deps) = unit.pkg.manifest().metabuild() {
+        prepare_metabuild(build_runner, build_script_unit, deps)?;
+    }
+
+    let mut cmd = script_command(build_runner, unit, &script_dir, &script_out_dir)?;
 
     if build_runner.bcx.ws.gctx().extra_verbose() {
         cmd.display_env_vars();
@@ -1204,7 +1218,7 @@ impl BuildOutput {
 /// Prepares the Rust script for the unstable feature [metabuild].
 ///
 /// [metabuild]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#metabuild
-fn prepare_metabuild(
+pub(crate) fn prepare_metabuild(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
     deps: &[String],
@@ -1408,7 +1422,12 @@ fn prev_build_output(
 
 impl BuildScriptOutputs {
     /// Inserts a new entry into the map.
-    fn insert(&mut self, pkg_id: PackageId, metadata: UnitHash, parsed_output: BuildOutput) {
+    pub(crate) fn insert(
+        &mut self,
+        pkg_id: PackageId,
+        metadata: UnitHash,
+        parsed_output: BuildOutput,
+    ) {
         match self.outputs.entry(metadata) {
             Entry::Vacant(entry) => {
                 entry.insert(parsed_output);

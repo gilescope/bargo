@@ -212,7 +212,14 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         // Now that we've figured out everything that we're going to do, do it!
         queue.execute(&mut self)?;
+        self.finish(true)
+    }
 
+    /// Collects the result of a finished build into [`Compilation`].
+    ///
+    /// `depinfo` is false for the buck2 backend, which keeps no fingerprints
+    /// to derive dep-info files from.
+    pub(crate) fn finish(mut self, depinfo: bool) -> CargoResult<Compilation<'gctx>> {
         // Add `OUT_DIR` to env vars if unit has a build script.
         let units_with_build_script = &self
             .bcx
@@ -297,7 +304,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                 });
             }
 
-            super::output_depinfo(&mut self, unit)?;
+            if depinfo {
+                super::output_depinfo(&mut self, unit)?;
+            }
         }
 
         for (script_meta, output) in self.build_script_outputs.lock().unwrap().iter() {
@@ -402,7 +411,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     }
 
     /// Returns the executable for the specified unit (if any).
-    pub fn get_executable(&mut self, unit: &Unit) -> CargoResult<Option<PathBuf>> {
+    pub fn get_executable(&self, unit: &Unit) -> CargoResult<Option<PathBuf>> {
         let is_binary = unit.target.is_executable();
         let is_test = unit.mode.is_any_test();
         if !unit.mode.generates_executable() || !(is_binary || is_test) {
@@ -600,7 +609,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// Check if any output file name collision happens.
     /// See <https://github.com/rust-lang/cargo/issues/6313> for more.
     #[tracing::instrument(skip_all)]
-    fn check_collisions(&self) -> CargoResult<()> {
+    pub(crate) fn check_collisions(&self) -> CargoResult<()> {
         let mut output_collisions = HashMap::default();
         let describe_collision = |unit: &Unit, other_unit: &Unit| -> String {
             format!(
