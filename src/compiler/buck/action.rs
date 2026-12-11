@@ -528,9 +528,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     all.extend(extra_args);
     if !script {
         // Keeps the checkout's absolute paths out of debuginfo and `file!()`.
-        // The last that matches wins: the project is often in the workspace.
-        all.push(format!("--remap-path-prefix={root}=.").into());
-        all.push(format!("--remap-path-prefix={project}=.").into());
+        // The last that matches wins: the project, often in the workspace,
+        // after it; and cargo's own (`trim-paths`) after both.
+        let ours = [root, project].map(|dir| format!("--remap-path-prefix={dir}=.").into());
+        let cargo_s = all
+            .iter()
+            .position(|a| a.to_string_lossy().starts_with("--remap-path-prefix"));
+        let at = cargo_s.unwrap_or(all.len());
+        all.splice(at..at, ours);
     }
     let programs = leading_programs(&all);
     cmd.args(all.drain(..programs));

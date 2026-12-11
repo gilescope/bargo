@@ -131,7 +131,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    directories, and text naming the checkout is saved with the
 ///    placeholder. Before, a cached result could name another checkout.
 /// 3. rustc's stdout is saved with its diagnostics. Before, it was lost.
-const EPOCH: u32 = 3;
+/// 4. The wrapper's `--remap-path-prefix` flags go before cargo's, which
+///    then win, as `trim-paths` needs. Before, they went last.
+const EPOCH: u32 = 4;
 /// Starts the name of the target that identifies a unit graph.
 /// Set to `on` to compile a library's dependents before its code generation
 /// ends. Off by default: see [`metadata_only`] for what it costs.
@@ -1121,6 +1123,14 @@ fn export(
         if doc {
             args.extend(docs.mode.crate_args());
         }
+        // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
+        // reads is in `buck-out`, so it is mapped to the same place.
+        let out_dir = cmd.get_env("OUT_DIR").filter(|_| !script);
+        let out_dir = out_dir.as_deref().and_then(|dir| dir.to_str());
+        if let Some(to) = out_dir.and_then(|dir| cargo_remapped(&cmd, dir)) {
+            let dir = out_dir.expect("remapped only if set");
+            args.push(paths.rewrite(&format!("--remap-path-prefix={dir}={to}")));
+        }
         let seed = docs
             .previous(name, unit.kind)
             .filter(|_| doc && docs.mode == doc::Mode::Chained)
@@ -1132,17 +1142,18 @@ fn export(
             .collect();
 
         let program = Path::new(cmd.get_program());
-        let (program, cwd) = if script {
-            let cwd = cmd
-                .get_cwd()
-                .context("build script has no working directory")?;
-            (
-                paths.rewrite(utf8(program)?),
-                Some(paths.rewrite(utf8(cwd)?)),
-            )
+        let program = if script {
+            paths.rewrite(utf8(program)?)
         } else {
-            (json!([utf8(&paths::resolve_executable(program)?)?]), None)
+            json!([utf8(&paths::resolve_executable(program)?)?])
         };
+        // Where cargo runs it: a build script in its package, rustc where
+        // the source paths it is given are relative to (`-Zroot-dir`).
+        let cwd = cmd.get_cwd().map(utf8).transpose()?;
+        let cwd = cwd.map(|cwd| paths.rewrite(cwd));
+        if script && cwd.is_none() {
+            bail!("build script `{name}` has no working directory");
+        }
         let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
         let sealed = script && cfg!(target_os = "macos") && seal != "off";
         let mut reads = Vec::new();
@@ -1213,6 +1224,29 @@ fn export(
         .finish_hex();
     graph["generation"] = json!(generation[..16]);
     Ok(graph)
+}
+
+/// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
+/// any applies: as rustc does, the last whose prefix matches.
+fn cargo_remapped(cmd: &ProcessBuilder, path: &str) -> Option<String> {
+    let mut args = cmd.get_args().filter_map(|a| a.to_str());
+    let mut remapped = None;
+    while let Some(arg) = args.next() {
+        let mapping = match arg.strip_prefix("--remap-path-prefix") {
+            Some("") => args.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        let Some((from, to)) = mapping.and_then(|m| m.rsplit_once('=')) else {
+            continue;
+        };
+        if let Some(rest) = path.strip_prefix(from)
+            && at_path_end(rest)
+        {
+            remapped = Some(format!("{to}{rest}"));
+        }
+    }
+    remapped
 }
 
 /// The twin of a library's action that generates no code, named `name`.
@@ -1554,9 +1588,10 @@ fn common_prefix<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'a str {
 }
 
 /// Whether a matched directory ends here rather than being a prefix of a longer name.
-/// A separator is `/`, and on Windows `\\` too, as cargo's paths use there.
+/// A separator is `/`, and on Windows `\\` too, as cargo's paths use there;
+/// `:` and `=` end a path in `-L dependency=PATH:...` and `--remap-path-prefix`.
 fn at_path_end(after: &str) -> bool {
-    after.is_empty() || after.starts_with(|c| c == ':' || std::path::is_separator(c))
+    after.is_empty() || after.starts_with(|c| c == ':' || c == '=' || std::path::is_separator(c))
 }
 
 #[cfg(test)]
@@ -1584,6 +1619,8 @@ mod tests {
         assert!(at_path_end(""));
         assert!(at_path_end("/libfoo.rmeta"));
         assert!(at_path_end(":rest"));
+        // `--remap-path-prefix=FROM=TO`
+        assert!(at_path_end("=/cargo/build-dir"));
         assert!(!at_path_end("-other/libfoo.rmeta"));
         // Windows: cargo's paths there use `\\`.
         assert_eq!(at_path_end("\\libfoo.rmeta"), cfg!(windows));
