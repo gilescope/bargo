@@ -183,6 +183,10 @@ const FORWARDED_ENV: &[&str] = &[
 /// Whether this invocation builds with buck2.
 pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
     let gctx = bcx.gctx;
+    if action::runner().is_none() {
+        // cargo used as a library: no bargo binary to run buck2's actions.
+        return Ok(false);
+    }
     let asked = match gctx.get_env(BACKEND_ENV) {
         Ok("cargo") => return Ok(false),
         Ok("buck") => true,
@@ -1556,7 +1560,8 @@ fn write_project(
     let units = serde_json::to_string_pretty(graph)? + "\n";
 
     link_buck_out(root, target_dir.as_path_unlocked())?;
-    link_wrapper(root, runner.bcx.gctx.cargo_exe()?)?;
+    let exe = action::runner().context("no bargo binary to run buck2's actions")?;
+    link_wrapper(root, exe)?;
     paths::create_dir_all(root.join(".bargo/platforms"))?;
     // Unchanged files are left alone so the buck2 daemon keeps its state.
     paths::write_if_changed(buckconfig, config)?;

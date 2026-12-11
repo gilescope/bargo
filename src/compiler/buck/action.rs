@@ -11,6 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use anyhow::Context as _;
 use anyhow::bail;
@@ -124,6 +125,16 @@ impl Drop for Token {
     }
 }
 
+/// This bargo binary, which buck2 runs for each action. Set by [`dispatch`],
+/// so unset when cargo is used as a library: no binary of the process runs
+/// actions, and `$CARGO` may well name rustup's cargo, which cannot.
+static ACTIONS: OnceLock<PathBuf> = OnceLock::new();
+
+/// The binary that runs actions, if this process is bargo.
+pub(super) fn runner() -> Option<&'static Path> {
+    ACTIONS.get().map(PathBuf::as_path)
+}
+
 /// Runs the wrapper and exits if bargo was started as one, as buck2 starts
 /// it for each action: no configuration to load, and the environment is set
 /// by the wrapper, not inherited. Installed as `cargo`, bargo also stands in
@@ -133,6 +144,9 @@ impl Drop for Token {
     reason = "runs before cargo, without a `GlobalContext` to read the environment through"
 )]
 pub fn dispatch() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = ACTIONS.set(exe);
+    }
     let mut all = std::env::args_os();
     let invoked = all.next().unwrap_or_default();
     let args: Vec<OsString> = all.collect();
