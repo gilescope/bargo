@@ -323,6 +323,29 @@ fn with_toolchain(toolchain: &str, args: impl Iterator<Item = OsString>) -> Carg
     Ok(0)
 }
 
+/// buck2 starts each action in a process group of its own, so a buck2 that
+/// dies (ctrl-c, kill) leaves the action, and a build script waiting on a
+/// socket, running for ever. This ends the action's group when it is
+/// orphaned. On Windows a job object does it.
+#[cfg(unix)]
+fn end_with_parent() {
+    use rustix::process::{Signal, getpgrp, getpid, kill_process_group};
+    let parent = std::os::unix::process::parent_id();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if std::os::unix::process::parent_id() == parent {
+                continue;
+            }
+            // Only a group of our own: otherwise it is the caller's to end.
+            if getpgrp() == getpid() {
+                let _ = kill_process_group(getpid(), Signal::KILL);
+            }
+            std::process::exit(1);
+        }
+    });
+}
+
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
     clippy::disallowed_methods,
@@ -334,6 +357,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|a| anyhow::format_err!("non-UTF-8 argument to {SUBCOMMAND}: {a:?}"))?;
     let args = with_args_file(args)?;
+    #[cfg(unix)]
+    end_with_parent();
     let project =
         std::env::current_dir().context("failed to read the action's working directory")?;
     let project = project
