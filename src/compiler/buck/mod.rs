@@ -870,12 +870,20 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
     let graph = runner.bcx.unit_graph.keys();
     for unit in graph.sorted_by_key(|u| (u.pkg.package_id(), u.target.name(), u.mode)) {
         let mode = unit.mode;
-        if mode.is_run_custom_build() && unit.pkg.manifest().metabuild().is_some() {
-            bail!(
-                "package `{}` uses `metabuild`, which the buck2 backend does not support yet\n\
-                 help: build with {BACKEND_ENV}=cargo",
-                unit.pkg.name()
-            );
+        if let Some(deps) = unit.pkg.manifest().metabuild()
+            && mode.is_run_custom_build()
+        {
+            // The script cargo generates, into the build directory. What is
+            // in it follows from the manifest and the dependencies' names,
+            // which the command and the package's digest already hold.
+            let deps_of_run = runner.unit_deps(unit).iter();
+            let script = deps_of_run
+                .map(|dep| &dep.unit)
+                .find(|dep| !dep.mode.is_run_custom_build() && dep.target.is_custom_build());
+            // None if a `links` override replaces the script: it never builds.
+            if let Some(script) = script {
+                custom_build::prepare_metabuild(runner, script, deps)?;
+            }
         }
         // Nothing to build: cargo only records a doctest unit, for
         // `cargo test` to run rustdoc on once the build is done.

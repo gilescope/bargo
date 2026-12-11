@@ -240,6 +240,9 @@ pub(super) fn report(
         }
 
         if unit.mode.is_run_custom_build() {
+            if dirty && gctx.extra_verbose() {
+                echo_script(runner, root, unit, failed, built.outputs.get(name))?;
+            }
             if let Some(failure) = failed {
                 // What it logged before it failed, as the job queue keeps it.
                 print_log_messages(runner, unit, &logged(&failure.stdout), true)?;
@@ -393,6 +396,48 @@ fn blocked<'b>(
         }
     }
     blocked
+}
+
+/// Echoes what a script that ran printed, each line marked with its
+/// package, as the job queue does under `-vv`; stdout before stderr, as
+/// they were saved apart.
+fn echo_script(
+    runner: &BuildRunner<'_, '_>,
+    root: &Path,
+    unit: &Unit,
+    failed: Option<&Failure>,
+    outputs: Option<&Outputs>,
+) -> CargoResult<()> {
+    let (stdout, stderr) = match (failed, outputs) {
+        (Some(failure), _) => (failure.stdout.clone(), failure.stderr.clone()),
+        (None, Some(outputs)) => {
+            let read = |path: Option<std::path::PathBuf>| {
+                path.and_then(|path| std::fs::read(root.join(path)).ok())
+            };
+            let out = outputs.out.as_ref();
+            let stdout = read(out.map(|out| Path::new(out).join(action::SCRIPT_STDOUT)));
+            let stderr = read(outputs.stderr.as_ref().map(Into::into));
+            let roots = action::Roots {
+                project: super::utf8(root)?.to_owned(),
+                workspace: super::utf8(runner.bcx.ws.root())?.to_owned(),
+            };
+            let stdout = roots.expand(&stdout.unwrap_or_default());
+            (stdout, stderr.unwrap_or_default())
+        }
+        (None, None) => return Ok(()),
+    };
+    let id = unit.pkg.package_id();
+    let prefix = format!("[{} {}] ", id.name(), id.version());
+    let gctx = runner.bcx.gctx;
+    for line in String::from_utf8_lossy(&stdout).lines() {
+        writeln!(gctx.shell().out(), "{prefix}{line}")?;
+    }
+    for line in String::from_utf8_lossy(&stderr).lines() {
+        let mut shell = gctx.shell();
+        shell.print_ansi_stderr(format!("{prefix}{line}").as_bytes())?;
+        shell.err().write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 /// What [`replay`] saw of a unit's diagnostics.

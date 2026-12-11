@@ -1218,7 +1218,7 @@ impl BuildOutput {
 /// Prepares the Rust script for the unstable feature [metabuild].
 ///
 /// [metabuild]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#metabuild
-fn prepare_metabuild(
+pub(crate) fn prepare_metabuild(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
     deps: &[String],
