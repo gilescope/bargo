@@ -1435,9 +1435,11 @@ pub trait TestEnvCommandExt: Sized {
             self = self.env("PATH", new_path);
         }
 
-        if env::var_os("BARGO_BACKEND").is_none() {
-            // bargo: these tests expect cargo's job queue; BARGO_BACKEND=buck runs them on buck2.
-            self = self.env("BARGO_BACKEND", "cargo");
+        // bargo: builds take bargo's default backend, buck2, as a user's do;
+        // BARGO_BACKEND=cargo runs them on cargo's job queue instead.
+        if env::var_os("BARGO_BUCK2_ARGS").is_none() {
+            // A daemon per test project would outlive the test, thousands of them.
+            self = self.env("BARGO_BUCK2_ARGS", "--no-buckd");
         }
         self = self
             .current_dir(&paths::root())
