@@ -238,7 +238,7 @@ pub struct WarningCount {
 impl WarningCount {
     /// If an error is seen this should be called
     /// to set `fixable` to `NotAllowed`
-    fn disallow_fixable(&mut self) {
+    pub(crate) fn disallow_fixable(&mut self) {
         self.fixable = FixableWarnings::NotAllowed;
     }
 
@@ -253,6 +253,101 @@ impl WarningCount {
             _ => true,
         }
     }
+
+    /// Counts one warning; `local_lint` if it is a lint in a local package.
+    pub(crate) fn bump(&mut self, local_lint: bool, emitted: bool, fixable: bool) {
+        self.total += 1;
+        if local_lint {
+            self.lints += 1;
+        }
+        if !emitted {
+            self.duplicates += 1;
+        // Don't add to fixable if it's already been emitted
+        } else if fixable {
+            // Do not add anything to the fixable warning count if
+            // is `NotAllowed` since that indicates there was an
+            // error while building this `Unit`
+            if self.fixable_allowed() {
+                self.fixable = match self.fixable {
+                    FixableWarnings::NotAllowed => FixableWarnings::NotAllowed,
+                    FixableWarnings::Zero => FixableWarnings::Positive(1),
+                    FixableWarnings::Positive(fixable) => FixableWarnings::Positive(fixable + 1),
+                };
+            }
+        }
+    }
+}
+
+/// The line summing up a unit's warnings, such as "`foo` (lib) generated 1 warning".
+pub(crate) fn warning_count_message(
+    unit: &Unit,
+    count: &WarningCount,
+    rustc_workspace_wrapper: &Option<PathBuf>,
+) -> String {
+    let mut message = descriptive_pkg_name(&unit.pkg.name(), &unit.target, &unit.mode);
+    message.push_str(" generated ");
+    match count.total {
+        1 => message.push_str("1 warning"),
+        n => {
+            let _ = write!(message, "{} warnings", n);
+        }
+    };
+    match count.duplicates {
+        0 => {}
+        1 => message.push_str(" (1 duplicate)"),
+        n => {
+            let _ = write!(message, " ({} duplicates)", n);
+        }
+    }
+    // Only show the `cargo fix` message if its a local `Unit`
+    if unit.is_local() {
+        // Do not show this if there are any errors or no fixable warnings
+        if let FixableWarnings::Positive(fixable) = count.fixable {
+            // `cargo fix` doesn't have an option for custom builds or rustdoc
+            if !unit.target.is_custom_build() && !unit.mode.is_doc() && !unit.mode.is_doc_scrape() {
+                // To make sure the correct command is shown for `clippy` we
+                // check if `RUSTC_WORKSPACE_WRAPPER` is set and pointing towards
+                // `clippy-driver`.
+                let clippy = std::ffi::OsStr::new("clippy-driver");
+                let is_clippy =
+                    rustc_workspace_wrapper.as_ref().and_then(|x| x.file_stem()) == Some(clippy);
+
+                let command = if is_clippy {
+                    "cargo clippy --fix"
+                } else {
+                    "cargo fix"
+                };
+
+                let mut args =
+                    format!("{} -p {}", unit.target.description_named(), unit.pkg.name());
+                if unit.mode.is_rustc_test() && !(unit.target.is_test() || unit.target.is_bench()) {
+                    args.push_str(" --tests");
+                }
+                let mut suggestions = format!("{} suggestion", fixable);
+                if fixable > 1 {
+                    suggestions.push_str("s")
+                }
+
+                #[expect(clippy::disallowed_methods, reason = "consistency with clippy")]
+                let _ = write!(
+                    message,
+                    " (run `{command} --{args}{}` to apply {suggestions})",
+                    if let Some(cli_lints_os) = env::var_os("CLIPPY_ARGS")
+                        && let Ok(cli_lints) = cli_lints_os.into_string()
+                        && is_clippy
+                    {
+                        // Clippy can take lints through the CLI, each lint flag is separated by "__CLIPPY_HACKERY__".
+                        let cli_lints = cli_lints.replace("__CLIPPY_HACKERY__", " ");
+                        let cli_lints = cli_lints.trim_ascii_end(); // Remove that last space left by __CLIPPY_HACKERY__
+                        format!(" -- {cli_lints}")
+                    } else {
+                        "".to_owned()
+                    }
+                );
+            }
+        }
+    }
+    message
 }
 
 /// Used to keep track of how many fixable warnings there are
@@ -310,13 +405,13 @@ impl std::fmt::Display for JobId {
 }
 
 /// Handler for deduplicating diagnostics.
-struct DiagDedupe<'gctx> {
+pub(crate) struct DiagDedupe<'gctx> {
     seen: RefCell<HashSet<u64>>,
     gctx: &'gctx GlobalContext,
 }
 
 impl<'gctx> DiagDedupe<'gctx> {
-    fn new(gctx: &'gctx GlobalContext) -> Self {
+    pub(crate) fn new(gctx: &'gctx GlobalContext) -> Self {
         DiagDedupe {
             seen: RefCell::new(HashSet::default()),
             gctx,
@@ -327,7 +422,7 @@ impl<'gctx> DiagDedupe<'gctx> {
     ///
     /// Returns `true` if the message was emitted, or `false` if it was
     /// suppressed for being a duplicate.
-    fn emit_diag(&self, diag: &str) -> CargoResult<bool> {
+    pub(crate) fn emit_diag(&self, diag: &str) -> CargoResult<bool> {
         let h = util::hash_u64(diag);
         if !self.seen.borrow_mut().insert(h) {
             return Ok(false);
@@ -1102,31 +1197,11 @@ impl<'gctx> DrainState<'gctx> {
     }
 
     fn bump_warning_count(&mut self, id: JobId, lint: bool, emitted: bool, fixable: bool) {
+        // If this is an upstream dep but we *do* want warnings, make sure that they
+        // don't fail compilation.
+        let local_lint = lint && self.active.get(&id).unwrap().is_local();
         let count = self.warning_count.entry(id).or_default();
-        count.total += 1;
-        if lint {
-            let unit = self.active.get(&id).unwrap();
-            // If this is an upstream dep but we *do* want warnings, make sure that they
-            // don't fail compilation.
-            if unit.is_local() {
-                count.lints += 1;
-            }
-        }
-        if !emitted {
-            count.duplicates += 1;
-        // Don't add to fixable if it's already been emitted
-        } else if fixable {
-            // Do not add anything to the fixable warning count if
-            // is `NotAllowed` since that indicates there was an
-            // error while building this `Unit`
-            if count.fixable_allowed() {
-                count.fixable = match count.fixable {
-                    FixableWarnings::NotAllowed => FixableWarnings::NotAllowed,
-                    FixableWarnings::Zero => FixableWarnings::Positive(1),
-                    FixableWarnings::Positive(fixable) => FixableWarnings::Positive(fixable + 1),
-                };
-            }
-        }
+        count.bump(local_lint, emitted, fixable);
     }
 
     /// Displays a final report of the warnings emitted by a particular job.
@@ -1140,74 +1215,7 @@ impl<'gctx> DrainState<'gctx> {
     ) {
         let gctx = runner.bcx.gctx;
         runner.compilation.lint_warning_count += count.lints;
-        let mut message = descriptive_pkg_name(&unit.pkg.name(), &unit.target, &unit.mode);
-        message.push_str(" generated ");
-        match count.total {
-            1 => message.push_str("1 warning"),
-            n => {
-                let _ = write!(message, "{} warnings", n);
-            }
-        };
-        match count.duplicates {
-            0 => {}
-            1 => message.push_str(" (1 duplicate)"),
-            n => {
-                let _ = write!(message, " ({} duplicates)", n);
-            }
-        }
-        // Only show the `cargo fix` message if its a local `Unit`
-        if unit.is_local() {
-            // Do not show this if there are any errors or no fixable warnings
-            if let FixableWarnings::Positive(fixable) = count.fixable {
-                // `cargo fix` doesn't have an option for custom builds or rustdoc
-                if !unit.target.is_custom_build()
-                    && !unit.mode.is_doc()
-                    && !unit.mode.is_doc_scrape()
-                {
-                    // To make sure the correct command is shown for `clippy` we
-                    // check if `RUSTC_WORKSPACE_WRAPPER` is set and pointing towards
-                    // `clippy-driver`.
-                    let clippy = std::ffi::OsStr::new("clippy-driver");
-                    let is_clippy = rustc_workspace_wrapper.as_ref().and_then(|x| x.file_stem())
-                        == Some(clippy);
-
-                    let command = if is_clippy {
-                        "cargo clippy --fix"
-                    } else {
-                        "cargo fix"
-                    };
-
-                    let mut args =
-                        format!("{} -p {}", unit.target.description_named(), unit.pkg.name());
-                    if unit.mode.is_rustc_test()
-                        && !(unit.target.is_test() || unit.target.is_bench())
-                    {
-                        args.push_str(" --tests");
-                    }
-                    let mut suggestions = format!("{} suggestion", fixable);
-                    if fixable > 1 {
-                        suggestions.push_str("s")
-                    }
-
-                    #[expect(clippy::disallowed_methods, reason = "consistency with clippy")]
-                    let _ = write!(
-                        message,
-                        " (run `{command} --{args}{}` to apply {suggestions})",
-                        if let Some(cli_lints_os) = env::var_os("CLIPPY_ARGS")
-                            && let Ok(cli_lints) = cli_lints_os.into_string()
-                            && is_clippy
-                        {
-                            // Clippy can take lints through the CLI, each lint flag is separated by "__CLIPPY_HACKERY__".
-                            let cli_lints = cli_lints.replace("__CLIPPY_HACKERY__", " ");
-                            let cli_lints = cli_lints.trim_ascii_end(); // Remove that last space left by __CLIPPY_HACKERY__
-                            format!(" -- {cli_lints}")
-                        } else {
-                            "".to_owned()
-                        }
-                    );
-                }
-            }
-        }
+        let message = warning_count_message(unit, count, rustc_workspace_wrapper);
         // Errors are ignored here because it is tricky to handle them
         // correctly, and they aren't important.
         let _ = if denied_warnings {

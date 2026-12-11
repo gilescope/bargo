@@ -55,11 +55,15 @@ pub(super) const JOBSERVER: &str = "buck-out/bargo-jobserver";
 /// unit, then the three times in seconds since the Unix epoch.
 pub(super) const TIMINGS: &str = "buck-out/bargo-timings.tsv";
 
-/// Where a failed compile leaves rustc's diagnostics, one file per unit,
-/// if the directory exists: bargo creates it for `--message-format=json`.
-/// buck2 keeps no outputs of a failed action, so they cannot come back the
-/// way a successful action's do. Never stale: failures are not cached.
+/// Where a failed action leaves its stdout, stderr and exit status, three
+/// files per unit (see [`save_failure`]). buck2 keeps no outputs of a failed
+/// action, so they cannot come back the way a successful action's do. bargo
+/// empties it before each build; failures are not cached.
 pub(super) const FAILED: &str = "buck-out/bargo-failed";
+/// Suffixes of the files in [`FAILED`] for each failed unit.
+pub(super) const STDOUT: &str = "stdout";
+pub(super) const STDERR: &str = "stderr";
+pub(super) const STATUS: &str = "status";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
 fn now() -> f64 {
@@ -523,6 +527,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             return Ok(1);
         }
     }
+    if !output.status.success()
+        && let Some(unit) = &unit
+    {
+        save_failure(root, unit, &output)?;
+    }
     if script {
         drop_caches(&out)?;
         unroot(&out, script_out_dir.as_deref(), root)?;
@@ -543,16 +552,35 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     } else {
         show_diagnostics(&output.stderr)?;
-        let failed = Path::new(root).join(FAILED);
-        if !output.status.success()
-            && failed.is_dir()
-            && let Some(unit) = &unit
-        {
-            write(&failed.join(unit), &output.stderr)?;
-        }
     }
     write(&stderr, &output.stderr)?;
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// Keeps what a failed action printed and how it ended, for bargo to report
+/// as cargo would: buck2 keeps no output of a failed action.
+fn save_failure(root: &str, unit: &str, output: &std::process::Output) -> CargoResult<()> {
+    let failed = Path::new(root).join(FAILED);
+    paths::create_dir_all(&failed)?;
+    write(&failed.join(format!("{unit}.{STDOUT}")), &output.stdout)?;
+    write(&failed.join(format!("{unit}.{STDERR}")), &output.stderr)?;
+    let status = raw_status(output.status).to_string();
+    write(&failed.join(format!("{unit}.{STATUS}")), status.as_bytes())
+}
+
+/// `status` as the operating system reported it, from which
+/// [`ExitStatusExt::from_raw`](std::os::unix::process::ExitStatusExt::from_raw)
+/// rebuilds it.
+#[cfg(unix)]
+fn raw_status(status: std::process::ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.into_raw().into()
+}
+
+#[cfg(windows)]
+fn raw_status(status: std::process::ExitStatus) -> i64 {
+    use std::os::windows::process::ExitStatusExt as _;
+    status.into_raw().into()
 }
 
 /// Shows the human-readable part of rustc's JSON diagnostics.

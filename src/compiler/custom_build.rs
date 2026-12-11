@@ -56,17 +56,17 @@ use std::sync::{Arc, Mutex};
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-error
-const CARGO_ERROR_SYNTAX: &str = "cargo::error=";
+pub(crate) const CARGO_ERROR_SYNTAX: &str = "cargo::error=";
 /// Deprecated: A build script instruction that tells Cargo to display a warning after the
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-warning
-const OLD_CARGO_WARNING_SYNTAX: &str = "cargo:warning=";
+pub(crate) const OLD_CARGO_WARNING_SYNTAX: &str = "cargo:warning=";
 /// A build script instruction that tells Cargo to display a warning after the
 /// build script has finished running. Read [the doc] for more.
 ///
 /// [the doc]: https://doc.rust-lang.org/nightly/cargo/reference/build-scripts.html#cargo-warning
-const NEW_CARGO_WARNING_SYNTAX: &str = "cargo::warning=";
+pub(crate) const NEW_CARGO_WARNING_SYNTAX: &str = "cargo::warning=";
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {

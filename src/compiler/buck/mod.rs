@@ -27,6 +27,7 @@
 pub mod action;
 mod apply;
 mod lockfile;
+mod report;
 mod seal;
 mod timing;
 mod upstream;
@@ -56,12 +57,10 @@ use self::lockfile::BargoLock;
 use super::BuildContext;
 use super::BuildOutput;
 use super::CompileKind;
-use super::MessageFormat;
 use super::Unit;
 use super::build_runner::BuildRunner;
 use super::build_runner::UnitHash;
 use super::custom_build;
-use super::custom_build::Severity;
 use crate::compiler::Compilation;
 use crate::context::GlobalContext;
 use crate::util;
@@ -303,7 +302,6 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
     let recorder = timing::Recorder::start(runner, root)?;
-
     loop {
         let graph = export(runner, &units, &all, &overridden, &lock)?;
         write_project(runner, root, cache.as_ref(), &graph)?;
@@ -311,34 +309,29 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             recorder.ready()?;
         }
         let failed = root.join(action::FAILED);
-        if json {
-            if failed.exists() {
-                paths::remove_dir_all(&failed)?;
-            }
-            paths::create_dir_all(&failed)?;
+        if failed.exists() {
+            paths::remove_dir_all(&failed)?;
         }
         // Only scripts and uplifted units are fetched in full. For the rest
         // the saved stderr is enough, so on a cache hit their libraries stay
         // in the cache unless an action that runs here needs them.
         let full = |name: &str| units[name].mode.is_run_custom_build() || uplifted.contains(name);
         let generation = graph["generation"].as_str().unwrap_or_default();
-        let round = run_buck2(runner, root, generation, &targets, full);
-        if round.is_err() && json {
-            for name in all.iter().copied() {
-                let stderr = failed.join(name);
-                if stderr.exists() {
-                    replay_diagnostics(runner, units[name], &stderr)?;
-                }
-            }
-        }
-        let outputs = match round? {
+        // The units that failed, by name.
+        let mut failures = BTreeMap::new();
+        let outputs = match run_buck2(runner, root, generation, &targets, full)? {
             Round::Built(outputs) => outputs,
+            Round::Failed(outputs) => {
+                failures = report::failures(root)?;
+                outputs
+            }
             Round::Denied(denied) => {
                 learn_reads(gctx, &units, &mut lock, denied)?;
                 // Again, with the new paths in the scripts' cache keys.
                 continue;
             }
         };
+        let ran = report::what_ran(root, &gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default())?;
         let out_of = |name: &str| {
             let output = outputs.get(name);
             output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
@@ -353,6 +346,10 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             .filter(|name| units[*name].mode.is_run_custom_build())
         {
             let unit = units[name];
+            if !failures.is_empty() && outputs.get(name).is_none_or(|o| o.out.is_none()) {
+                // Failed, or never ran because something it needs failed.
+                continue;
+            }
             let out = out_of(name)?.out.as_ref();
             let out = out.with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
             // Saved with the checkout's path replaced. Paths in `OUT_DIR` go
@@ -371,17 +368,11 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             }
             scripts.push((name, unit, root.join(out), parsed));
         }
-        if again {
+        if again && failures.is_empty() {
             continue;
         }
 
-        for name in all.iter().copied() {
-            let unit = units[name];
-            if let Some(stderr) = &out_of(name)?.stderr
-                && !unit.mode.is_run_custom_build()
-            {
-                replay_diagnostics(runner, unit, &root.join(stderr))?;
-            }
+        for name in all.iter().copied().filter(|_| failures.is_empty()) {
             if uplifted.contains(name) {
                 let out = out_of(name)?.out.as_ref();
                 let out = out.with_context(|| format!("buck2 reported no output for `{name}`"))?;
@@ -389,7 +380,6 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             }
         }
         for (_, unit, out, parsed) in scripts {
-            report_script(runner, unit, &parsed.log_messages)?;
             if json {
                 let out_dir = runner.files().out_dir(unit);
                 let package_id = unit.pkg.package_id();
@@ -399,6 +389,17 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
         }
+        report::report(
+            runner,
+            root,
+            &report::Built {
+                units: &units,
+                all: &all,
+                outputs: &outputs,
+                ran: &ran,
+                failed: &failures,
+            },
+        )?;
         break;
     }
 
@@ -501,6 +502,8 @@ fn run_buck2(
         .args(["build", "--console", "simple", "--keep-going"])
         .arg("--build-report")
         .arg(&report)
+        .arg("--event-log")
+        .arg(report::EVENT_LOG)
         .arg(format!("--num-threads={}", runner.bcx.jobs()))
         .arg("@.bargo/targets.args")
         .current_dir(root);
@@ -519,6 +522,11 @@ fn run_buck2(
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
     let output = loop {
+        // buck2 appends to an event log; `what-ran` reads only one build's.
+        let events = root.join(report::EVENT_LOG);
+        if events.exists() {
+            paths::remove_file(&events)?;
+        }
         let output = buck2
             .output()
             .context("failed to run `buck2`; is it installed and on PATH?")?;
@@ -559,11 +567,27 @@ fn run_buck2(
         if !denied.is_empty() {
             return Ok(Round::Denied(denied));
         }
+        if root.join(action::FAILED).is_dir() {
+            // Units failed: reported as cargo reports them, buck2's own words
+            // under `-vv` only.
+            if gctx.extra_verbose() {
+                gctx.shell().err().write_all(stderr.as_bytes())?;
+            }
+            return Ok(Round::Failed(read_report(&report).unwrap_or_default()));
+        }
         gctx.shell().err().write_all(stderr.as_bytes())?;
-        bail!("buck2 build failed");
+        bail!(
+            "buck2 failed, and no unit did: its output is above\n\
+             note: bargo ran `buck2 {} build ...` in `{}`\n\
+             help: `buck2 log what-failed {}` there shows the failed step",
+            buck2_args.trim(),
+            root.display(),
+            report::EVENT_LOG,
+        );
     }
-    gctx.shell()
-        .verbose(|shell| Ok(shell.err().write_all(stderr.as_bytes())?))?;
+    if gctx.extra_verbose() {
+        gctx.shell().err().write_all(stderr.as_bytes())?;
+    }
     Ok(Round::Built(read_report(&report)?))
 }
 
@@ -606,6 +630,8 @@ impl Drop for Jobserver {
 
 /// How a round of building ended, if it did not fail outright.
 enum Round {
+    /// Some units failed; the outputs of those that built.
+    Failed(BTreeMap<String, Outputs>),
     /// Each unit's outputs.
     Built(BTreeMap<String, Outputs>),
     /// Build scripts, by unit name, and the paths they looked at that are
@@ -1126,26 +1152,6 @@ fn command<'a>(
     Ok((cmd, plan, names))
 }
 
-/// Shows a build script's warnings for local packages; fails on its errors.
-fn report_script(
-    runner: &BuildRunner<'_, '_>,
-    unit: &Unit,
-    messages: &[custom_build::LogMessage],
-) -> CargoResult<()> {
-    let id = unit.pkg.package_id();
-    for (severity, message) in messages {
-        match severity {
-            Severity::Error => bail!("{}@{}: {message}", id.name(), id.version()),
-            Severity::Warning if unit.is_local() => {
-                let warning = format!("{}@{}: {message}", id.name(), id.version());
-                runner.bcx.gctx.shell().warn(warning)?;
-            }
-            Severity::Warning => {}
-        }
-    }
-    Ok(())
-}
-
 /// Points cargo's `OUT_DIR` for a script at the directory buck2 built, so the
 /// path cargo hands to tests and `cargo run` exists.
 fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> CargoResult<()> {
@@ -1613,53 +1619,6 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
         );
     }
     Ok(outputs)
-}
-
-/// Shows the warnings a unit's compilation produced, including on a cache hit.
-fn replay_diagnostics(runner: &BuildRunner<'_, '_>, unit: &Unit, stderr: &Path) -> CargoResult<()> {
-    let Ok(diagnostics) = std::fs::read_to_string(stderr) else {
-        return Ok(());
-    };
-    let mut shell = runner.bcx.gctx.shell();
-    let MessageFormat::Json {
-        render_diagnostics: false,
-        ansi,
-        ..
-    } = runner.bcx.build_config.message_format
-    else {
-        for line in diagnostics.lines() {
-            if let Some(Some(text)) = action::rendered(line) {
-                shell.print_ansi_stderr(text.as_bytes())?;
-            }
-        }
-        return Ok(());
-    };
-    for line in diagnostics.lines() {
-        let Ok(mut message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        // Not artifact notifications and the like, which cargo keeps to itself.
-        if message["$message_type"] != "diagnostic" {
-            continue;
-        }
-        // Nor rustc's summary, as the job queue leaves those out too.
-        let text = message["message"].as_str().unwrap_or_default();
-        if text.starts_with("aborting due to") || text.ends_with(" emitted") {
-            continue;
-        }
-        // rustc is always asked for colour, so the choice can be made here.
-        if !ansi && let Some(rendered) = message["rendered"].as_str() {
-            message["rendered"] = anstream::adapter::strip_str(rendered).to_string().into();
-        }
-        let msg = machine_message::FromCompiler {
-            package_id: unit.pkg.package_id().to_spec(),
-            manifest_path: unit.pkg.manifest_path(),
-            target: &unit.target,
-            message: serde_json::value::to_raw_value(&message)?,
-        };
-        writeln!(shell.out(), "{}", msg.to_json_string())?;
-    }
-    Ok(())
 }
 
 /// Copies a root unit's files from buck2's output to cargo's paths.

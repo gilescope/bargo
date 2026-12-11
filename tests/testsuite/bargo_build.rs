@@ -145,7 +145,7 @@ fn second_checkout_hits_cache() {
     let b = workspace("b", &answer).build();
     // Only `app` is asked for, so `util` is an intermediate: a whole-workspace
     // build would rightly fetch its library into `target/debug`.
-    buck(&b, "build -v -p app")
+    buck(&b, "build -vv -p app")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("app"))
@@ -231,7 +231,7 @@ fn build_script_hits_cache_in_second_checkout() {
 
     // Compile the script, run it, compile the binary: all three from the cache.
     let b = with_build_script("b").build();
-    buck(&b, "build -v")
+    buck(&b, "build -vv")
         .with_stderr_contains("[..]cached: [..]local: 0)[..]")
         .with_stderr_does_not_contain("[..]local: 1)[..]")
         .with_stderr_does_not_contain("[..]local: 2)[..]")
@@ -380,7 +380,7 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
 
     // The second has one from the start, as a clone of a repository does.
     let b = package("b").file("Bargo.lock", &lock).build();
-    buck(&b, "build -v")
+    buck(&b, "build -vv")
         // Compile the script, run it, compile the binary: all from the cache.
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -735,7 +735,7 @@ fn build_scripts_do_not_split_the_build_into_rounds() {
 
     // One buck2 invocation: what a script prints is applied inside the
     // action that needs it, not by bargo between rounds.
-    let output = buck(&p, "build -v").run();
+    let output = buck(&p, "build -vv").run();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let invocations = stderr.matches("Build ID:").count();
     assert_eq!(invocations, 1, "buck2 ran {invocations} times:\n{stderr}");
@@ -1273,7 +1273,7 @@ fn json_build_finished_reports_failure() {
 
     let out = buck(&p, "build --message-format=json")
         .with_status(101)
-        .with_stderr_contains("[..]buck2 build failed[..]")
+        .with_stderr_contains("[..]could not compile `foo` (lib) due to 1 previous error[..]")
         .run();
     let all = messages(&out.stdout);
     let cargo = p
@@ -1563,7 +1563,7 @@ fn script_output_naming_its_checkout_is_used_from_another() {
     // names must still lead to this checkout's copy.
     let b = includes_by_absolute_path("b", nonce, "second");
     std::fs::remove_dir_all(a.root()).unwrap();
-    buck(&b, "build -v")
+    buck(&b, "build -vv")
         .with_stderr_contains("[..]Commands: 4 (cached: 2, remote: 0, local: 2)[..]")
         .run();
     b.process(b.bin("runtime"))
@@ -1655,7 +1655,7 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     let b = paths::root().join("b");
     git(&paths::root(), &["clone", "-q", "a", "b"]);
     let b = Project::from_template(&b);
-    buck(&b, "build -v")
+    buck(&b, "build -vv")
         .with_stderr_does_not_contain("[..]Learned build script[..]")
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -1679,7 +1679,7 @@ fn bargo_installed_elsewhere_hits_cache() {
     let b = workspace("b", &answer).build();
     b.process(&bargo)
         .arg("build")
-        .arg("-v")
+        .arg("-vv")
         .arg("-p")
         .arg("app")
         .env("BARGO_BACKEND", "buck")
@@ -1695,7 +1695,7 @@ fn bargo_installed_elsewhere_hits_cache() {
 fn buck2_is_the_default_backend() {
     require_buck!();
     let p = workspace("foo", "7").build();
-    p.cargo("build -v")
+    p.cargo("build -vv")
         .env_remove("BARGO_BACKEND")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
         .with_stderr_contains("[..]Commands: [..]")
@@ -1786,7 +1786,7 @@ fn cache_off_builds_with_buck2_alone() {
         return;
     }
     let p = workspace("foo", "12").build();
-    p.cargo("build -v")
+    p.cargo("build -vv")
         .env("BARGO_BACKEND", "buck")
         .env("BARGO_CACHE_ADDRESS", "off")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
@@ -2014,4 +2014,174 @@ fn another_target_dir_in_the_workspace_is_not_source() {
         .run();
     buck(&p, "build").run();
     assert!(p.bin("foo").is_file());
+}
+
+/// One step of a [`same_as_job_queue`] script.
+enum Step<'a> {
+    /// A cargo command, as `p.cargo` takes it.
+    Run(&'a str),
+    /// Replaces a file's contents.
+    Edit(&'a str, &'a str),
+}
+
+/// Runs `steps` on cargo's job queue, then from a clean target directory on
+/// buck2, and fails unless every command printed the same and exited the same.
+fn same_as_job_queue(p: &Project, steps: &[Step<'_>]) {
+    p.cargo("generate-lockfile").run();
+    let originals: Vec<(&str, String)> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Edit(path, _) => Some((*path, p.read_file(path))),
+            Step::Run(_) => None,
+        })
+        .collect();
+    let mut transcripts = Vec::new();
+    for backend in ["cargo", "buck"] {
+        for (path, contents) in &originals {
+            p.change_file(path, contents);
+        }
+        let target = p.root().join("target");
+        if target.exists() {
+            std::fs::remove_dir_all(&target).unwrap();
+        }
+        let mut transcript = String::new();
+        for step in steps {
+            match step {
+                Step::Edit(path, contents) => p.change_file(path, contents),
+                Step::Run(args) => {
+                    let mut e = buck(p, args);
+                    e.env("BARGO_BACKEND", backend);
+                    let out = e.build_command().output().unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    transcript.push_str(&format!("$ cargo {args}  [{}]\n", out.status));
+                    transcript.push_str(&normalise(&stderr, &p.root()));
+                }
+            }
+        }
+        transcripts.push(transcript);
+    }
+    let [job_queue, buck] = &transcripts[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        job_queue, buck,
+        "\n--- job queue ---\n{job_queue}\n--- buck2 ---\n{buck}"
+    );
+}
+
+/// `stderr` without what differs from run to run: the time taken.
+fn normalise(stderr: &str, root: &Path) -> String {
+    let stderr = stderr.replace(&root.display().to_string(), "[ROOT]");
+    stderr
+        .lines()
+        .map(|line| match line.find(" target(s) in ") {
+            Some(at) => format!("{} target(s) in [ELAPSED]\n", &line[..at]),
+            // A panic names its thread's id, which differs every run.
+            None => match line.split_once("thread 'main' (") {
+                Some((head, rest)) => {
+                    let tail = rest.split_once(')').map_or("", |(_, tail)| tail);
+                    format!("{head}thread 'main' ([TID]){tail}\n")
+                }
+                None => format!("{line}\n"),
+            },
+        })
+        .collect()
+}
+
+#[cargo_test]
+fn buck_prints_compiling_and_fresh_as_the_job_queue_does() {
+    require_buck!();
+    let lib = format!("pub fn answer() -> u32 {{ {} }}", nonce() % 1_000_000_000);
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &lib),
+            Step::Run("build"),
+            Step::Run("build"),
+            Step::Run("build -v"),
+            Step::Edit("util/src/lib.rs", "pub fn answer() -> u32 { 7 }"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_prints_warnings_as_the_job_queue_does() {
+    require_buck!();
+    let unused = format!(
+        "pub fn answer() -> u32 {{ let x = {}; 1 }}",
+        nonce() % 1_000_000_000
+    );
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &unused),
+            Step::Edit(
+                "app/src/main.rs",
+                "fn main() { let y = 2; println!(\"{}\", util::answer()); }",
+            ),
+            Step::Run("build"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_reports_a_compile_error_as_the_job_queue_does() {
+    require_buck!();
+    let broken = format!(
+        "pub fn answer() -> u32 {{ {} + \"no\" }}",
+        nonce() % 1_000_000_000
+    );
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &broken),
+            Step::Run("build"),
+            Step::Run("build -v"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_reports_a_failed_build_script_as_the_job_queue_does() {
+    require_buck!();
+    let script = format!(
+        r#"fn main() {{
+            // {}
+            println!("cargo::warning=foo");
+            eprintln!("on stderr");
+            println!("on stdout");
+            panic!("bad");
+        }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.5.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    same_as_job_queue(&p, &[Step::Edit("build.rs", &script), Step::Run("check")]);
+}
+
+#[cargo_test]
+fn buck_prints_check_with_a_build_script_as_the_job_queue_does() {
+    require_buck!();
+    let script = format!("fn main() {{ /* {} */ }}", nonce());
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.5.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("build.rs", &script),
+            Step::Run("check -v"),
+            Step::Run("check"),
+        ],
+    );
 }
