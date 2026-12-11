@@ -1293,6 +1293,13 @@ fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
 ///
 /// Sources outside the workspace are immutable (registry, git) and are read
 /// by absolute path, untracked, as cargo itself treats them.
+///
+/// The whole package directory, deliberately: cargo tracks only what rustc
+/// read last time (dep-info), and `package.include`/`exclude` and
+/// `.gitignore` describe packaging, not what `include_str!` may read. Wider
+/// is never wrong, and a needless rebuild is mostly a cache hit. So a file
+/// written beside the sources (upstream's `issue_14194_*`,
+/// `freshness_ignores_excluded`) rebuilds where cargo would not.
 fn sources(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Vec<String>> {
     let ws_root = runner.bcx.ws.root();
     match unit.pkg.root().strip_prefix(ws_root) {
