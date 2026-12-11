@@ -9,9 +9,11 @@
 //!   previous one's shared files and lets rustdoc add to them. Its own pages
 //!   are moved aside ([`action::DOC_PAGES`]), so only the shared files travel
 //!   down the chain. The last action's shared files cover every crate.
-//! - Merged, with a nightly rustdoc that can: every crate is documented on its
-//!   own, in parallel, writing its cross-crate information to a directory of
-//!   its own, and one final rustdoc run merges those.
+//! - Merged, with a nightly rustdoc that can, when asked for ([`MERGE_ENV`]):
+//!   every crate is documented on its own, in parallel, writing its
+//!   cross-crate information to a directory of its own, and one final rustdoc
+//!   run merges those. Not cargo's bytes: the search index is numbered in
+//!   another order.
 //!
 //! The search index is a tree of content-addressed chunks: only rustdoc can
 //! merge two of them, which rules out merging the chain's branches in bargo.
@@ -48,10 +50,20 @@ pub(super) enum Mode {
     Merged(Flags),
 }
 
+/// Set to `on` to document crates apart and merge them, where a nightly
+/// rustdoc can. Off by default: the merged search index holds the same
+/// entries numbered in another order, so its files differ from cargo's.
+pub(super) const MERGE_ENV: &str = "BARGO_DOC_MERGE";
+
 impl Mode {
-    /// Merged where rustdoc is a nightly that can; chained otherwise.
+    /// Chained, unless merging is asked for ([`MERGE_ENV`]) and rustdoc is
+    /// a nightly that can.
     pub(super) fn detect(runner: &BuildRunner<'_, '_>) -> CargoResult<Mode> {
-        let rustdoc = runner.bcx.gctx.rustdoc()?;
+        let gctx = runner.bcx.gctx;
+        if !gctx.get_env(MERGE_ENV).is_ok_and(|v| v == "on") {
+            return Ok(Mode::Chained);
+        }
+        let rustdoc = gctx.rustdoc()?;
         let run = |args: &[&str]| -> CargoResult<String> {
             let output = Command::new(rustdoc)
                 .args(args)

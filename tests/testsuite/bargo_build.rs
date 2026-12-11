@@ -2411,6 +2411,7 @@ fn doc_on_nightly_merges_crates_documented_apart() {
     buck(&p, "doc -v")
         .env("PATH", &path)
         .env("RUSTUP_TOOLCHAIN", &nightly)
+        .env("BARGO_DOC_MERGE", "on")
         .with_stderr_contains("[..]Commands: [..]")
         .run();
     let doc = p.root().join("target/doc");
