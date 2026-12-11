@@ -1,8 +1,8 @@
 name: setup-bargo
 description: >-
   bargo, a drop-in cargo that builds with buck2, plus a build cache kept between
-  runs: bazel-remote on Linux and macOS, buck2's local cache on Windows (bazel-remote
-  does not build there).
+  runs: bazel-remote on Linux and macOS, bazuck-local on Windows (bazel-remote
+  refuses to build there).
 author: gilescope
 branding:
   icon: package
@@ -15,10 +15,10 @@ inputs:
       that runs cargo by name) is bargo.
     default: "false"
   max-size-gb:
-    description: bazel-remote's on-disk cap in GiB; keep it inside the GHA cache budget.
+    description: The cache server's on-disk cap in GiB; keep it inside the GHA cache budget.
     default: "2"
   grpc-port:
-    description: Localhost port bazel-remote serves the REAPI on.
+    description: Localhost port the cache server serves the REAPI on.
     default: "9092"
   artifact:
     description: >-
@@ -34,7 +34,8 @@ outputs:
 
 # Pins: buck2 2026-12-01 and bazel-remote 2.6.4. Neither publishes checksums;
 # these are the SHA-256 of the assets as first downloaded. To bump, download each
-# asset, hash it, and replace version and sums together.
+# asset, hash it, and replace version and sums together. bazuck-local is built
+# from a commit SHA until it publishes release binaries.
 
 runs:
   using: composite
@@ -87,7 +88,6 @@ runs:
         echo "$dir" >> "$GITHUB_PATH"
 
     - name: Restore the build cache
-      if: steps.os.outputs.br != ''
       # The full action, not restore/save: its post step saves the cache when the job ends.
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -138,10 +138,52 @@ runs:
         fi
         echo "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$PORT" >> "$GITHUB_ENV"
 
-    - name: No remote cache on Windows
+    - name: Restore bazuck-local
       if: steps.os.outputs.br == ''
+      id: bazuck
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.tool_cache }}/bazuck-local
+        key: bazuck-local-${{ runner.os }}-${{ runner.arch }}-4ae40cb3ba7c9cbf91692d668c9d7574d8b3e60d
+
+    - name: Build bazuck-local
+      if: steps.os.outputs.br == '' && steps.bazuck.outputs.cache-hit != 'true'
       shell: bash
-      run: echo "BARGO_CACHE_ADDRESS=off" >> "$GITHUB_ENV"
+      env:
+        BARGO_BACKEND: cargo
+      run: |
+        set -euo pipefail
+        cargo install --locked --git https://github.com/gilescope/bazuck-local \
+          --rev 4ae40cb3ba7c9cbf91692d668c9d7574d8b3e60d \
+          --root "$RUNNER_TOOL_CACHE/bazuck-local" --target-dir "$RUNNER_TEMP/bazuck-target"
+
+    - name: Start bazuck-local
+      if: steps.os.outputs.br == ''
+      shell: pwsh
+      env:
+        MAX_SIZE: ${{ inputs.max-size-gb }}
+        PORT: ${{ inputs.grpc-port }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        # Both reach GITHUB_ENV or a command line: digits only.
+        if ($env:PORT -notmatch '^[0-9]+$' -or $env:MAX_SIZE -notmatch '^[0-9]+$') {
+          throw 'setup-bargo: grpc-port and max-size-gb must be whole numbers'
+        }
+        $dir = Join-Path $env:RUNNER_TEMP 'bargo-cache'
+        $log = Join-Path $env:RUNNER_TEMP 'bazuck-local.log'
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $exe = Join-Path $env:RUNNER_TOOL_CACHE 'bazuck-local\bin\bazuck-local.exe'
+        Start-Process -FilePath $exe -WindowStyle Hidden -RedirectStandardError $log `
+          -ArgumentList '--listen', "127.0.0.1:$env:PORT", '--dir', $dir, '--max-size', "$($env:MAX_SIZE)G"
+        foreach ($i in 1..50) {
+          try { (New-Object Net.Sockets.TcpClient('127.0.0.1', [int]$env:PORT)).Close(); $up = $true; break }
+          catch { Start-Sleep -Milliseconds 200 }
+        }
+        if (-not $up) {
+          Get-Content $log -ErrorAction SilentlyContinue
+          throw "setup-bargo: bazuck-local did not start on port $env:PORT"
+        }
+        Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$env:PORT"
 
     - name: Download bargo
       if: inputs.artifact != ''

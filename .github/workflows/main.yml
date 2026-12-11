@@ -102,7 +102,6 @@ jobs:
         - name: Windows x86_64 MSVC
           os: windows-latest
     name: Clippy ${{ matrix.name }}
-    continue-on-error: ${{ startsWith(matrix.os, 'windows') }} # bargo: Windows is not done yet
     runs-on: ${{ matrix.os }}
     needs: bargo # bargo
     env:
@@ -239,7 +238,6 @@ jobs:
           target_env: gnu
           other: i686-pc-windows-gnu
     name: Tests ${{ matrix.name }}
-    continue-on-error: ${{ startsWith(matrix.os, 'windows') }} # bargo: Windows is not done yet
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:

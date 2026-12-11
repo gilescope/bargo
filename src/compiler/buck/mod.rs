@@ -144,8 +144,8 @@ const GENERATION: &str = "generation-";
 /// Address of the REAPI cache (bazel-remote).
 const CACHE_ENV: &str = "BARGO_CACHE_ADDRESS";
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
-/// [`CACHE_ENV`] value for no remote cache: buck2's local one only, as on
-/// Windows, where bazel-remote does not build.
+/// [`CACHE_ENV`] value for no remote cache: buck2's local one only, so
+/// nothing is shared between checkouts or kept between buck2 daemons.
 const CACHE_OFF: &str = "off";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
