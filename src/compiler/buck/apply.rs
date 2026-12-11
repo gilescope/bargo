@@ -116,9 +116,9 @@ impl Script {
     /// Parses what the script saved in `dir`, as cargo would have.
     fn parse(&self, roots: &action::Roots, dir: &Path) -> CargoResult<BuildOutput> {
         let saved = paths::read_bytes(&dir.join(action::SCRIPT_STDOUT))?;
-        // Saved with the checkout's paths replaced; this is the checkout.
-        let saved = roots.expand(&saved);
         let out_dir = dir.join(action::SCRIPT_OUT_DIR);
+        // Saved with placeholders; this is the checkout, and `out_dir` the script's.
+        let saved = action::load_stdout(&saved, &out_dir, roots)?;
         let msrv: Option<RustVersion> = self
             .msrv
             .as_deref()

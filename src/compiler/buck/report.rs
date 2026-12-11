@@ -421,7 +421,8 @@ fn echo_script(
                 project: super::utf8(root)?.to_owned(),
                 workspace: super::utf8(runner.bcx.ws.root())?.to_owned(),
             };
-            let stdout = roots.expand(&stdout.unwrap_or_default());
+            let out_dir = runner.files().out_dir(unit);
+            let stdout = action::load_stdout(&stdout.unwrap_or_default(), &out_dir, &roots)?;
             (stdout, stderr.unwrap_or_default())
         }
         (None, None) => return Ok(()),

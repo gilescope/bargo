@@ -133,7 +133,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 /// 3. rustc's stdout is saved with its diagnostics. Before, it was lost.
 /// 4. The wrapper's `--remap-path-prefix` flags go before cargo's, which
 ///    then win, as `trim-paths` needs. Before, they went last.
-const EPOCH: u32 = 4;
+/// 5. A script's stdout is saved with its `OUT_DIR` as the placeholder.
+///    Before, `DEP_*_ROOT` could name buck2's scratch directory for the run.
+const EPOCH: u32 = 5;
 /// Starts the name of the target that identifies a unit graph.
 /// Set to `on` to compile a library's dependents before its code generation
 /// ends. Off by default: see [`metadata_only`] for what it costs.
@@ -419,13 +421,11 @@ fn build(
             }
             let out = out_of(name)?.out.as_ref();
             let out = out.with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
-            // Saved with the checkout's path replaced. Paths in `OUT_DIR` go
-            // to cargo's copy of it, any other path to this checkout.
-            let generated = format!("{}/{out}/{}", action::PROJECT, action::SCRIPT_OUT_DIR);
+            // Paths in `OUT_DIR` go to cargo's copy of it, any other path to
+            // this checkout.
             let out_dir = runner.files().out_dir(unit);
             let stdout = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
-            let stdout = action::replace(&stdout, generated.as_bytes(), utf8(&out_dir)?.as_bytes());
-            let stdout = roots.expand(&stdout);
+            let stdout = action::load_stdout(&stdout, &out_dir, &roots)?;
             let parsed = parse_script_output(runner, unit, &stdout, &out_dir)?;
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.

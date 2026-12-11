@@ -673,7 +673,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         drop_caches(&out)?;
         unroot(&out, script_out_dir.as_deref(), &roots)?;
         // The script saw absolute paths; what is saved must not name the checkout.
-        let stdout = roots.unroot(&output.stdout);
+        let stdout = save_stdout(&output.stdout, script_out_dir.as_deref(), &roots);
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
         let mut err = std::io::stderr().lock();
         if output.status.success() {
@@ -856,6 +856,26 @@ fn drop_caches(out: &Path) -> CargoResult<()> {
 /// every checkout. Generated code often names a file it includes by absolute
 /// path, as substrate-wasm-builder's `wasm_binary.rs` does; [`out_dir_view`]
 /// puts the paths back.
+/// What a script printed, as saved: its `OUT_DIR` as [`OUT_DIR`], then the
+/// checkout's paths as placeholders. buck2 may run an action in a scratch
+/// directory and keep its output elsewhere, so a `DEP_*_ROOT` saved as the
+/// script printed it names a directory that is gone.
+pub(super) fn save_stdout(stdout: &[u8], out_dir: Option<&str>, roots: &Roots) -> Vec<u8> {
+    let stdout = match out_dir {
+        // `OUT_DIR` first: it is inside the project.
+        Some(dir) => replace(stdout, dir.as_bytes(), OUT_DIR.as_bytes()),
+        None => stdout.to_vec(),
+    };
+    roots.unroot(&stdout)
+}
+
+/// What [`save_stdout`] saved, with `out_dir`, where the script's `OUT_DIR`
+/// is now, and this checkout's paths put back.
+pub(super) fn load_stdout(saved: &[u8], out_dir: &Path, roots: &Roots) -> CargoResult<Vec<u8>> {
+    let out_dir = out_dir.to_str().context("path is not UTF-8")?;
+    Ok(roots.expand(&replace(saved, OUT_DIR.as_bytes(), out_dir.as_bytes())))
+}
+
 fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
     for entry in walkdir::WalkDir::new(out) {
         let entry = entry?;
@@ -994,6 +1014,41 @@ mod tests {
         assert_eq!(leading_programs(&args), 1);
         let text = argfile_text(&args[1..]).unwrap().unwrap();
         assert_eq!(text, format!("--cfg\n{long}"));
+    }
+
+    fn roots() -> Roots {
+        Roots {
+            project: "/w/target/bargo".to_owned(),
+            workspace: "/w".to_owned(),
+        }
+    }
+
+    /// buck2 can run an action in a scratch directory and keep its output
+    /// elsewhere (content-based paths): `DEP_*_ROOT` must name where it is kept.
+    #[test]
+    fn a_script_s_stdout_names_its_out_dir_where_it_is_kept() {
+        let ran = "/w/target/bargo/buck-out/v2/art/root/__s__/output_artifacts/out/build/out";
+        let stdout = format!("cargo::metadata=root={ran}/i\ncargo::rerun-if-changed=/w/build.rs\n");
+        let saved = save_stdout(stdout.as_bytes(), Some(ran), &roots());
+        let kept = Path::new("/v/target/bargo/buck-out/v2/art/root/__s__/4297acb6/out/build/out");
+        let other = Roots {
+            project: "/v/target/bargo".to_owned(),
+            workspace: "/v".to_owned(),
+        };
+        let loaded = String::from_utf8(load_stdout(&saved, kept, &other).unwrap()).unwrap();
+        assert_eq!(
+            loaded,
+            format!(
+                "cargo::metadata=root={}/i\ncargo::rerun-if-changed=/v/build.rs\n",
+                kept.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_script_s_stdout_without_its_out_dir_is_unrooted_only() {
+        let saved = save_stdout(b"cargo::rustc-cfg=x /w/a\n", None, &roots());
+        assert_eq!(saved, format!("cargo::rustc-cfg=x {ROOT}/a\n").into_bytes());
     }
 
     #[test]
