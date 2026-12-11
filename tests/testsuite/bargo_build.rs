@@ -2515,19 +2515,32 @@ fn editing_a_sister_git_checkout_rebuilds_it() {
     p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
 }
 
-/// `cargo fix` reruns rustc through a proxy that talks to cargo over TCP and
-/// edits the sources: nothing an action could cache. It uses the job queue.
+/// `cargo fix` on buck2 too, not on the job queue beside it, which would
+/// keep a second copy of every artifact. Its rustc proxies report to cargo
+/// over TCP, and edit the sources.
 #[cargo_test]
-fn fix_runs_on_the_job_queue() {
+fn fix_runs_on_buck2() {
     require_buck!();
     let p = project()
         .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
         .file("src/lib.rs", "pub fn f() -> u8 { let mut x = 1; x }")
         .build();
-    buck(&p, "fix --allow-no-vcs --lib").run();
+    buck(&p, "fix --allow-no-vcs --lib")
+        .with_stderr_contains("[FIXED] src/lib.rs (1 fix)")
+        .run();
     assert_eq!(
         p.read_file("src/lib.rs"),
         "pub fn f() -> u8 { let x = 1; x }"
+    );
+    assert!(
+        p.root().join("target/bargo/buck-out").is_dir(),
+        "buck2 did not build it"
+    );
+    // Incremental state is the job queue's: actions do without it.
+    let incremental = std::fs::read_dir(p.root().join("target/debug/incremental"));
+    assert!(
+        incremental.is_ok_and(|mut dir| dir.next().is_none()),
+        "the job queue built it"
     );
 }
 

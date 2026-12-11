@@ -45,6 +45,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -70,6 +71,8 @@ use crate::compiler::Compilation;
 use crate::context::GlobalContext;
 use crate::util;
 use crate::util::cache_lock::CacheLockMode;
+use crate::util::diagnostic_server;
+use crate::util::diagnostic_server::DiagnosticPrinter;
 use crate::util::errors::CargoResult;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
@@ -89,6 +92,14 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
+/// Set in the command of a unit `cargo fix` runs its rustc proxy for.
+const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
+/// What `cargo fix`'s proxy reads from cargo's own environment.
+const FIX_PROXY_ENV: &[&str] = &[
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_FIX_MAX_RETRIES",
+    "__CARGO_FIX_YOLO",
+];
 /// Set to `1` to show buck2's own output: its progress, cache statistics and
 /// errors. Hidden otherwise, so that bargo prints what cargo prints.
 const SHOW_BUCK2_ENV: &str = "BARGO_SHOW_BUCK2";
@@ -187,11 +198,6 @@ pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
         // cargo used as a library: no bargo binary to run buck2's actions.
         return Ok(false);
     }
-    if bcx.build_config.primary_unit_rustc.is_some() {
-        // `cargo fix`: its rustc proxy talks to cargo over TCP and edits the
-        // sources, so the job queue runs it.
-        return Ok(false);
-    }
     let asked = match gctx.get_env(BACKEND_ENV) {
         Ok("cargo") => return Ok(false),
         Ok("buck") => true,
@@ -244,7 +250,16 @@ pub(crate) fn compile<'gctx>(
         // As the job queue does: documentation from another rustdoc goes.
         super::RustdocFingerprint::check_rustdoc_fingerprint(&runner)?;
     }
-    let built = build(&runner);
+    // `cargo fix`'s rustc proxies report to this server, and wait on it:
+    // unstarted, forever. The job queue starts it too.
+    let (fixes, fixed) = std::sync::mpsc::channel();
+    let server = runner.bcx.build_config.rustfix_diagnostic_server.take();
+    let _server = server
+        .map(|server| server.start(move |msg| drop(fixes.send(msg))))
+        .transpose()?;
+    let built = build(&runner, &fixed);
+    // What a failed build's proxies reported.
+    print_fixes(&runner, &fixed)?;
     if runner.bcx.build_config.emit_json() {
         let success = built.is_ok();
         let msg = machine_message::BuildFinished { success }.to_json_string();
@@ -254,7 +269,10 @@ pub(crate) fn compile<'gctx>(
     runner.finish(false)
 }
 
-fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
+fn build(
+    runner: &BuildRunner<'_, '_>,
+    fixed: &Receiver<diagnostic_server::Message>,
+) -> CargoResult<()> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
     let project = project_dir(runner);
@@ -457,7 +475,21 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     if let Some(recorder) = recorder {
         recorder.finish(runner, &units)?;
     }
+    print_fixes(runner, fixed)?;
     finished(runner);
+    Ok(())
+}
+
+/// Prints what `cargo fix`'s proxies reported, as the job queue does.
+fn print_fixes(
+    runner: &BuildRunner<'_, '_>,
+    fixed: &Receiver<diagnostic_server::Message>,
+) -> CargoResult<()> {
+    let wrapper = &runner.bcx.rustc().workspace_wrapper;
+    let mut printer = DiagnosticPrinter::new(runner.bcx.gctx, wrapper);
+    for msg in fixed.try_iter() {
+        printer.print(&msg)?;
+    }
     Ok(())
 }
 
@@ -1005,6 +1037,14 @@ fn export(
         for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
             if let Ok(value) = gctx.get_env(key) {
                 env.insert(key.to_owned(), json!([value]));
+            }
+        }
+        // `cargo fix`'s rustc proxy reads these from the environment cargo
+        // runs in, which an action does not inherit.
+        let fix_proxy = cmd.get_envs().contains_key(FIX_PROXY_MARK);
+        for key in FIX_PROXY_ENV.iter().filter(|_| fix_proxy) {
+            if let Ok(value) = gctx.get_env(key) {
+                env.insert((*key).to_owned(), json!([value]));
             }
         }
         if !script && wrapped {
