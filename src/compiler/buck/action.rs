@@ -47,30 +47,88 @@ pub(super) struct Roots {
 impl Roots {
     /// Puts this checkout's paths in place of the placeholders.
     pub(super) fn expand(&self, text: &[u8]) -> Vec<u8> {
-        let text = replace(text, PROJECT.as_bytes(), self.project.as_bytes());
-        replace(&text, ROOT.as_bytes(), self.workspace.as_bytes())
+        let text = root_path(text, PROJECT, &self.project);
+        root_path(&text, ROOT, &self.workspace)
     }
 
     pub(super) fn expand_str(&self, text: &str) -> String {
-        text.replace(PROJECT, &self.project)
-            .replace(ROOT, &self.workspace)
+        utf8_in_utf8_out(self.expand(text.as_bytes()))
     }
 
     /// Puts the placeholders in place of this checkout's paths: the project
     /// first, as it is often inside the workspace.
     fn unroot(&self, text: &[u8]) -> Vec<u8> {
-        let text = replace(text, self.project.as_bytes(), PROJECT.as_bytes());
-        replace(&text, self.workspace.as_bytes(), ROOT.as_bytes())
+        let text = unroot_path(text, &self.project, PROJECT);
+        unroot_path(&text, &self.workspace, ROOT)
     }
 
     fn unroot_str(&self, text: &str) -> String {
-        text.replace(&self.project, PROJECT)
-            .replace(&self.workspace, ROOT)
+        utf8_in_utf8_out(self.unroot(text.as_bytes()))
     }
 
     fn named_in(&self, text: &str) -> bool {
-        text.contains(&self.project) || text.contains(&self.workspace)
+        [&self.project, &self.workspace].into_iter().any(|path| {
+            text.contains(path.as_str()) || escaped(path).is_some_and(|e| text.contains(&e))
+        })
     }
+}
+
+/// A path as a string literal spells it, each `\` doubled: how generated
+/// code on Windows names a file (`include_bytes!("C:\\...")`). `None` where
+/// that is the path itself.
+fn escaped(path: &str) -> Option<String> {
+    path.contains('\\').then(|| path.replace('\\', r"\\"))
+}
+
+/// Stands for `placeholder`'s path spelled as [`escaped`] does.
+fn escaped_placeholder(placeholder: &str) -> String {
+    placeholder.replacen("@BARGO_", "@BARGO_ESCAPED_", 1)
+}
+
+/// `text` with `path` as `placeholder`, however it is spelled.
+fn unroot_path(text: &[u8], path: &str, placeholder: &str) -> Vec<u8> {
+    let text = match escaped(path) {
+        Some(e) => replace(
+            text,
+            e.as_bytes(),
+            escaped_placeholder(placeholder).as_bytes(),
+        ),
+        None => text.to_vec(),
+    };
+    replace(&text, path.as_bytes(), placeholder.as_bytes())
+}
+
+/// Undoes [`unroot_path`], with `path` where the placeholder was.
+fn root_path(text: &[u8], placeholder: &str, path: &str) -> Vec<u8> {
+    let spelled = escaped(path).unwrap_or_else(|| path.to_owned());
+    let text = replace(
+        text,
+        escaped_placeholder(placeholder).as_bytes(),
+        spelled.as_bytes(),
+    );
+    replace(&text, placeholder.as_bytes(), path.as_bytes())
+}
+
+/// Text with UTF-8 put in place of UTF-8 is UTF-8.
+fn utf8_in_utf8_out(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Text a script wrote, with its `OUT_DIR` as [`OUT_DIR`] and the checkout's
+/// paths as placeholders, so that it is the same wherever buck2 ran it.
+fn unroot_text(text: &str, out_dir: Option<&str>, roots: &Roots) -> String {
+    // `OUT_DIR` first: it is inside the project.
+    let text = match out_dir {
+        Some(dir) => unroot_path(text.as_bytes(), dir, OUT_DIR),
+        None => text.as_bytes().to_vec(),
+    };
+    utf8_in_utf8_out(roots.unroot(&text))
+}
+
+/// Undoes [`unroot_text`], with `out_dir` where the script's `OUT_DIR` is now.
+fn root_text(text: &str, out_dir: &str, roots: &Roots) -> String {
+    let text = root_path(text.as_bytes(), OUT_DIR, out_dir);
+    utf8_in_utf8_out(roots.expand(&text))
 }
 /// Stands for a build script's own `OUT_DIR` in what it wrote there: where
 /// buck2 puts an output below the root differs between a run and a cache hit.
@@ -863,7 +921,7 @@ fn drop_caches(out: &Path) -> CargoResult<()> {
 pub(super) fn save_stdout(stdout: &[u8], out_dir: Option<&str>, roots: &Roots) -> Vec<u8> {
     let stdout = match out_dir {
         // `OUT_DIR` first: it is inside the project.
-        Some(dir) => replace(stdout, dir.as_bytes(), OUT_DIR.as_bytes()),
+        Some(dir) => unroot_path(stdout, dir, OUT_DIR),
         None => stdout.to_vec(),
     };
     roots.unroot(&stdout)
@@ -873,7 +931,7 @@ pub(super) fn save_stdout(stdout: &[u8], out_dir: Option<&str>, roots: &Roots) -
 /// is now, and this checkout's paths put back.
 pub(super) fn load_stdout(saved: &[u8], out_dir: &Path, roots: &Roots) -> CargoResult<Vec<u8>> {
     let out_dir = out_dir.to_str().context("path is not UTF-8")?;
-    Ok(roots.expand(&replace(saved, OUT_DIR.as_bytes(), out_dir.as_bytes())))
+    Ok(roots.expand(&root_path(saved, OUT_DIR, out_dir)))
 }
 
 fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
@@ -887,12 +945,7 @@ fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
             continue;
         };
         if roots.named_in(text) {
-            // `OUT_DIR` first: it is inside the project.
-            let text = match out_dir {
-                Some(dir) => text.replace(dir, OUT_DIR),
-                None => text.to_owned(),
-            };
-            paths::write(entry.path(), roots.unroot_str(&text))?;
+            paths::write(entry.path(), unroot_text(text, out_dir, roots))?;
         }
     }
     Ok(())
@@ -953,9 +1006,10 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
         }
         let bytes = paths::read_bytes(path)?;
         let text = std::str::from_utf8(&bytes).ok();
+        // Every placeholder, escaped or not, starts so.
         Ok(text
-            .filter(|t| t.contains(ROOT) || t.contains(PROJECT) || t.contains(OUT_DIR))
-            .map(|t| roots.expand_str(&t.replace(OUT_DIR, view_str))))
+            .filter(|t| t.contains("@BARGO_"))
+            .map(|t| root_text(t, view_str, roots)))
     };
     let files: Vec<_> = walkdir::WalkDir::new(out_dir)
         .into_iter()
@@ -1041,6 +1095,37 @@ mod tests {
             format!(
                 "cargo::metadata=root={}/i\ncargo::rerun-if-changed=/v/build.rs\n",
                 kept.display()
+            )
+        );
+    }
+
+    /// Generated code names a file in a string literal, which on Windows
+    /// doubles each `\`: `include_bytes!("C:\\w\\...")`.
+    #[test]
+    fn a_windows_path_spelled_as_a_string_literal_moves_too() {
+        let here = Roots {
+            project: r"C:\w\target\bargo".to_owned(),
+            workspace: r"C:\w".to_owned(),
+        };
+        let there = Roots {
+            project: r"D:\v\target\bargo".to_owned(),
+            workspace: r"D:\v".to_owned(),
+        };
+        let ran = r"C:\w\target\bargo\buck-out/v2/art/__s__/output_artifacts/out/build/out";
+        let kept = r"D:\v\target\bargo\buck-out/v2/art/__s__/7eb866710487ad70/out/build/out";
+        let text = format!(
+            "include_bytes!(\"{}\\\\blob.bin\"); // {}\\src and {ran}\n",
+            ran.replace('\\', r"\\"),
+            r"C:\w".replace('\\', r"\\"),
+        );
+        let saved = unroot_text(&text, Some(ran), &here);
+        assert!(!saved.contains(r"C:\"), "{saved}");
+        assert_eq!(
+            root_text(&saved, kept, &there),
+            format!(
+                "include_bytes!(\"{}\\\\blob.bin\"); // {}\\src and {kept}\n",
+                kept.replace('\\', r"\\"),
+                r"D:\v".replace('\\', r"\\"),
             )
         );
     }
