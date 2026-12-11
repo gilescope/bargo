@@ -1630,7 +1630,6 @@ fn write_project(
     graph: &Value,
 ) -> CargoResult<()> {
     let root = runner.bcx.ws.root();
-    forget_root_project(root)?;
     let buckconfig = project.join(".buckconfig");
     let config = format!(
         "{GENERATED}\
@@ -1699,44 +1698,6 @@ fn write_project(
             .output();
     }
     Ok(())
-}
-
-/// Removes the buck2 project earlier versions wrote into the workspace root,
-/// if it is bargo's, and stops its daemon.
-fn forget_root_project(root: &Path) -> CargoResult<()> {
-    let buckconfig = root.join(".buckconfig");
-    if !paths::read(&buckconfig).is_ok_and(|text| text.starts_with(GENERATED)) {
-        return Ok(());
-    }
-    // Checked in, it is the repository's to remove, not a build's.
-    let tracked = Command::new("git")
-        .args(["ls-files", "--", ".buckconfig"])
-        .current_dir(root)
-        .output();
-    if tracked.is_ok_and(|out| !out.stdout.is_empty()) {
-        return Ok(());
-    }
-    let _ = Command::new("buck2").arg("kill").current_dir(root).output();
-    let ours = [
-        (BUILDFILE, BUILD_FILE),
-        ("BARGO", BUILD_FILE),
-        (".buckroot", ""),
-    ];
-    for (name, content) in ours {
-        let path = root.join(name);
-        if paths::read(&path).is_ok_and(|text| text == content) {
-            paths::remove_file(&path)?;
-        }
-    }
-    let buck_out = root.join("buck-out");
-    if buck_out.is_symlink() {
-        paths::remove_file(&buck_out)?;
-    }
-    let bargo = root.join(".bargo");
-    if bargo.join("rules.bzl").is_file() {
-        paths::remove_dir_all(&bargo)?;
-    }
-    paths::remove_file(&buckconfig)
 }
 
 /// What buck2 built for a unit, as paths relative to buck2's project.
