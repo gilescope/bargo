@@ -1458,6 +1458,13 @@ fn write_project(
             ignore.push(rel.to_owned());
         }
     }
+    // And target directories other builds left, such as a `CARGO_TARGET_DIR`
+    // used once: their FIFOs block buck2 just the same.
+    for other in other_target_dirs(root, &ignore) {
+        if !ignore.contains(&other) {
+            ignore.push(other);
+        }
+    }
     let config = format!(
         "{GENERATED}\
          [cells]\n\
@@ -1531,6 +1538,23 @@ fn write_project(
 
 /// Keeps buck2's output in the target directory.
 ///
+/// Directories under `root` that cargo made target directories (it marks
+/// each with a `CACHEDIR.TAG`), as `/`-separated relative paths in order.
+/// Looks a few levels down only, and not inside `ignored`.
+fn other_target_dirs(root: &Path, ignored: &[String]) -> BTreeSet<String> {
+    let walk = walkdir::WalkDir::new(root).min_depth(1).max_depth(3);
+    let walk = walk.into_iter().filter_entry(|e| {
+        let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        e.file_type().is_dir() && !ignored.contains(&rel)
+    });
+    walk.filter_map(Result::ok)
+        .filter(|e| e.path().join("CACHEDIR.TAG").is_file())
+        .filter_map(|e| e.path().strip_prefix(root).ok().map(Path::to_path_buf))
+        .filter_map(|rel| rel.to_str().map(|rel| rel.replace('\\', "/")))
+        .collect()
+}
+
 /// buck2 always writes to `buck-out` in its project root, so that name is a
 /// link to `<target-dir>/buck_out`. Action keys hold the path through the
 /// link, which is the same in every checkout.

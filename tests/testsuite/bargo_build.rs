@@ -2001,3 +2001,17 @@ fn failed_build_script_shows_its_stdout() {
         .with_stderr_contains("[..]openssl/ssl.h: No such file or directory[..]")
         .run();
 }
+
+/// A build that went to another target directory inside the workspace leaves
+/// that directory behind, with buck2's output and bargo's jobserver FIFO in it.
+/// buck2 must not read it as source: hashing a FIFO blocks forever.
+#[cargo_test]
+fn another_target_dir_in_the_workspace_is_not_source() {
+    require_buck!();
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    buck(&p, "build")
+        .env("CARGO_TARGET_DIR", "foo/target")
+        .run();
+    buck(&p, "build").run();
+    assert!(p.bin("foo").is_file());
+}
