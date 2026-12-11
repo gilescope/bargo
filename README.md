@@ -1,4 +1,30 @@
-# Cargo
+# bargo
+
+A drop-in `cargo` that builds with [buck2] and a shared, content-addressed
+cache: same subcommands, same flags, same output.
+
+## Why
+
+bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after
+rewrite of the compiler and its backends, each chasing a faster `rustc`.
+That is the wrong target: most of the time a build takes is spent
+recompiling code that has already been compiled, in another checkout, on
+another branch, by another agent or on another machine. The fastest compile
+is the one that never runs.
+
+So bargo leaves `rustc` alone and fixes the build instead:
+
+* Every action is keyed on the content of its inputs, not on mtimes or
+  paths, so five agents in five checkouts of one project share one cache.
+* Results are reused across checkouts, branches and machines through a
+  remote cache (bazel-remote, or any REAPI server).
+* Nothing is written into the workspace but `Bargo.lock`.
+
+[buck2]: https://buck2.build/
+
+---
+
+## Cargo, upstream
 
 Cargo downloads your Rust project’s dependencies and compiles your project.
 
@@ -15,7 +41,6 @@ Cargo downloads your Rust project’s dependencies and compiles your project.
 > by the Cargo team, primarily for use by Cargo and not intended for external
 > use (except as a transitive dependency). This crate may make major changes to
 > its APIs.
-
 
 ## Compiling from Source
 
@@ -123,4 +148,3 @@ which can be obtained from the [upstream repository][1].
 See [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY) for details.
 
 [1]: https://github.com/libgit2/libgit2
-
