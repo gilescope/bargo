@@ -67,7 +67,9 @@ use super::Unit;
 use super::build_runner::BuildRunner;
 use super::build_runner::UnitHash;
 use super::custom_build;
+use super::trim_paths;
 use crate::compiler::Compilation;
+use crate::compiler::FileFlavor;
 use crate::context::GlobalContext;
 use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
@@ -1780,6 +1782,20 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
 /// Copies rather than links: buck2 owns its outputs and may replace them.
 fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<()> {
     for output in runner.outputs(unit)?.iter() {
+        if output.flavor == FileFlavor::Unremap {
+            // Describes how cargo's paths were trimmed: cargo's to write,
+            // not rustc's, as the job queue does before running rustc.
+            let mut content = Vec::new();
+            trim_paths::write_unremap_file(&mut content, runner, unit)?;
+            for dst in [Some(&output.path), output.hardlink.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                paths::create_dir_all(dst.parent().expect("an output is in a directory"))?;
+                paths::write_atomic(dst, &content)?;
+            }
+            continue;
+        }
         let Some(file_name) = output.path.file_name() else {
             continue;
         };
