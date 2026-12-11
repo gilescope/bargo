@@ -1,7 +1,7 @@
 name: setup-bargo
 description: >-
   bargo, a drop-in cargo that builds with buck2, plus a build cache kept between
-  runs: bazel-remote on Linux and macOS, bazuck-local on Windows (bazel-remote
+  runs: bazel-remote on Linux and macOS, bazbuck-local on Windows (bazel-remote
   refuses to build there).
 author: gilescope
 branding:
@@ -32,10 +32,10 @@ outputs:
     description: Path of the installed bargo binary.
     value: ${{ steps.bargo.outputs.path }}
 
-# Pins: buck2 2026-12-01 and bazel-remote 2.6.4. Neither publishes checksums;
-# these are the SHA-256 of the assets as first downloaded. To bump, download each
-# asset, hash it, and replace version and sums together. bazuck-local is built
-# from a commit SHA until it publishes release binaries.
+# Pins: buck2 2026-12-01 and bazel-remote 2.6.4, which publish no checksums:
+# theirs are the SHA-256 of the assets as first downloaded. To bump, download each
+# asset, hash it, and replace version and sums together. bazbuck-local 0.1.0
+# (Windows) publishes SHA256SUMS; the sums here match it.
 
 runs:
   using: composite
@@ -138,44 +138,38 @@ runs:
         fi
         echo "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$PORT" >> "$GITHUB_ENV"
 
-    - name: Restore bazuck-local
-      if: steps.os.outputs.br == ''
-      id: bazuck
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.tool_cache }}/bazuck-local
-        key: bazuck-local-${{ runner.os }}-${{ runner.arch }}-4ae40cb3ba7c9cbf91692d668c9d7574d8b3e60d710fbcfd179e21c792fc7edc
-
-    - name: Build bazuck-local
-      if: steps.os.outputs.br == '' && steps.bazuck.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        BARGO_BACKEND: cargo
-      # A SHA-256 repository, which `cargo install --git` cannot fetch.
-      run: |
-        set -euo pipefail
-        src="$RUNNER_TEMP/bazuck-local-src"
-        git clone -q https://github.com/gilescope/bazuck-local "$src"
-        git -C "$src" checkout -q 4ae40cb3ba7c9cbf91692d668c9d7574d8b3e60d710fbcfd179e21c792fc7edc
-        cargo install --locked --path "$src" \
-          --root "$RUNNER_TOOL_CACHE/bazuck-local" --target-dir "$RUNNER_TEMP/bazuck-target"
-
-    - name: Start bazuck-local
+    - name: Start bazbuck-local
       if: steps.os.outputs.br == ''
       shell: pwsh
       env:
         MAX_SIZE: ${{ inputs.max-size-gb }}
         PORT: ${{ inputs.grpc-port }}
+        TRIPLE: ${{ steps.os.outputs.triple }}
       run: |
         $ErrorActionPreference = 'Stop'
         # Both reach GITHUB_ENV or a command line: digits only.
         if ($env:PORT -notmatch '^[0-9]+$' -or $env:MAX_SIZE -notmatch '^[0-9]+$') {
           throw 'setup-bargo: grpc-port and max-size-gb must be whole numbers'
         }
+        $sum = switch ($env:TRIPLE) {
+          'x86_64-pc-windows-msvc' { '705c66c908feb7f077dfe8569d5e33a20017a36eb4cce0a3e1eccba96cb15558' }
+          'aarch64-pc-windows-msvc' { '446422616b2364de911290498b4e0cce5d5ddf554b6b27a0149c94faed641328' }
+        }
+        $name = "bazbuck-local-v0.1.0-$env:TRIPLE"
+        $tools = Join-Path $env:RUNNER_TOOL_CACHE 'bazbuck-local'
+        $zip = Join-Path $tools "$name.zip"
+        New-Item -ItemType Directory -Force $tools | Out-Null
+        Invoke-WebRequest -OutFile $zip -MaximumRetryCount 3 `
+          "https://github.com/gilescope/bazbuck-local/releases/download/v0.1.0/$name.zip"
+        $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+        if ($got -ne $sum) {
+          throw "setup-bargo: bazbuck-local for $env:TRIPLE has sha256 $got, expected $sum"
+        }
+        Expand-Archive -Force $zip $tools
+        $exe = Join-Path $tools "$name\bazbuck-local.exe"
         $dir = Join-Path $env:RUNNER_TEMP 'bargo-cache'
-        $log = Join-Path $env:RUNNER_TEMP 'bazuck-local.log'
+        $log = Join-Path $env:RUNNER_TEMP 'bazbuck-local.log'
         New-Item -ItemType Directory -Force $dir | Out-Null
-        $exe = Join-Path $env:RUNNER_TOOL_CACHE 'bazuck-local\bin\bazuck-local.exe'
         Start-Process -FilePath $exe -WindowStyle Hidden -RedirectStandardError $log `
           -ArgumentList '--listen', "127.0.0.1:$env:PORT", '--dir', $dir, '--max-size', "$($env:MAX_SIZE)G"
         foreach ($i in 1..50) {
@@ -184,7 +178,7 @@ runs:
         }
         if (-not $up) {
           Get-Content $log -ErrorAction SilentlyContinue
-          throw "setup-bargo: bazuck-local did not start on port $env:PORT"
+          throw "setup-bargo: bazbuck-local did not start on port $env:PORT"
         }
         Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$env:PORT"
 
