@@ -2046,6 +2046,35 @@ enum Step<'a> {
 /// Runs `steps` on cargo's job queue, then from a clean target directory on
 /// buck2, and fails unless every command printed the same and exited the same.
 fn same_as_job_queue(p: &Project, steps: &[Step<'_>]) {
+    compare_with_job_queue(p, steps, str::to_owned);
+}
+
+/// [`same_as_job_queue`] where units run side by side: the job queue starts
+/// each when what it waits on finishes, so the order of a run of status
+/// lines depends on which finished first. Each such run is compared sorted.
+fn same_as_job_queue_in_any_order(p: &Project, steps: &[Step<'_>]) {
+    compare_with_job_queue(p, steps, sort_status_runs);
+}
+
+fn sort_status_runs(transcript: &str) -> String {
+    const STATUS: &[&str] = &["Checking ", "Compiling ", "Documenting ", "Fresh "];
+    let mut out = String::new();
+    let mut run: Vec<&str> = Vec::new();
+    for line in transcript.lines() {
+        if STATUS.iter().any(|s| line.trim_start().starts_with(s)) {
+            run.push(line);
+            continue;
+        }
+        run.sort();
+        run.drain(..).for_each(|l| out.push_str(&format!("{l}\n")));
+        out.push_str(&format!("{line}\n"));
+    }
+    run.sort();
+    run.drain(..).for_each(|l| out.push_str(&format!("{l}\n")));
+    out
+}
+
+fn compare_with_job_queue(p: &Project, steps: &[Step<'_>], canon: fn(&str) -> String) {
     p.cargo("generate-lockfile").run();
     let originals: Vec<(&str, String)> = steps
         .iter()
@@ -2085,7 +2114,8 @@ fn same_as_job_queue(p: &Project, steps: &[Step<'_>]) {
         unreachable!()
     };
     assert_eq!(
-        job_queue, buck,
+        canon(job_queue),
+        canon(buck),
         "\n--- job queue ---\n{job_queue}\n--- buck2 ---\n{buck}"
     );
 }
@@ -2287,7 +2317,8 @@ fn doc_prints_as_the_job_queue_does() {
         "/// {}\npub trait Shape {{ fn sides(&self) -> u32; }}\n",
         nonce()
     );
-    same_as_job_queue(
+    // A crate's check and its documentation run side by side.
+    same_as_job_queue_in_any_order(
         &p,
         &[
             Step::Edit("base/src/lib.rs", &base),
