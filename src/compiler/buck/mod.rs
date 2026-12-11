@@ -26,6 +26,7 @@
 
 pub mod action;
 mod apply;
+mod doc;
 mod lockfile;
 mod report;
 mod seal;
@@ -73,7 +74,8 @@ use upstream::LinkConsumer;
 use upstream::ScriptTargets;
 
 /// Why `cargo doc` goes to the job queue by default, and fails on buck2.
-const NO_DOC: &str = "the buck2 backend does not build documentation yet";
+const NO_DOC: &str =
+    "the buck2 backend does not build documentation with scraped examples or as JSON yet";
 
 /// Selects the backend: `buck`, or `cargo` for the original job queue.
 /// Unset, buck2 builds where it and a cache are available, and cargo's job
@@ -193,11 +195,8 @@ pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
         Err(_) => false,
         Ok(other) => bail!("{BACKEND_ENV} is `{other}`; expected `buck` or `cargo`"),
     };
-    let doc = bcx.build_config.intent.is_doc();
     let missing = match available(gctx).and_then(|()| not_theirs(bcx.ws.root())) {
-        // Asked for, buck2 refuses doc units with NO_DOC when it meets them.
-        Ok(()) if asked || !doc => return Ok(true),
-        Ok(()) => anyhow::format_err!("{NO_DOC}"),
+        Ok(()) => return Ok(true),
         Err(missing) if asked => return Err(missing),
         Err(missing) => missing,
     };
@@ -254,6 +253,11 @@ pub(crate) fn compile<'gctx>(
     runner.prepare()?;
     custom_build::build_map(&mut runner)?;
     runner.check_collisions()?;
+    runner.compute_metadata_for_doc_units();
+    if runner.bcx.build_config.intent.is_doc() {
+        // As the job queue does: documentation from another rustdoc goes.
+        super::RustdocFingerprint::check_rustdoc_fingerprint(&runner)?;
+    }
     let built = build(&runner);
     if runner.bcx.build_config.emit_json() {
         let success = built.is_ok();
@@ -283,7 +287,17 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         .map(String::as_str)
         .filter(|name| !overridden.contains(name))
         .collect();
-    let targets: Vec<&str> = all.iter().copied().collect();
+    let docs = doc::Plan::new(runner, &units, &all)?;
+    // Merge actions are no unit of cargo's: requested, but not reported on.
+    let merges: Vec<String> = match docs.mode {
+        doc::Mode::Merged(_) => docs.finals().into_values().collect(),
+        doc::Mode::Chained => Vec::new(),
+    };
+    let targets: Vec<&str> = all
+        .iter()
+        .copied()
+        .chain(merges.iter().map(String::as_str))
+        .collect();
     // Units whose outputs are copied to cargo's paths: the roots, and every
     // library a doctest links, as rustdoc runs after the build with
     // `--extern` and `-L dependency=` naming those paths.
@@ -300,7 +314,9 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         // as rust-analyzer does.
         let loaded = json && unit.target.proc_macro();
         let doctest = doctest_deps.contains(&unit);
-        if !unit.mode.is_run_custom_build() && (root || copied || loaded || doctest) {
+        // Documentation goes to cargo's paths by `doc::uplift`.
+        let doc = unit.mode.is_doc();
+        if !unit.mode.is_run_custom_build() && !doc && (root || copied || loaded || doctest) {
             uplifted.insert(name);
         }
     }
@@ -313,7 +329,7 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     // Units that were fresh: up to date before this build.
     let fresh;
     loop {
-        let graph = export(runner, &units, &all, &overridden, &lock)?;
+        let graph = export(runner, &units, &all, &overridden, &lock, &docs)?;
         write_project(runner, root, cache.as_ref(), &graph)?;
         if let Some(recorder) = &recorder {
             recorder.ready()?;
@@ -325,7 +341,12 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         // Only scripts and uplifted units are fetched in full. For the rest
         // the saved stderr is enough, so on a cache hit their libraries stay
         // in the cache unless an action that runs here needs them.
-        let full = |name: &str| units[name].mode.is_run_custom_build() || uplifted.contains(name);
+        let full = |name: &str| {
+            units
+                .get(name)
+                .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
+                || uplifted.contains(name)
+        };
         let generation = graph["generation"].as_str().unwrap_or_default();
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
@@ -398,6 +419,18 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             }
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
+        }
+        if let Some((name, failure)) = failures.iter().find(|(n, _)| !units.contains_key(*n)) {
+            // A merge action, which no unit of cargo's stands for.
+            gctx.shell().err().write_all(&failure.stderr)?;
+            bail!("could not merge the documentation (`{name}`)");
+        }
+        if failures.is_empty() && !docs.order.is_empty() {
+            let out_of = |name: &str| -> CargoResult<String> {
+                let out = out_of(name)?.out.clone();
+                out.with_context(|| format!("buck2 reported no output for `{name}`"))
+            };
+            doc::uplift(runner, &units, &docs, root, &out_of)?;
         }
         fresh = report::report(
             runner,
@@ -800,7 +833,8 @@ fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<Stri
         if mode.is_doc_test() {
             continue;
         }
-        if mode.is_doc() || mode.is_doc_scrape() {
+        let json = runner.bcx.build_config.intent.wants_doc_json_output();
+        if mode.is_doc_scrape() || (mode.is_doc() && json) {
             bail!("{NO_DOC}\nhelp: build with {BACKEND_ENV}=cargo");
         }
         let id = runner.files().metadata(unit).unit_id();
@@ -826,6 +860,7 @@ fn export(
     known: &BTreeSet<&str>,
     overridden: &BTreeSet<&str>,
     lock: &BargoLock,
+    docs: &doc::Plan<'_>,
 ) -> CargoResult<Value> {
     let gctx = runner.bcx.gctx;
     let root = utf8(runner.bcx.ws.root())?;
@@ -916,6 +951,19 @@ fn export(
             })
     };
 
+    // What every action gets: forwarded from the shell, and the toolchain.
+    let mut base_env = BTreeMap::new();
+    for key in FORWARDED_ENV {
+        if let Ok(value) = gctx.get_env(key) {
+            base_env.insert((*key).to_owned(), json!([value]));
+        }
+    }
+    // Named, rustup does not go looking for a `rust-toolchain` file in
+    // every directory above the one a tool runs in.
+    if let Some(toolchain) = toolchain {
+        base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
+    }
+
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -930,10 +978,18 @@ fn export(
             deps: Vec::new(),
         };
 
+        let doc = unit.mode.is_doc();
         let mut args = Vec::new();
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
+            if arg == "-o" && doc {
+                // cargo's documentation directory, which every crate shares:
+                // this unit writes its own, for `doc::uplift` to put there.
+                cmd_args.next();
+                args.extend([json!(["-o"]), json!([-1, format!("/{}", action::DOC_HTML)])]);
+                continue;
+            }
             if arg == "-C" && !script {
                 let value = cmd_args.next().flatten().context("`-C` without a value")?;
                 // Incremental state is per checkout and would defeat the shared cache.
@@ -950,9 +1006,8 @@ fn export(
             args.push(paths.rewrite(arg, script));
         }
 
-        let mut env = BTreeMap::new();
-        let learned = lock.env(unit.pkg.package_id()).filter(|_| script);
-        for key in FORWARDED_ENV.iter().copied().chain(learned) {
+        let mut env = base_env.clone();
+        for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
             if let Ok(value) = gctx.get_env(key) {
                 env.insert(key.to_owned(), json!([value]));
             }
@@ -961,13 +1016,6 @@ fn export(
             for (key, value) in gctx.env().filter(|(key, _)| wrapper_reads(key)) {
                 env.insert(key.to_owned(), json!([value]));
             }
-        }
-        // Named, rustup does not go looking for a `rust-toolchain` file in
-        // every directory above the one a tool runs in.
-        if let Some(toolchain) = toolchain {
-            let toolchain = json!([toolchain]);
-            env.entry("RUSTUP_TOOLCHAIN".to_owned())
-                .or_insert(toolchain);
         }
         for (key, value) in cmd.get_envs() {
             let Some(value) = value else {
@@ -1011,6 +1059,14 @@ fn export(
                 env.insert(key.clone(), paths.rewrite(value, true));
             }
         }
+
+        if doc {
+            args.extend(docs.mode.crate_args());
+        }
+        let seed = docs
+            .previous(name, unit.kind)
+            .filter(|_| doc && docs.mode == doc::Mode::Chained)
+            .map(|previous| json!([paths.reference(previous), format!("/{}", action::DOC_HTML)]));
 
         let script_outputs: Vec<Value> = plan_scripts
             .iter()
@@ -1064,6 +1120,10 @@ fn export(
             "srcs": sources(runner, unit)?,
             "apply": (!plan.is_empty()).then(|| serde_json::to_string(&plan)).transpose()?,
             "script_outputs": script_outputs,
+            "doc": doc,
+            "pages": doc.then(|| unit.target.crate_name()),
+            "seed": seed,
+            "linked": docs.linked.get(*name),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -1074,6 +1134,7 @@ fn export(
         }
         exported.push(full);
     }
+    exported.extend(docs.merge_units(runner, units, &base_env)?);
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
@@ -1174,9 +1235,15 @@ fn command<'a>(
         return Ok((cmd, plan, names));
     }
 
-    let mut cmd = super::prepare_rustc(runner, unit)?;
+    let doc = unit.mode.is_doc();
+    let mut cmd = if doc {
+        super::prepare_rustdoc(runner, unit)?
+    } else {
+        super::prepare_rustc(runner, unit)?
+    };
     let outputs = runner.build_script_outputs.lock().unwrap();
-    if let Some(scripts) = runner.build_scripts.get(unit) {
+    // rustdoc links nothing: the job queue gives it its scripts' cfgs alone.
+    if let Some(scripts) = runner.build_scripts.get(unit).filter(|_| !doc) {
         // A binary in a package that also has a library leaves `-l` to the library.
         let pass_l_flag = unit.target.is_lib() || !unit.pkg.targets().iter().any(|t| t.is_lib());
         let consumer = LinkConsumer::new(&unit.target, unit.mode);

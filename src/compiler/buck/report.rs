@@ -96,7 +96,7 @@ pub(super) fn what_ran(root: &Path, buck2_args: &str) -> CargoResult<BTreeMap<St
 pub(super) struct Failure {
     status: ExitStatus,
     stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
 }
 
 /// The failures the last build's actions saved (see [`action::FAILED`]), by
@@ -186,7 +186,7 @@ pub(super) fn report(
     let dedupe = DiagDedupe::new(gctx);
     let warnings = gctx.warning_handling().unwrap_or_default();
     let wrapper = &runner.bcx.rustc().workspace_wrapper;
-    let mut printed: BTreeSet<PackageId> = BTreeSet::new();
+    let mut printed: BTreeSet<(PackageId, bool)> = BTreeSet::new();
     let mut errors: Vec<anyhow::Error> = Vec::new();
     let mut fresh = BTreeSet::new();
     for name in order.iter().copied() {
@@ -200,14 +200,19 @@ pub(super) fn report(
         if !dirty {
             fresh.insert(name.to_owned());
         }
-        if dirty && printed.insert(id) {
-            let verb = if unit.mode.is_check() {
+        // As the job queue does: documenting a package is noted apart from
+        // compiling it.
+        let doc = unit.mode.is_doc();
+        if dirty && printed.insert((id, doc)) {
+            let verb = if doc {
+                "Documenting"
+            } else if unit.mode.is_check() {
                 "Checking"
             } else {
                 "Compiling"
             };
             gctx.shell().status(verb, &unit.pkg)?;
-        } else if !dirty && last_of_package[&id] == name && printed.insert(id) {
+        } else if !dirty && last_of_package[&id] == name && printed.insert((id, doc)) {
             gctx.shell().verbose(|c| c.status("Fresh", &unit.pkg))?;
         }
         // The command the job queue would have run, with cargo's paths;

@@ -302,6 +302,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
+    let mut seed = None;
+    let mut pages = None;
+    let mut linked = Vec::new();
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -337,6 +340,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let dir = args.next().context("--script-output needs a directory")?;
                 script_outputs.push(PathBuf::from(dir));
             }
+            Some("--seed") => seed = args.next().map(PathBuf::from),
+            Some("--pages") => pages = args.next(),
+            Some("--linked") => linked.extend(args.next()),
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
@@ -375,6 +381,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     };
     std::fs::create_dir_all(&made)
         .with_context(|| format!("failed to create `{}`", made.display()))?;
+    if let Some(seed) = &seed {
+        // Copies, not links: rustdoc rewrites the shared files in place, and
+        // these are another action's output.
+        copy_tree(seed, &out.join(DOC_HTML))?;
+    }
+    for crate_name in &linked {
+        // Empty: rustdoc only asks whether it is there.
+        paths::create_dir_all(out.join(DOC_HTML).join(crate_name))?;
+    }
 
     let sealed = sealed.filter(|_| cfg!(target_os = "macos"));
     // What a script may look at without it being recorded: its package, its
@@ -550,6 +565,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     {
         save_failure(root, unit, &output)?;
     }
+    if let Some(crate_name) = pages.filter(|_| output.status.success()) {
+        split_pages(&out, crate_name)?;
+    }
     if script {
         drop_caches(&out)?;
         unroot(&out, script_out_dir.as_deref(), root)?;
@@ -574,6 +592,64 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
     }
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// Where a documentation unit has rustdoc write, under its output: the files
+/// shared by every crate (search index, crate list, trait implementors).
+pub(super) const DOC_HTML: &str = "html";
+/// Where a documentation unit keeps its crate's own pages, moved out of
+/// [`DOC_HTML`] so that the next unit is seeded with the shared files alone.
+pub(super) const DOC_PAGES: &str = "pages";
+/// Where rustdoc writes a crate's cross-crate information when it documents
+/// crates apart, for a final run to merge.
+pub(super) const DOC_PARTS: &str = "parts";
+
+/// Moves `crate_name`'s pages and source pages from [`DOC_HTML`] to [`DOC_PAGES`].
+fn split_pages(out: &Path, crate_name: &str) -> CargoResult<()> {
+    let html = out.join(DOC_HTML);
+    let pages = out.join(DOC_PAGES);
+    for dir in [PathBuf::from(crate_name), Path::new("src").join(crate_name)] {
+        let from = html.join(&dir);
+        if from.exists() {
+            let to = pages.join(&dir);
+            paths::create_dir_all(to.parent().expect("pages are in a directory"))?;
+            std::fs::rename(&from, &to).with_context(|| {
+                format!("failed to move `{}` to `{}`", from.display(), to.display())
+            })?;
+        }
+    }
+    // rustdoc's lock: nothing reads it, and it would differ by nothing but
+    // existing.
+    let _ = std::fs::remove_file(html.join(".lock"));
+    Ok(())
+}
+
+/// Copies the files under `from` into `to`, creating directories as needed.
+/// Sorted, so a failure part way always leaves the same files.
+pub(super) fn copy_tree(from: &Path, to: &Path) -> CargoResult<()> {
+    for entry in walkdir::WalkDir::new(from).sort_by_file_name() {
+        let entry = entry.with_context(|| format!("failed to read `{}`", from.display()))?;
+        let rel = entry
+            .path()
+            .strip_prefix(from)
+            .expect("walkdir yields paths under its root");
+        let dst = to.join(rel);
+        if entry.file_type().is_dir() {
+            paths::create_dir_all(&dst)?;
+        } else if entry.file_name() != ".lock" {
+            if dst.exists() {
+                paths::remove_file(&dst)?;
+            }
+            std::fs::copy(entry.path(), &dst).with_context(|| {
+                format!(
+                    "failed to copy `{}` to `{}`",
+                    entry.path().display(),
+                    dst.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// rustc's `stderr` with its `stdout` before it, each line of that marked

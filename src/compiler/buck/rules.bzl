@@ -41,6 +41,12 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--read", read]
     if ctx.attrs.apply != None:
         args += ["--apply", ctx.attrs.apply]
+    if ctx.attrs.seed != None:
+        args += ["--seed", _resolve(ctx.attrs.seed, deps)]
+    for crate in ctx.attrs.linked:
+        args += ["--linked", crate]
+    if ctx.attrs.pages != None:
+        args += ["--pages", ctx.attrs.pages]
     for parts in ctx.attrs.script_outputs:
         args += ["--script-output", _resolve(parts, deps)]
     if ctx.attrs.cwd != None:
@@ -57,7 +63,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd.add(cmd_args(hidden = ctx.attrs.srcs))
     ctx.actions.run(
         cmd,
-        category = "build_script" if ctx.attrs.script else "rustc",
+        category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
         allow_cache_upload = True,
     )
@@ -77,8 +83,17 @@ bargo_unit = rule(
         "bargo": attrs.string(),
         "cwd": attrs.option(attrs.list(_PART), default = None),
         "deps": attrs.list(attrs.dep(providers = [UnitInfo]), default = []),
+        # A rustdoc run rather than a rustc one.
+        "doc": attrs.bool(default = False),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
         "program": attrs.list(_PART),
+        # Documented crates a documentation unit links to: rustdoc links to
+        # a crate's pages only if its directory exists in the output.
+        "linked": attrs.list(attrs.string(), default = []),
+        # The crate whose pages a documentation unit moves out of the shared files.
+        "pages": attrs.option(attrs.string(), default = None),
+        # Shared documentation files to start from: the previous unit's.
+        "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
         # Paths outside its package a sealed build script may read, each
@@ -119,6 +134,10 @@ def bargo_units(graph):
             epoch = graph["epoch"],
             env = unit["env"],
             cwd = unit.get("cwd"),
+            doc = unit.get("doc", False),
+            linked = unit.get("linked") or [],
+            pages = unit.get("pages"),
+            seed = unit.get("seed"),
             program = unit["program"],
             script = unit.get("script", False),
             reads = unit.get("reads", []),

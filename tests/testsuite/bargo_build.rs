@@ -1876,22 +1876,20 @@ fn as_cargo_runs_under_rustup_like_its_proxy() {
         .run();
 }
 
-/// The buck2 backend does not build documentation yet: by default `doc`
-/// goes to cargo's job queue, as a drop-in must; asked for, buck2 refuses.
+/// `cargo doc` builds on buck2 by default, as `cargo build` does.
 #[cargo_test]
-fn doc_falls_back_to_the_job_queue_unless_buck_is_asked_for() {
+fn doc_builds_with_buck2_by_default() {
     require_buck!();
     let p = workspace("foo", "14").build();
     p.cargo("doc --no-deps")
         .env_remove("BARGO_BACKEND")
-        .with_stderr_contains("[WARNING] the buck2 backend does not build documentation yet; [..]")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
+        .with_stderr_contains("[..]Commands: [..]")
+        .with_stderr_does_not_contain("[WARNING][..]")
         .run();
     assert!(p.root().join("target/doc/util/index.html").is_file());
-    p.cargo("doc --no-deps")
-        .env("BARGO_BACKEND", "buck")
-        .with_status(101)
-        .with_stderr_contains("[ERROR] the buck2 backend does not build documentation yet")
-        .run();
+    assert!(p.root().join("target/doc/app/index.html").is_file());
 }
 
 /// A script that reads `BARGO_TEST_SETTING`, which bargo learns into `Bargo.lock`.
@@ -2191,4 +2189,201 @@ fn buck_prints_check_with_a_build_script_as_the_job_queue_does() {
             Step::Run("check"),
         ],
     );
+}
+
+/// A workspace whose documentation shares state across crates: `app` uses
+/// `base` directly and through `mid`, which implements `base`'s trait, so
+/// the trait's page lists an implementor from another crate.
+fn doc_workspace(name: &str, nonce: u128) -> ProjectBuilder {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["app", "base", "mid"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            &basic_manifest("base", "0.1.0").replace("2015", "2024"),
+        )
+        .file(
+            "base/src/lib.rs",
+            &format!("/// Shapes, {nonce}.\npub trait Shape {{ fn sides(&self) -> u32; }}\n"),
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file(
+            "mid/src/lib.rs",
+            "/// Three sides.\npub struct Triangle;\n\
+             impl base::Shape for Triangle { fn sides(&self) -> u32 { 3 } }\n",
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            "use base::Shape;\n/// Prints.\nfn main() { println!(\"{}\", mid::Triangle.sides()); }\n",
+        )
+}
+
+/// Every file under `target/doc`, by path, but rustdoc's lock file.
+fn doc_tree(p: &Project) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let doc = p.root().join("target/doc");
+    walkdir::WalkDir::new(&doc)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && e.file_name() != ".lock")
+        .map(|e| {
+            let path = e.path().strip_prefix(&doc).unwrap().display().to_string();
+            (path, std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+#[cargo_test]
+fn doc_prints_as_the_job_queue_does() {
+    require_buck!();
+    let p = doc_workspace("foo", 0).build();
+    let base = format!(
+        "/// {}\npub trait Shape {{ fn sides(&self) -> u32; }}\n",
+        nonce()
+    );
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("base/src/lib.rs", &base),
+            Step::Run("doc"),
+            Step::Run("doc"),
+            Step::Run("doc -v"),
+            Step::Edit("mid/src/lib.rs", "/// Changed.\npub struct Triangle;\n"),
+            Step::Run("doc"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn doc_writes_the_job_queue_s_files() {
+    require_buck!();
+    let p = doc_workspace("foo", nonce()).build();
+    p.cargo("doc").env("BARGO_BACKEND", "cargo").run();
+    let job_queue = doc_tree(&p);
+    std::fs::remove_dir_all(p.root().join("target")).unwrap();
+    buck(&p, "doc").run();
+    let buck2 = doc_tree(&p);
+    let names = |tree: &std::collections::BTreeMap<String, Vec<u8>>| {
+        tree.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&job_queue), names(&buck2), "different files");
+    for (path, bytes) in &job_queue {
+        assert!(buck2[path] == *bytes, "`{path}` differs");
+    }
+}
+
+#[cargo_test]
+fn doc_hits_cache_in_second_checkout() {
+    require_buck!();
+    let n = nonce();
+    let a = doc_workspace("a", n).build();
+    buck(&a, "doc").run();
+    let b = doc_workspace("b", n).build();
+    buck(&b, "doc")
+        .with_stderr_contains("[..]Commands: [..] remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        b.root()
+            .join("target/doc/mid/struct.Triangle.html")
+            .is_file()
+    );
+}
+
+/// A nightly toolchain whose rustdoc splits and merges documentation, if
+/// one is installed.
+fn merging_nightly() -> Option<String> {
+    let list = std::process::Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    list.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| name.starts_with("nightly"))
+        .find(|name| {
+            std::process::Command::new("rustup")
+                .args(["run", name, "rustdoc", "-Zunstable-options", "--help"])
+                .output()
+                .is_ok_and(|o| {
+                    let help = String::from_utf8_lossy(&o.stdout);
+                    help.contains("--parts-out-dir") || help.contains("--write-doc-meta-dir")
+                })
+        })
+        .map(str::to_owned)
+}
+
+#[cargo_test]
+fn doc_on_nightly_merges_crates_documented_apart() {
+    require_buck!();
+    let Some(nightly) = merging_nightly() else {
+        eprintln!("skipping: no nightly toolchain whose rustdoc merges documentation");
+        return;
+    };
+    // The harness puts its own toolchain first on PATH: put this one before it.
+    let which = std::process::Command::new("rustup")
+        .args(["which", "--toolchain", &nightly, "rustdoc"])
+        .output()
+        .unwrap();
+    let rustdoc = String::from_utf8(which.stdout).unwrap();
+    let bin = Path::new(rustdoc.trim()).parent().unwrap().to_path_buf();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = doc_workspace("foo", nonce()).build();
+    buck(&p, "doc -v")
+        .env("PATH", &path)
+        .env("RUSTUP_TOOLCHAIN", &nightly)
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    let doc = p.root().join("target/doc");
+    let crates = std::fs::read_to_string(doc.join("crates.js")).unwrap();
+    assert!(
+        crates.contains(r#"["app","base","mid"]"#),
+        "crates.js: {crates}"
+    );
+    let implementors = std::fs::read_to_string(doc.join("trait.impl/base/trait.Shape.js")).unwrap();
+    assert!(implementors.contains("Triangle"), "{implementors}");
+    let triangle = std::fs::read_to_string(doc.join("mid/struct.Triangle.html")).unwrap();
+    assert!(
+        triangle.contains(r#"href="../base/trait.Shape.html""#),
+        "the page does not link to the trait in another crate"
+    );
+    assert!(doc.join("search.index").is_dir());
+    // Documented apart and merged, not chained.
+    let parts = walkdir::WalkDir::new(p.root().join("target/buck_out"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|e| e.file_type().is_dir() && e.file_name() == "parts");
+    assert!(parts, "no crate wrote cross-crate information to merge");
 }
