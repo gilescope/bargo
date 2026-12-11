@@ -2384,10 +2384,13 @@ fn doc_on_nightly_merges_crates_documented_apart() {
         .run();
     let doc = p.root().join("target/doc");
     let crates = std::fs::read_to_string(doc.join("crates.js")).unwrap();
-    assert!(
-        crates.contains(r#"["app","base","mid"]"#),
-        "crates.js: {crates}"
-    );
+    // Its format varies by rustdoc: `["app",…]`, or `[{"c":"app"},…]`.
+    for name in ["app", "base", "mid"] {
+        assert!(
+            crates.contains(&format!("\"{name}\"")),
+            "crates.js: {crates}"
+        );
+    }
     let implementors = std::fs::read_to_string(doc.join("trait.impl/base/trait.Shape.js")).unwrap();
     assert!(implementors.contains("Triangle"), "{implementors}");
     let triangle = std::fs::read_to_string(doc.join("mid/struct.Triangle.html")).unwrap();
