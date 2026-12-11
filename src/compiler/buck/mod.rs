@@ -31,6 +31,7 @@ mod lockfile;
 mod report;
 mod seal;
 mod timing;
+mod tree;
 mod upstream;
 
 use std::collections::BTreeMap;
@@ -964,6 +965,8 @@ fn export(
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
     }
 
+    // Digests of path dependencies outside the workspace, by directory.
+    let mut outside: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -1088,6 +1091,15 @@ fn export(
         let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
         let sealed = script && cfg!(target_os = "macos") && seal != "off";
         let mut reads = Vec::new();
+        if let Some(dir) = outside_root(runner, unit) {
+            let digest = match outside.get(dir) {
+                Some(digest) => digest,
+                None => outside
+                    .entry(dir.to_owned())
+                    .or_insert(tree::identity(dir)?),
+            };
+            reads.push(format!("{}={digest}", utf8(dir)?));
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             let name = Path::new(path).file_name().and_then(|name| name.to_str());
             // Recorded before they were given.
@@ -1372,16 +1384,20 @@ fn sources(runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Vec<String>
     match unit.pkg.root().strip_prefix(ws_root) {
         Ok(rel) if rel.as_os_str().is_empty() => Ok(vec!["**".to_owned()]),
         Ok(rel) => Ok(vec![format!("{}/**", utf8(rel)?)]),
-        Err(_) if unit.pkg.package_id().source_id().is_path() => bail!(
-            "path dependency `{}` at `{}` is outside the workspace root `{}`, \
-             so the buck2 backend cannot track changes to it yet\n\
-             help: build with {BACKEND_ENV}=cargo",
-            unit.pkg.name(),
-            unit.pkg.root().display(),
-            ws_root.display(),
-        ),
+        // Outside the workspace: a path dependency's files are in the key
+        // through `tree::identity` (see `outside_root`), anything else is
+        // immutable.
         Err(_) => Ok(Vec::new()),
     }
+}
+
+/// A path dependency outside the workspace, such as a checkout beside it:
+/// buck2 tracks only files inside its project (a cell must be inside it too),
+/// so the contents of the package's directory go into the key as one digest.
+fn outside_root<'a>(runner: &BuildRunner<'_, '_>, unit: &'a Unit) -> Option<&'a Path> {
+    let root = unit.pkg.root();
+    let path = unit.pkg.package_id().source_id().is_path();
+    (path && !root.starts_with(runner.bcx.ws.root())).then_some(root)
 }
 
 /// A unit's output directory as cargo lays it out.

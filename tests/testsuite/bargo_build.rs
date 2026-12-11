@@ -2387,3 +2387,114 @@ fn doc_on_nightly_merges_crates_documented_apart() {
         .any(|e| e.file_type().is_dir() && e.file_name() == "parts");
     assert!(parts, "no crate wrote cross-crate information to merge");
 }
+
+/// `app`, a workspace of its own, using `lib` from a checkout beside it.
+fn with_sister(nonce: u128) -> Project {
+    project()
+        .at("lib")
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file("src/lib.rs", &format!("pub fn n() -> u128 {{ {nonce} }}"))
+        .build();
+    project()
+        .at("app")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                lib = { path = "../lib" }
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", lib::n()); }"#)
+        .build()
+}
+
+#[cargo_test]
+fn sister_checkout_builds_as_the_job_queue_does() {
+    require_buck!();
+    let p = with_sister(nonce());
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Run("build -v"),
+            Step::Run("build"),
+            // Not `-v`: the job queue says why it rebuilds, with file times.
+            Step::Edit("../lib/src/lib.rs", "pub fn n() -> u128 { 7 }"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn editing_a_sister_checkout_rebuilds_it() {
+    require_buck!();
+    let n = nonce();
+    let p = with_sister(n);
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{n}\n"))
+        .run();
+    p.change_file("../lib/src/lib.rs", "pub fn n() -> u128 { 7 }");
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("7\n").run();
+}
+
+/// A sister checkout under git: what git calls clean comes from its object
+/// ids, the rest is hashed. Uncommitted edits and ignored files must count.
+#[cargo_test]
+fn editing_a_sister_git_checkout_rebuilds_it() {
+    require_buck!();
+    let n = nonce();
+    let lib = project()
+        .at("lib")
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file(".gitignore", "/target\nsetting.txt\n")
+        .file("setting.txt", "1")
+        .file(
+            "src/lib.rs",
+            &format!(
+                "pub fn n() -> String {{ format!(\"{n} {{}}\", include_str!(\"../setting.txt\")) }}"
+            ),
+        )
+        .build();
+    let repo = cargo_test_support::git::init(&lib.root());
+    cargo_test_support::git::add(&repo);
+    cargo_test_support::git::commit(&repo);
+    let p = project()
+        .at("app")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                lib = { path = "../lib" }
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", lib::n()); }"#)
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{n} 1\n"))
+        .run();
+
+    // Uncommitted.
+    lib.change_file(
+        "src/lib.rs",
+        "pub fn n() -> String { format!(\"edited {}\", include_str!(\"../setting.txt\")) }",
+    );
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("edited 1\n").run();
+
+    // Ignored by git, read by the crate.
+    lib.change_file("setting.txt", "2");
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
+}

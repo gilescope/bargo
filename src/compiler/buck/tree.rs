@@ -1,0 +1,358 @@
+//! The contents of a directory as one digest: for path dependencies outside
+//! the workspace, which buck2 cannot track (a cell must be inside the project).
+//!
+//! Each file counts by its git blob id, `sha1("blob <len>\0" + contents)`, so
+//! that in a git checkout the ids git already has can stand in for reading
+//! the files: `git ls-files` gives the index's, and `git status` names what
+//! differs from the index, is untracked or is ignored. Only those are read.
+//! Ignored files count: `.gitignore` describes what to commit, not what
+//! `include_str!` may read. Outside git, every file is read; the digest is
+//! the same either way.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::Context as _;
+use cargo_util::Sha256;
+use sha1::Digest as _;
+use sha1::Sha1;
+
+use crate::util::errors::CargoResult;
+
+/// What a build leaves in a package's directory, which is not its source:
+/// besides these, any directory holding a `CACHEDIR.TAG` (a target directory).
+const SKIPPED: &[&str] = &[
+    ".git",
+    ".bargo",
+    "buck-out",
+    ".buckconfig",
+    ".bargo.buck",
+    "Bargo.lock",
+];
+
+/// A file's git mode and blob id.
+type Entry = (String, String);
+
+/// The digest of everything under `dir`: see the module docs.
+pub(super) fn identity(dir: &Path) -> CargoResult<String> {
+    let files = match from_git(dir)? {
+        Some(files) => files,
+        None => walk(dir, "")?,
+    };
+    let mut hash = Sha256::new();
+    for (path, (mode, id)) in &files {
+        hash.update(path.as_bytes()).update(b"\0");
+        hash.update(mode.as_bytes()).update(b"\0");
+        hash.update(id.as_bytes()).update(b"\0");
+    }
+    Ok(format!("tree-{}", hash.finish_hex()))
+}
+
+/// Whether `path`, relative to the package, is the build's rather than source.
+fn skipped(dir: &Path, path: &str) -> bool {
+    let mut at = dir.to_path_buf();
+    for part in path.split('/') {
+        if SKIPPED.contains(&part) {
+            return true;
+        }
+        at.push(part);
+        if at.join("CACHEDIR.TAG").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every file under `dir.join(under)`, read: keys are relative to `dir`.
+fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
+    let start = dir.join(under);
+    let mut files = BTreeMap::new();
+    let entries = walkdir::WalkDir::new(&start)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let name_skipped = SKIPPED.iter().any(|name| e.file_name() == *name);
+            let target = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
+            !name_skipped && !target
+        });
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read `{}`", start.display()))?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(dir).expect("walked under `dir`");
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        files.insert(rel, read(entry.path())?);
+    }
+    Ok(files)
+}
+
+/// A file's or symbolic link's git mode and blob id, from what is on disk.
+fn read(path: &Path) -> CargoResult<Entry> {
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to read `{}`", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        let to = std::fs::read_link(path)?;
+        let to = to.to_string_lossy().replace('\\', "/");
+        return Ok(("120000".to_owned(), blob_id(&mut to.as_bytes(), to.len())?));
+    }
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to read `{}`", path.display()))?;
+    let len = usize::try_from(metadata.len()).context("file too large")?;
+    let id = blob_id(&mut std::io::BufReader::new(file), len)
+        .with_context(|| format!("failed to read `{}`", path.display()))?;
+    Ok((mode(&metadata).to_owned(), id))
+}
+
+#[cfg(unix)]
+fn mode(metadata: &std::fs::Metadata) -> &'static str {
+    use std::os::unix::fs::PermissionsExt as _;
+    if metadata.permissions().mode() & 0o111 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
+#[cfg(not(unix))]
+fn mode(_: &std::fs::Metadata) -> &'static str {
+    "100644"
+}
+
+/// git's id for a blob of `len` bytes read from `data`.
+fn blob_id(data: &mut impl std::io::Read, len: usize) -> std::io::Result<String> {
+    let mut sha = Sha1::new();
+    sha.update(format!("blob {len}\0").as_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = data.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    Ok(hex(&sha.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Runs git in `dir`, or `None` if it fails: not a repository, or no git.
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// The files under `dir` with git's ids where git vouches for them, or
+/// `None` where git cannot help: not a repository, or not SHA-1 ids.
+fn from_git(dir: &Path) -> CargoResult<Option<BTreeMap<String, Entry>>> {
+    let Some(about) = git(dir, &["rev-parse", "--show-prefix", "--show-object-format"]) else {
+        return Ok(None);
+    };
+    let about = String::from_utf8_lossy(&about);
+    let mut lines = about.lines();
+    let prefix = lines.next().unwrap_or_default().to_owned();
+    if lines.next() != Some("sha1") {
+        return Ok(None);
+    }
+    let Some(listed) = git(dir, &["ls-files", "--stage", "-z"]) else {
+        return Ok(None);
+    };
+    let Some(status) = git(
+        dir,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=traditional",
+            "--",
+            ".",
+        ],
+    ) else {
+        return Ok(None);
+    };
+    let mut files = parse_ls_files(&listed);
+    for changed in parse_status(&status, &prefix) {
+        match changed.strip_suffix('/') {
+            // Untracked or ignored as a whole; empty for the package itself.
+            Some(under) => {
+                if under.is_empty() || !skipped(dir, under) {
+                    files.extend(walk(dir, under)?);
+                }
+            }
+            None => {
+                files.remove(&changed);
+                let path = dir.join(&changed);
+                if std::fs::symlink_metadata(&path).is_ok() && !skipped(dir, &changed) {
+                    files.insert(changed, read(&path)?);
+                }
+            }
+        }
+    }
+    // Tracked files under what a build leaves behind are not source either.
+    files.retain(|path, _| !skipped(dir, path));
+    Ok(Some(files))
+}
+
+/// `git ls-files --stage -z`: each stage-0 entry's path, mode and id. Gitlinks
+/// (submodules) have no file to stand for and are left out.
+fn parse_ls_files(listed: &[u8]) -> BTreeMap<String, Entry> {
+    let mut files = BTreeMap::new();
+    for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let record = String::from_utf8_lossy(record);
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let mut meta = meta.split(' ');
+        let (Some(mode), Some(id), Some("0")) = (meta.next(), meta.next(), meta.next()) else {
+            continue;
+        };
+        if mode != "160000" {
+            files.insert(path.to_owned(), (mode.to_owned(), id.to_owned()));
+        }
+    }
+    files
+}
+
+/// `git status --porcelain=v2 -z`: the paths, relative to the directory
+/// git ran in, whose contents the index's ids do not give. A directory
+/// untracked or ignored as a whole ends in `/`; `/` alone is the directory
+/// git ran in, when one holding it is.
+fn parse_status(status: &[u8], prefix: &str) -> Vec<String> {
+    let mut changed = Vec::new();
+    let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
+    while let Some(record) = records.next() {
+        let record = String::from_utf8_lossy(record);
+        let path = match record.as_bytes().first() {
+            Some(b'?' | b'!') => record.get(2..),
+            Some(b'1') => {
+                // `1 XY ...`: Y is the work tree against the index.
+                let worktree_differs = record.as_bytes().get(3) != Some(&b'.');
+                worktree_differs
+                    .then(|| record.splitn(9, ' ').nth(8))
+                    .flatten()
+            }
+            Some(b'2') => {
+                // A rename: the original path follows as its own record.
+                records.next();
+                let worktree_differs = record.as_bytes().get(3) != Some(&b'.');
+                worktree_differs
+                    .then(|| record.splitn(10, ' ').nth(9))
+                    .flatten()
+            }
+            Some(b'u') => record.splitn(11, ' ').nth(10),
+            _ => None,
+        };
+        // Paths are relative to the repository's top.
+        let Some(path) = path else {
+            continue;
+        };
+        if let Some(path) = path.strip_prefix(prefix) {
+            changed.push(path.to_owned());
+        } else if path.ends_with('/') && prefix.starts_with(path) {
+            // Untracked or ignored, and the package is inside: all of it.
+            changed.push("/".to_owned());
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::blob_id;
+    use super::from_git;
+    use super::parse_ls_files;
+    use super::parse_status;
+    use super::walk;
+
+    #[test]
+    fn blob_ids_are_git_s() {
+        // `printf 'a\n' | git hash-object --stdin`
+        let id = blob_id(&mut &b"a\n"[..], 2).unwrap();
+        assert_eq!(id, "78981922613b2afb6025042ff6bd878ac1994e85");
+    }
+
+    #[test]
+    fn ls_files_keeps_stage_zero_files() {
+        let listed = b"100644 78981922613b2afb6025042ff6bd878ac1994e85 0\ta.rs\0\
+            160000 1111111111111111111111111111111111111111 0\tsub\0\
+            100644 2222222222222222222222222222222222222222 1\tconflict.rs\0";
+        let files = parse_ls_files(listed);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["a.rs"].1, "78981922613b2afb6025042ff6bd878ac1994e85");
+    }
+
+    #[test]
+    fn status_names_what_the_index_does_not_give() {
+        let z = "0000000000000000000000000000000000000000";
+        let status = format!(
+            "1 A. N... 000000 100644 100644 {z} {z} lib/staged.rs\0\
+             1 .M N... 100644 100644 100644 {z} {z} lib/edited.rs\0\
+             2 R. N... 100644 100644 100644 {z} {z} R100 lib/moved.rs\0lib/old.rs\0\
+             ? lib/new/\0\
+             ! lib/x.log\0\
+             ? elsewhere.rs\0"
+        );
+        let changed = parse_status(status.as_bytes(), "lib/");
+        assert_eq!(changed, ["edited.rs", "new/", "x.log"]);
+    }
+
+    #[test]
+    fn status_of_a_directory_holding_the_package_takes_all_of_it() {
+        // The package is inside an ignored directory of an enclosing repository.
+        let changed = parse_status(b"! target/\0", "target/tmp/lib/");
+        assert_eq!(changed, ["/"]);
+    }
+
+    #[test]
+    fn git_s_ids_and_reading_agree() {
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipping: no `git` on PATH");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("lib");
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(".gitignore", "/target\n*.log\nign/\n");
+        write("src/lib.rs", "pub fn a() {}\n");
+        write("src/staged.rs", "staged\n");
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        write("src/lib.rs", "pub fn edited() {}\n");
+        write("new/untracked.rs", "new\n");
+        write("x.log", "ignored\n");
+        write("ign/inside.rs", "ignored dir\n");
+        write(
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        );
+        write("target/debug/out", "build output\n");
+
+        let from_git = from_git(&dir).unwrap().expect("a git repository");
+        let read = walk(&dir, "").unwrap();
+        assert_eq!(from_git, read);
+        assert!(read.contains_key("x.log") && read.contains_key("ign/inside.rs"));
+        assert!(!read.keys().any(|p| p.starts_with("target")));
+    }
+}
