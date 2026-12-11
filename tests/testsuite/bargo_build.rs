@@ -1394,7 +1394,8 @@ fn doctests_match_the_job_queue_in_awkward_cases() {
     // Edition 2024 merges doctests into groups, each with its own summary.
     let ok = buck
         .iter()
-        .filter(|l| l.starts_with("test src/") && l.ends_with("... ok"));
+        .filter(|l| l.starts_with(&format!("test src{}", std::path::MAIN_SEPARATOR)))
+        .filter(|l| l.ends_with("... ok"));
     assert_eq!(ok.count(), 5, "{buck:#?}");
 }
 
@@ -1703,7 +1704,8 @@ fn buck2_is_the_default_backend() {
 /// A `PATH` with no `buck2` on it, but still `rustc`.
 fn path_without_buck2() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let kept = std::env::split_paths(&path).filter(|dir| !dir.join("buck2").exists());
+    let buck2 = format!("buck2{}", std::env::consts::EXE_SUFFIX);
+    let kept = std::env::split_paths(&path).filter(|dir| !dir.join(&buck2).exists());
     std::env::join_paths(kept).unwrap()
 }
 
