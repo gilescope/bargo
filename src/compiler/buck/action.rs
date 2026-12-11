@@ -144,7 +144,9 @@ pub(super) fn runner() -> Option<&'static Path> {
     reason = "runs before cargo, without a `GlobalContext` to read the environment through"
 )]
 pub fn dispatch() {
-    if let Ok(exe) = std::env::current_exe() {
+    // Resolved: started through the wrapper link, as a program built with
+    // `env!("CARGO")` starts it, the link would otherwise point at itself.
+    if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
         let _ = ACTIONS.set(exe);
     }
     let mut all = std::env::args_os();

@@ -831,6 +831,26 @@ fn export(
     let root = utf8(runner.bcx.ws.root())?;
     let target_dir = runner.bcx.ws.target_dir();
     let target_dir = utf8(target_dir.as_path_unlocked())?;
+    let mut inherited: BTreeSet<PathBuf> = gctx
+        .get_env_os(paths::dylib_path_envvar())
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        // What cargo adds when nothing is inherited: see `Compilation::fill_env`.
+        let home = gctx
+            .get_env_os("HOME")
+            .map(|h| PathBuf::from(h).join("lib"));
+        inherited.extend(
+            home.into_iter()
+                .chain(["/usr/local/lib".into(), "/usr/lib".into()]),
+        );
+    }
+    // `[env]` names: cargo sets each unless the shell already has it, so it
+    // reaches rustc either way, explicitly or inherited.
+    let env_table: BTreeSet<String> = gctx
+        .get::<crate::context::EnvConfig>(["env"])?
+        .into_keys()
+        .collect();
     let mut out_dirs = Vec::new();
     for (name, unit) in units {
         if overridden.contains(name.as_str()) {
@@ -961,8 +981,13 @@ fn export(
                 // Where bargo is installed differs between machines.
                 json!([format!("{}/{WRAPPER}", action::ROOT)])
             } else if key == paths::dylib_path_envvar() {
-                // Build-directory entries would name cargo's layout, which is not built.
-                let kept = std::env::split_paths(value).filter(|p| !p.starts_with(target_dir));
+                // Build-directory entries would name cargo's layout, which is
+                // not built. Inherited entries are the caller's, as a program
+                // calling `cargo run` passes its own on, and on macOS cargo
+                // adds dyld's defaults only when nothing was inherited: cargo
+                // fingerprints none of them, and rustc needs none.
+                let kept = std::env::split_paths(value)
+                    .filter(|p| !p.starts_with(target_dir) && !inherited.contains(p));
                 paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?, true)
             } else {
                 // `OUT_DIR` is read by `include!`, which resolves a relative
@@ -970,6 +995,15 @@ fn export(
                 paths.rewrite(value, true)
             };
             env.insert(key.clone(), value);
+        }
+        // An action inherits nothing, and its key must not depend on which way
+        // an `[env]` value came: a program calling `cargo run` passes it on.
+        for key in &env_table {
+            if !env.contains_key(key)
+                && let Ok(value) = gctx.get_env(key)
+            {
+                env.insert(key.clone(), paths.rewrite(value, true));
+            }
         }
 
         let script_outputs: Vec<Value> = plan_scripts
