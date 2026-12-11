@@ -328,6 +328,11 @@ jobs:
     - name: Fetch smoke test
       run: ci/fetch-smoke-test.sh
 
+    # bargo: whether the Windows cache server lasted the job, and why not.
+    - name: bazbuck-local log
+      if: always() && runner.os == 'Windows'
+      run: cat "$RUNNER_TEMP/bazbuck-local.log" || true
+
   schema:
     runs-on: ubuntu-latest
     needs: bargo # bargo

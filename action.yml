@@ -170,7 +170,7 @@ runs:
         $dir = Join-Path $env:RUNNER_TEMP 'bargo-cache'
         $log = Join-Path $env:RUNNER_TEMP 'bazbuck-local.log'
         New-Item -ItemType Directory -Force $dir | Out-Null
-        Start-Process -FilePath $exe -WindowStyle Hidden -RedirectStandardError $log `
+        $server = Start-Process -PassThru -FilePath $exe -WindowStyle Hidden -RedirectStandardError $log `
           -ArgumentList '--listen', "127.0.0.1:$env:PORT", '--dir', $dir, '--max-size', "$($env:MAX_SIZE)G"
         foreach ($i in 1..50) {
           try { (New-Object Net.Sockets.TcpClient('127.0.0.1', [int]$env:PORT)).Close(); $up = $true; break }
@@ -179,6 +179,13 @@ runs:
         if (-not $up) {
           Get-Content $log -ErrorAction SilentlyContinue
           throw "setup-bargo: bazbuck-local did not start on port $env:PORT"
+        }
+        # It has been seen to stop on its own once started: past its 5 s
+        # graceful shutdown, it must still be running.
+        Start-Sleep -Seconds 7
+        Get-Content $log -ErrorAction SilentlyContinue
+        if ($server.HasExited) {
+          throw "setup-bargo: bazbuck-local stopped after starting, exit code $($server.ExitCode)"
         }
         Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value "BARGO_CACHE_ADDRESS=grpc://127.0.0.1:$env:PORT"
 
