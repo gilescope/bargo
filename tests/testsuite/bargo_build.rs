@@ -106,6 +106,8 @@ fn buck(p: &Project, args: &str) -> cargo_test_support::Execs {
     // A daemon outlives the test and, started while another test thread is
     // spawning, can inherit that test's output pipe and hold it open forever.
     e.env("BARGO_BUCK2_ARGS", "--no-buckd");
+    // buck2's cache statistics, which the cache tests read.
+    e.env("BARGO_SHOW_BUCK2", "1");
     e
 }
 
@@ -145,7 +147,7 @@ fn second_checkout_hits_cache() {
     let b = workspace("b", &answer).build();
     // Only `app` is asked for, so `util` is an intermediate: a whole-workspace
     // build would rightly fetch its library into `target/debug`.
-    buck(&b, "build -vv -p app")
+    buck(&b, "build -v -p app")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("app"))
@@ -231,7 +233,7 @@ fn build_script_hits_cache_in_second_checkout() {
 
     // Compile the script, run it, compile the binary: all three from the cache.
     let b = with_build_script("b").build();
-    buck(&b, "build -vv")
+    buck(&b, "build -v")
         .with_stderr_contains("[..]cached: [..]local: 0)[..]")
         .with_stderr_does_not_contain("[..]local: 1)[..]")
         .with_stderr_does_not_contain("[..]local: 2)[..]")
@@ -380,7 +382,7 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
 
     // The second has one from the start, as a clone of a repository does.
     let b = package("b").file("Bargo.lock", &lock).build();
-    buck(&b, "build -vv")
+    buck(&b, "build -v")
         // Compile the script, run it, compile the binary: all from the cache.
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -735,7 +737,7 @@ fn build_scripts_do_not_split_the_build_into_rounds() {
 
     // One buck2 invocation: what a script prints is applied inside the
     // action that needs it, not by bargo between rounds.
-    let output = buck(&p, "build -vv").run();
+    let output = buck(&p, "build -v").run();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let invocations = stderr.matches("Build ID:").count();
     assert_eq!(invocations, 1, "buck2 ran {invocations} times:\n{stderr}");
@@ -1563,7 +1565,7 @@ fn script_output_naming_its_checkout_is_used_from_another() {
     // names must still lead to this checkout's copy.
     let b = includes_by_absolute_path("b", nonce, "second");
     std::fs::remove_dir_all(a.root()).unwrap();
-    buck(&b, "build -vv")
+    buck(&b, "build -v")
         .with_stderr_contains("[..]Commands: 4 (cached: 2, remote: 0, local: 2)[..]")
         .run();
     b.process(b.bin("runtime"))
@@ -1655,7 +1657,7 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     let b = paths::root().join("b");
     git(&paths::root(), &["clone", "-q", "a", "b"]);
     let b = Project::from_template(&b);
-    buck(&b, "build -vv")
+    buck(&b, "build -v")
         .with_stderr_does_not_contain("[..]Learned build script[..]")
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -1679,11 +1681,12 @@ fn bargo_installed_elsewhere_hits_cache() {
     let b = workspace("b", &answer).build();
     b.process(&bargo)
         .arg("build")
-        .arg("-vv")
+        .arg("-v")
         .arg("-p")
         .arg("app")
         .env("BARGO_BACKEND", "buck")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("app"))
@@ -1695,9 +1698,10 @@ fn bargo_installed_elsewhere_hits_cache() {
 fn buck2_is_the_default_backend() {
     require_buck!();
     let p = workspace("foo", "7").build();
-    p.cargo("build -vv")
+    p.cargo("build -v")
         .env_remove("BARGO_BACKEND")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: [..]")
         .run();
     assert!(p.root().join("target/buck_out/v2").is_dir());
@@ -1786,10 +1790,11 @@ fn cache_off_builds_with_buck2_alone() {
         return;
     }
     let p = workspace("foo", "12").build();
-    p.cargo("build -vv")
+    p.cargo("build -v")
         .env("BARGO_BACKEND", "buck")
         .env("BARGO_CACHE_ADDRESS", "off")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: [..]")
         .run();
     p.process(p.bin("app"))
@@ -2051,6 +2056,8 @@ fn same_as_job_queue(p: &Project, steps: &[Step<'_>]) {
                 Step::Run(args) => {
                     let mut e = buck(p, args);
                     e.env("BARGO_BACKEND", backend);
+                    // Only what cargo would print.
+                    e.env_remove("BARGO_SHOW_BUCK2");
                     let out = e.build_command().output().unwrap();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     transcript.push_str(&format!("$ cargo {args}  [{}]\n", out.status));

@@ -83,6 +83,9 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// project's own files: `BARGO` collided with a `bargo` directory on macOS,
 /// whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
+/// Set to `1` to show buck2's own output: its progress, cache statistics and
+/// errors. Hidden otherwise, so that bargo prints what cargo prints.
+const SHOW_BUCK2_ENV: &str = "BARGO_SHOW_BUCK2";
 /// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
 const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// How build scripts are watched. Unset, the paths a script looks at are
@@ -549,6 +552,12 @@ fn run_buck2(
         std::thread::sleep(Duration::from_millis(100));
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let show = gctx.get_env(SHOW_BUCK2_ENV).is_ok_and(|v| v == "1");
+    if show {
+        gctx.shell().err().write_all(stderr.as_bytes())?;
+    } else {
+        warn_cache_uploads(gctx, &stderr)?;
+    }
     if !output.status.success() {
         let mut denied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for line in stderr.lines() {
@@ -568,14 +577,12 @@ fn run_buck2(
             return Ok(Round::Denied(denied));
         }
         if root.join(action::FAILED).is_dir() {
-            // Units failed: reported as cargo reports them, buck2's own words
-            // under `-vv` only.
-            if gctx.extra_verbose() {
-                gctx.shell().err().write_all(stderr.as_bytes())?;
-            }
+            // Units failed: reported as cargo reports them.
             return Ok(Round::Failed(read_report(&report).unwrap_or_default()));
         }
-        gctx.shell().err().write_all(stderr.as_bytes())?;
+        if !show {
+            gctx.shell().err().write_all(stderr.as_bytes())?;
+        }
         bail!(
             "buck2 failed, and no unit did: its output is above\n\
              note: bargo ran `buck2 {} build ...` in `{}`\n\
@@ -585,10 +592,29 @@ fn run_buck2(
             report::EVENT_LOG,
         );
     }
-    if gctx.extra_verbose() {
-        gctx.shell().err().write_all(stderr.as_bytes())?;
-    }
     Ok(Round::Built(read_report(&report)?))
+}
+
+/// Warns, once, when buck2 could not store results in the cache: the build
+/// still succeeds, so without this a broken cache only shows as slow builds.
+fn warn_cache_uploads(gctx: &GlobalContext, stderr: &str) -> CargoResult<()> {
+    let Some((failed, reason)) = failed_uploads(stderr) else {
+        return Ok(());
+    };
+    let address = gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE);
+    gctx.shell().warn(format!(
+        "{failed} result(s) could not be stored in the cache at {address}: {reason}\n\
+         note: the build is fine, but other checkouts will not reuse these results\n\
+         help: check the cache server's log; set {SHOW_BUCK2_ENV}=1 to see buck2's output"
+    ))
+}
+
+/// How many cache uploads buck2 reports failing, and why the first did.
+fn failed_uploads(stderr: &str) -> Option<(usize, &str)> {
+    let mut failures = stderr.lines().filter(|l| l.contains("Cache upload for"));
+    let first = failures.next()?;
+    let reason = first.split_once(" failed: ").map_or(first, |(_, why)| why);
+    Some((1 + failures.count(), reason))
 }
 
 /// The build's jobserver, for as long as buck2 runs: see [`action::JOBSERVER`].
@@ -1379,6 +1405,22 @@ fn at_path_end(after: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::at_path_end;
+    use super::failed_uploads;
+
+    #[test]
+    fn failed_cache_uploads_are_counted_with_the_first_reason() {
+        let stderr = "[..] Build ID: x\n\
+            2026-12-11T07:23:27Z  WARN buck2_execute::execute::cache_uploader: \
+            Cache upload for `5de7:142` failed: Upload for permission check: rpc status code: 13\n\
+            2026-12-11T07:23:28Z  WARN buck2_execute::execute::cache_uploader: \
+            Cache upload for `9ab1:142` failed: other\n\
+            BUILD SUCCEEDED\n";
+        assert_eq!(
+            failed_uploads(stderr),
+            Some((2, "Upload for permission check: rpc status code: 13"))
+        );
+        assert_eq!(failed_uploads("BUILD SUCCEEDED\n"), None);
+    }
 
     #[test]
     fn a_directory_ends_at_a_separator() {
