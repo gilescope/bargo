@@ -157,12 +157,13 @@ pub(super) struct Built<'a, 'b> {
 }
 
 /// Prints each unit's lines in dependency order, as the job queue would
-/// have, records the digests of what built, and returns the first failure.
+/// have, and records the digests of what built. Returns the units that were
+/// fresh, or the first failure.
 pub(super) fn report(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
     built: &Built<'_, '_>,
-) -> CargoResult<()> {
+) -> CargoResult<BTreeSet<String>> {
     let gctx = runner.bcx.gctx;
     let digests = root.join(DIGESTS);
     let mut known = load_digests(&digests);
@@ -187,6 +188,7 @@ pub(super) fn report(
     let wrapper = &runner.bcx.rustc().workspace_wrapper;
     let mut printed: BTreeSet<PackageId> = BTreeSet::new();
     let mut errors: Vec<anyhow::Error> = Vec::new();
+    let mut fresh = BTreeSet::new();
     for name in order.iter().copied() {
         if blocked.contains(name) {
             continue;
@@ -195,6 +197,9 @@ pub(super) fn report(
         let id = unit.pkg.package_id();
         let failed = built.failed.get(name);
         let dirty = failed.is_some() || changed(name);
+        if !dirty {
+            fresh.insert(name.to_owned());
+        }
         if dirty && printed.insert(id) {
             let verb = if unit.mode.is_check() {
                 "Checking"
@@ -277,7 +282,7 @@ pub(super) fn report(
 
     let mut errors = errors.into_iter();
     let Some(first) = errors.next() else {
-        return Ok(());
+        return Ok(fresh);
     };
     // As the job queue does: later failures as they come, the first one last.
     for error in errors {

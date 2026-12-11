@@ -305,6 +305,8 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
     let recorder = timing::Recorder::start(runner, root)?;
+    // Units that were fresh: up to date before this build.
+    let fresh;
     loop {
         let graph = export(runner, &units, &all, &overridden, &lock)?;
         write_project(runner, root, cache.as_ref(), &graph)?;
@@ -392,7 +394,7 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
         }
-        report::report(
+        fresh = report::report(
             runner,
             root,
             &report::Built {
@@ -411,13 +413,14 @@ fn build(runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         uplift(runner, units[*name], out)?;
     }
     if json {
-        for unit in units.values().filter(|u| !u.mode.is_run_custom_build()) {
+        for (name, unit) in units.iter().filter(|(_, u)| !u.mode.is_run_custom_build()) {
             // As the job queue does: the files that are there, at the paths
             // they were copied to.
             let outputs = runner.outputs(unit)?;
             let there = outputs.iter().filter(|o| o.path.exists());
             let files = there.map(|o| o.hardlink.as_ref().unwrap_or(&o.path).clone());
-            let msg = ArtifactInfo::new(runner, unit)?.message(files.collect(), false);
+            let fresh = fresh.contains(name);
+            let msg = ArtifactInfo::new(runner, unit)?.message(files.collect(), fresh);
             writeln!(gctx.shell().out(), "{msg}")?;
         }
     }
