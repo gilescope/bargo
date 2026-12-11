@@ -687,8 +687,10 @@ fn raw_status(status: std::process::ExitStatus) -> i64 {
 
 #[cfg(windows)]
 fn raw_status(status: std::process::ExitStatus) -> i64 {
-    use std::os::windows::process::ExitStatusExt as _;
-    status.into_raw().into()
+    // Windows has no `into_raw`: the code is the whole status, and its bits
+    // are the `u32` that `ExitStatusExt::from_raw` takes back.
+    let code = status.code().unwrap_or(1);
+    u32::from_ne_bytes(code.to_ne_bytes()).into()
 }
 
 /// Shows the human-readable part of rustc's JSON diagnostics.
