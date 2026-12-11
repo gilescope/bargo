@@ -36,6 +36,7 @@ use crate::compiler::unit::Unit;
 use crate::context::WarningHandling;
 
 use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use crate::workspace::PackageId;
@@ -164,7 +165,7 @@ pub(super) fn report(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
     built: &Built<'_, '_>,
-) -> CargoResult<BTreeSet<String>> {
+) -> CargoResult<Reported> {
     let gctx = runner.bcx.gctx;
     let digests = root.join(DIGESTS);
     let mut known = load_digests(&digests);
@@ -190,6 +191,7 @@ pub(super) fn report(
     let mut printed: BTreeSet<(PackageId, bool)> = BTreeSet::new();
     let mut errors: Vec<anyhow::Error> = Vec::new();
     let mut fresh = BTreeSet::new();
+    let mut unused = Vec::new();
     // What is now in each documentation slot: see `doc_slot`.
     let mut slots = BTreeMap::new();
     for name in order.iter().copied() {
@@ -270,6 +272,9 @@ pub(super) fn report(
             &dedupe,
             warnings,
         )?;
+        if let Some(names) = &seen.unused {
+            unused.push((unit.clone(), names.clone()));
+        }
         let denied = warnings == WarningHandling::Deny && 0 < seen.count.lints;
         if 0 < seen.count.total {
             let message = warning_count_message(unit, &seen.count, wrapper);
@@ -301,7 +306,7 @@ pub(super) fn report(
 
     let mut errors = errors.into_iter();
     let Some(first) = errors.next() else {
-        return Ok(fresh);
+        return Ok(Reported { fresh, unused });
     };
     // As the job queue does: later failures as they come, the first one last.
     for error in errors {
@@ -325,11 +330,24 @@ fn order<'b>(runner: &BuildRunner<'_, '_>, built: &Built<'_, 'b>) -> Vec<&'b str
     };
     let mut waiting: BTreeMap<&'b str, BTreeSet<&'b str>> =
         built.all.iter().map(|name| (*name, deps(name))).collect();
-    let mut dependents: BTreeMap<&'b str, usize> = BTreeMap::new();
-    for deps in waiting.values() {
+    // As cargo's dependency queue: the more units wait on one, transitively,
+    // the sooner it starts.
+    let mut direct: BTreeMap<&'b str, BTreeSet<&'b str>> = BTreeMap::new();
+    for (name, deps) in &waiting {
         for dep in deps {
-            *dependents.entry(dep).or_default() += 1;
+            direct.entry(dep).or_default().insert(name);
         }
+    }
+    let mut dependents: BTreeMap<&'b str, usize> = BTreeMap::new();
+    for name in waiting.keys() {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![*name];
+        while let Some(at) = stack.pop() {
+            if seen.insert(at) {
+                stack.extend(direct.get(at).into_iter().flatten().copied());
+            }
+        }
+        dependents.insert(name, seen.len());
     }
     let mut order = Vec::with_capacity(waiting.len());
     while !waiting.is_empty() {
@@ -382,6 +400,16 @@ struct Seen {
     count: WarningCount,
     errors: usize,
     warnings: usize,
+    /// The dependencies rustc reported the crate does not use.
+    unused: Option<BTreeSet<InternedString>>,
+}
+
+/// What [`report`] learned from the units' output.
+pub(super) struct Reported {
+    /// The units that were up to date before this build.
+    pub(super) fresh: BTreeSet<String>,
+    /// Each unit's unused dependencies, for cargo's `unused_dependencies`.
+    pub(super) unused: Vec<(Unit, BTreeSet<InternedString>)>,
 }
 
 /// Shows a unit's saved rustc output as the job queue shows it live, and
@@ -418,6 +446,7 @@ fn replay(
         count: WarningCount::default(),
         errors: 0,
         warnings: 0,
+        unused: None,
     };
     for line in stderr.lines() {
         if !line.starts_with('{') {
@@ -434,6 +463,11 @@ fn replay(
             shell.err().write_all(b"\n")?;
             continue;
         };
+        if let Some(names) = value.get("unused_extern_names") {
+            // Kept to themselves, as the job queue does.
+            seen.unused = Some(serde_json::from_value(names.clone())?);
+            continue;
+        }
         if let Some(stdout) = value[action::STDOUT_LINE].as_str() {
             writeln!(gctx.shell().out(), "{stdout}")?;
             continue;

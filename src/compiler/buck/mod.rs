@@ -69,11 +69,15 @@ use super::build_runner::UnitHash;
 use super::custom_build;
 use crate::compiler::Compilation;
 use crate::context::GlobalContext;
+use crate::diagnostics::GlobalDiagnosticStats;
+use crate::diagnostics::rules::unused_dependencies;
 use crate::util;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::diagnostic_server;
 use crate::util::diagnostic_server::DiagnosticPrinter;
+use crate::util::errors::AlreadyPrintedError;
 use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use upstream::ArtifactInfo;
@@ -260,6 +264,23 @@ pub(crate) fn compile<'gctx>(
     let built = build(&runner, &fixed);
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
+    let built = built.and_then(|unused| {
+        // As the job queue does, once every unit is built.
+        for (unit, names) in unused {
+            runner
+                .unused_dep_state
+                .record_unused_externs_for_unit(&unit, names);
+        }
+        let mut stats = GlobalDiagnosticStats::new();
+        unused_dependencies::lint_build_results(&runner, &mut stats)?;
+        runner.compilation.lint_warning_count += stats.lint_warning_count();
+        if 0 < stats.error_count() {
+            // Already printed.
+            return Err(AlreadyPrintedError::new(anyhow::format_err!("1 job failed")).into());
+        }
+        finished(&runner);
+        Ok(())
+    });
     if runner.bcx.build_config.emit_json() {
         let success = built.is_ok();
         let msg = machine_message::BuildFinished { success }.to_json_string();
@@ -269,10 +290,11 @@ pub(crate) fn compile<'gctx>(
     runner.finish(false)
 }
 
+/// Returns each unit's unused dependencies.
 fn build(
     runner: &BuildRunner<'_, '_>,
     fixed: &Receiver<diagnostic_server::Message>,
-) -> CargoResult<()> {
+) -> CargoResult<Vec<(Unit, BTreeSet<InternedString>)>> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
     let project = project_dir(runner);
@@ -337,7 +359,7 @@ fn build(
     let mut rerun = BTreeSet::new();
     let recorder = timing::Recorder::start(runner, project)?;
     // Units that were fresh: up to date before this build.
-    let fresh;
+    let reported;
     loop {
         let graph = export(runner, &units, &all, &overridden, &lock, &docs)?;
         write_project(runner, project, cache.as_ref(), &graph)?;
@@ -442,7 +464,7 @@ fn build(
             };
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
-        fresh = report::report(
+        reported = report::report(
             runner,
             project,
             &report::Built {
@@ -467,7 +489,7 @@ fn build(
             let outputs = runner.outputs(unit)?;
             let there = outputs.iter().filter(|o| o.path.exists());
             let files = there.map(|o| o.hardlink.as_ref().unwrap_or(&o.path).clone());
-            let fresh = fresh.contains(name);
+            let fresh = reported.fresh.contains(name);
             let msg = ArtifactInfo::new(runner, unit)?.message(files.collect(), fresh);
             writeln!(gctx.shell().out(), "{msg}")?;
         }
@@ -476,8 +498,7 @@ fn build(
         recorder.finish(runner, &units)?;
     }
     print_fixes(runner, fixed)?;
-    finished(runner);
-    Ok(())
+    Ok(reported.unused)
 }
 
 /// Prints what `cargo fix`'s proxies reported, as the job queue does.
@@ -1798,8 +1819,13 @@ fn finished(runner: &BuildRunner<'_, '_>) {
         TomlDebugInfo::None => "",
     };
     let elapsed = util::elapsed(runner.bcx.gctx.invocation_instant().elapsed());
+    // Linked to the docs where the terminal supports it, as the job queue does.
+    let link =
+        runner.bcx.gctx.shell().err_hyperlink(
+            "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
+        );
     let message = format!(
-        "`{}` profile [{opt}{debuginfo}] target(s) in {elapsed}",
+        "{link}`{}` profile [{opt}{debuginfo}]{link:#} target(s) in {elapsed}",
         runner.bcx.build_config.requested_profile
     );
     // It doesn't really matter if this fails.
