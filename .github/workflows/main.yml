@@ -186,6 +186,7 @@ jobs:
       MATRIX_RUST: ${{ matrix.rust }}
       MATRIX_OTHER: ${{ matrix.other }}
     strategy:
+      fail-fast: false # bargo: see every leg while the backend is brought up
       matrix:
         include:
         - name: Linux x86_64 stable

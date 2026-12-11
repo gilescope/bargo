@@ -512,7 +512,10 @@ fn run_buck2(
     // The Linux file watcher fails the next build when a symbolic link loop
     // turns up under the project, ignored parts included (cargo's testsuite
     // makes one in `target/`), and is fine again after.
-    let looped = "symbolic link loop about";
+    let looped = [
+        "symbolic link loop about",
+        "Too many levels of symbolic links",
+    ];
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
     let output = loop {
@@ -521,7 +524,7 @@ fn run_buck2(
             .context("failed to run `buck2`; is it installed and on PATH?")?;
         tries += 1;
         let text = String::from_utf8_lossy(&output.stderr);
-        let watcher = tries == 1 && text.contains(looped);
+        let watcher = tries == 1 && looped.iter().any(|l| text.contains(l));
         if tries == 50 || !(text.contains(stale) || watcher) {
             break output;
         }
