@@ -529,7 +529,18 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         // The script saw absolute paths; what is saved must not name the checkout.
         let stdout = replace(&output.stdout, root.as_bytes(), ROOT.as_bytes());
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
-        std::io::stderr().write_all(&output.stderr)?;
+        let mut err = std::io::stderr().lock();
+        if output.status.success() {
+            err.write_all(&output.stderr)?;
+        } else {
+            // buck2 keeps no output of a failed action, and the reason is
+            // often on stdout: cc-rs reports a compiler's errors there.
+            // Shown as cargo shows a failed script's output.
+            err.write_all(b"--- stdout\n")?;
+            err.write_all(&output.stdout)?;
+            err.write_all(b"\n--- stderr\n")?;
+            err.write_all(&output.stderr)?;
+        }
     } else {
         show_diagnostics(&output.stderr)?;
         let failed = Path::new(root).join(FAILED);
