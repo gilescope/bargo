@@ -22,6 +22,7 @@ use serde_json::Value;
 use super::META;
 use super::Outputs;
 use super::action;
+use crate::compiler::CompileKind;
 use crate::compiler::MessageFormat;
 use crate::compiler::build_runner::BuildRunner;
 use crate::compiler::custom_build::CARGO_ERROR_SYNTAX;
@@ -189,6 +190,8 @@ pub(super) fn report(
     let mut printed: BTreeSet<(PackageId, bool)> = BTreeSet::new();
     let mut errors: Vec<anyhow::Error> = Vec::new();
     let mut fresh = BTreeSet::new();
+    // What is now in each documentation slot: see `doc_slot`.
+    let mut slots = BTreeMap::new();
     for name in order.iter().copied() {
         if blocked.contains(name) {
             continue;
@@ -196,7 +199,17 @@ pub(super) fn report(
         let unit = built.units[name];
         let id = unit.pkg.package_id();
         let failed = built.failed.get(name);
-        let dirty = failed.is_some() || changed(name);
+        // Every crate's documentation shares one directory, as with the job
+        // queue: what another build put in this crate's place makes it dirty.
+        let slot = unit.mode.is_doc().then(|| doc_slot(unit));
+        let current = built.ran.get(name).or(known.get(name)).cloned();
+        let displaced = slot
+            .as_ref()
+            .is_some_and(|s| known.get(s) != current.as_ref());
+        let dirty = failed.is_some() || changed(name) || displaced;
+        if let (Some(slot), Some(current)) = (slot, current.filter(|_| failed.is_none())) {
+            slots.insert(slot, current);
+        }
         if !dirty {
             fresh.insert(name.to_owned());
         }
@@ -283,6 +296,7 @@ pub(super) fn report(
             known.insert(action.clone(), digest.clone());
         }
     }
+    known.extend(slots);
     save_digests(&digests, &known)?;
 
     let mut errors = errors.into_iter();
@@ -505,6 +519,11 @@ fn compile_error(
         None,
     );
     let process = anyhow::Error::new(process);
+    if unit.mode.is_doc() {
+        // The job queue's rustdoc words it so, whatever rustdoc printed.
+        let process = super::super::verbose_if_simple_exit_code(process);
+        return process.context(format!("could not document `{}`", unit.pkg.name()));
+    }
     let process = if seen.errors == 0 {
         // As the job queue: an error without diagnostics is shown in full.
         process
@@ -595,6 +614,16 @@ fn print_log_messages(
         }
     }
     Ok(())
+}
+
+/// The key, among the digests, of what a documentation unit's crate last had
+/// in its kind's shared documentation directory.
+fn doc_slot(unit: &Unit) -> String {
+    let kind = match &unit.kind {
+        CompileKind::Host => "host".to_owned(),
+        CompileKind::Target(t) => t.short_name().to_owned(),
+    };
+    format!("doc:{kind}:{}", unit.target.crate_name())
 }
 
 fn load_digests(path: &Path) -> BTreeMap<String, String> {
