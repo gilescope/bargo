@@ -416,6 +416,10 @@ jobs:
         cd target
         curl -sSLO https://raw.githubusercontent.com/rust-lang/rust/master/src/tools/linkchecker/linkcheck.sh
         sh linkcheck.sh --all --path ../doc/book cargo
+      env:
+        # It fetches the checker through GitHub's API, which rate-limits
+        # anonymous runners into error pages that then fail to parse.
+        GITHUB_TOKEN: ${{ github.token }}
 
   msrv:
     runs-on: ubuntu-latest
