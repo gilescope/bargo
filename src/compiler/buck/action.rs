@@ -492,7 +492,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let (path, _) = read
                     .rsplit_once('=')
                     .context("--read needs PATH=IDENTITY")?;
-                reads.push(expand(path));
+                // `../` reaches above the workspace: as the witness reports it.
+                let path = paths::normalize_path(Path::new(&expand(path)));
+                reads.push(path.to_string_lossy().into_owned());
             }
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;

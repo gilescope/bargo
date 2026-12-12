@@ -619,9 +619,10 @@ fn reads_outside(outside: &std::path::Path) -> Project {
         .build()
 }
 
-/// Where paths outside a workspace that build scripts look at are recorded.
-fn observed_file() -> std::path::PathBuf {
-    paths::home().join(".cargo/bargo-observed.toml")
+/// Where this machine's paths that a checkout's build scripts look at are
+/// recorded: with the checkout, never shared with others.
+fn observed_file(p: &Project) -> std::path::PathBuf {
+    p.root().join("target/bargo/.bargo/observed.toml")
 }
 
 /// Why the sealing tests cannot run here, if they cannot.
@@ -827,6 +828,87 @@ fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
     assert!(text.contains("shared.txt"), "not shared: {text:?}");
 }
 
+/// cargo and rustup look for configuration in every directory above the
+/// workspace. Those reads are recorded relative to it, so a project elsewhere
+/// with packages of the same names never has them in its key.
+#[cargo_test]
+fn reads_above_the_workspace_are_recorded_relative_to_it() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let looks_up = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("up", "0.1.0"))
+            .file(
+                "build.rs",
+                r#"
+                    fn main() {
+                        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                        let found = std::fs::File::open(dir.join("../.cargo/config.toml")).is_ok();
+                        println!("cargo::rustc-env=FOUND={found}");
+                    }
+                "#,
+            )
+            .file("src/main.rs", r#"fn main() { println!("{}", env!("FOUND")); }"#)
+            .build()
+    };
+    let one = looks_up("one/ws");
+    buck(&one, "build")
+        .with_stderr_contains("[..]Learned build script of `up` reads `../.cargo/config.toml`[..]")
+        .run();
+    let lock = std::fs::read_to_string(one.root().join("Bargo.lock")).unwrap();
+    assert!(lock.contains("\"../.cargo/config.toml\""), "{lock}");
+
+    let two = looks_up("two/ws");
+    buck(&two, "build -v")
+        .with_stderr_does_not_contain("[..]/one/[..]")
+        .run();
+    two.process(two.bin("up")).with_stdout_data("false\n").run();
+}
+
+/// A path one checkout's script looks at is that checkout's: another's key
+/// does not change when it is learned.
+#[cargo_test]
+fn a_path_learned_in_one_checkout_does_not_change_another_s_key() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let reads = |name: &str, outside: &std::path::Path| {
+        std::fs::write(outside, format!("{name}-{}\n", nonce() % 1_000_000)).unwrap();
+        project()
+            .at(name)
+            .file("Cargo.toml", &basic_manifest("reads", "0.1.0"))
+            .file("which.txt", outside.to_str().unwrap())
+            .file(
+                "build.rs",
+                r#"
+                    fn main() {
+                        let which = std::fs::read_to_string("which.txt").unwrap();
+                        let text = std::fs::read_to_string(which.trim()).unwrap();
+                        println!("cargo::rustc-env=READ={}", text.trim());
+                    }
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("READ")); }"#,
+            )
+            .build()
+    };
+    let a = reads("a", &paths::root().join("outside-a.txt"));
+    buck(&a, "build").run();
+    let b = reads("b", &paths::root().join("outside-b.txt"));
+    buck(&b, "build").run();
+
+    // Unchanged: as it was before `b` learned its path.
+    buck(&a, "build -v")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+}
+
 /// A script running cargo, as Substrate's `wasm-builder` does, looks for
 /// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
 /// project directory among them. Learned, that path must then be allowed.
@@ -901,7 +983,7 @@ fn bargo_itself_is_not_learned_as_a_script_s_read() {
     let exe = crate::utils::cargo_exe();
     let dir = exe.parent().unwrap();
     let bargo = [exe.clone(), dir.to_path_buf(), dir.join("Info.plist")];
-    let recorded = std::fs::read_to_string(observed_file()).unwrap_or_default()
+    let recorded = std::fs::read_to_string(observed_file(&p)).unwrap_or_default()
         + &std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
     let recorded: Vec<_> = bargo
         .iter()
@@ -927,7 +1009,7 @@ fn build_script_read_outside_the_workspace_is_learned() {
         .run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
     // A path outside the workspace is this machine's, not the project's.
-    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    let observed = std::fs::read_to_string(observed_file(&p)).unwrap();
     assert!(
         observed.contains("outside.txt"),
         "the path is not recorded:\n{observed}"
@@ -1064,7 +1146,7 @@ fn check_for_a_missing_file_is_recorded_and_keyed() {
     // would be served from the cache after the file had appeared.
     buck(&p, "build").run();
     p.process(p.bin("peeks")).with_stdout_data("false\n").run();
-    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    let observed = std::fs::read_to_string(observed_file(&p)).unwrap();
     assert!(
         observed.contains("maybe.txt"),
         "the path that was looked for is not recorded:\n{observed}"

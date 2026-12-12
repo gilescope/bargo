@@ -554,6 +554,30 @@ fn print_fixes(
     Ok(())
 }
 
+/// What cargo and rustup look for in each directory above where they run.
+const UPWARD: &[&str] = &[
+    ".cargo",
+    ".cargo/config",
+    ".cargo/config.toml",
+    "Cargo.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
+
+/// `path` as `../`s from `ws` when it is one of the [`UPWARD`] lookups in a
+/// directory above it: what is there depends on where the checkout is, not
+/// on the machine, and absolute it would be in the key of a project elsewhere
+/// with packages of the same names.
+fn upward(ws: &Path, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    ws.ancestors().skip(1).enumerate().find_map(|(up, dir)| {
+        let rest = path.strip_prefix(dir).ok()?.to_str()?;
+        UPWARD
+            .contains(&rest)
+            .then(|| format!("{}{rest}", "../".repeat(up + 1)))
+    })
+}
+
 /// Records the paths build scripts looked at that were not listed for them.
 fn learn_reads(
     gctx: &GlobalContext,
@@ -692,11 +716,12 @@ fn run_buck2(
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
                 // In the workspace: recorded relative to its root.
                 let inside = path.strip_prefix(action::ROOT);
-                let path = inside.map_or(path, |p| p.trim_start_matches('/'));
-                denied
-                    .entry(unit.to_owned())
-                    .or_default()
-                    .insert(path.to_owned());
+                let inside = inside.map(|p| p.trim_start_matches('/').to_owned());
+                let ws = runner.bcx.ws.root();
+                let path = inside
+                    .or_else(|| upward(ws, path))
+                    .unwrap_or(path.to_owned());
+                denied.entry(unit.to_owned()).or_default().insert(path);
             }
         }
         if !denied.is_empty() {
