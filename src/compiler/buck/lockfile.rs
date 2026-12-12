@@ -112,6 +112,15 @@ struct Package {
     /// for. Relative ones are relative to the workspace root.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     read: BTreeSet<String>,
+    /// The workspace's files outside the package that its crates read
+    /// (`include_str!`), relative to the workspace root. Apart from `read`,
+    /// so that neither keys the other's units.
+    #[serde(
+        default,
+        rename = "compile-read",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    compile_read: BTreeSet<String>,
 }
 
 impl BargoLock {
@@ -168,6 +177,7 @@ impl BargoLock {
                 let package = entry(&mut self.current, id);
                 package.env = learned.env.clone();
                 package.read = relative;
+                package.compile_read = learned.compile_read.clone();
             }
             if !self.machine_existed && !self.machine.packages.iter().any(|p| p.is(id)) {
                 entry(&mut self.machine, id).read = absolute;
@@ -221,6 +231,27 @@ impl BargoLock {
             new.push(path);
         }
         new
+    }
+
+    /// Files outside the package recorded for `id`'s crates.
+    pub(super) fn compile_reads(&self, id: PackageId) -> impl Iterator<Item = &str> {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found
+            .into_iter()
+            .flat_map(|p| p.compile_read.iter().map(String::as_str))
+    }
+
+    /// Records `paths` for `id`'s crates and returns the ones that are new.
+    pub(super) fn learn_compile_reads(
+        &mut self,
+        id: PackageId,
+        paths: BTreeSet<String>,
+    ) -> Vec<String> {
+        let known = &mut entry(&mut self.current, id).compile_read;
+        paths
+            .into_iter()
+            .filter(|p| known.insert(p.clone()))
+            .collect()
     }
 
     /// The flag (`--locked` or `--frozen`) that forbids changing the file, if
@@ -308,9 +339,13 @@ impl BargoLock {
                 version: package.version.clone(),
                 env: BTreeSet::new(),
                 read: BTreeSet::new(),
+                compile_read: BTreeSet::new(),
             });
             whole.env.extend(package.env.iter().cloned());
             whole.read.extend(package.read.iter().cloned());
+            whole
+                .compile_read
+                .extend(package.compile_read.iter().cloned());
         }
         if changed.is_empty() {
             return Ok(());
@@ -400,6 +435,7 @@ fn entry(contents: &mut Contents, id: PackageId) -> &mut Package {
             version: id.version().to_string(),
             env: BTreeSet::new(),
             read: BTreeSet::new(),
+            compile_read: BTreeSet::new(),
         });
         packages.len() - 1
     });

@@ -9,6 +9,7 @@
 //! buck2 runs the wrapper in its project, in the target directory; the tool
 //! runs in the workspace, as under cargo.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::Path;
@@ -415,6 +416,45 @@ fn end_with_parent() {
     });
 }
 
+/// The workspace's files outside `package` that rustc read (`include_str!`,
+/// `#[path]`), by its dep-info in `out`, and that `reads` does not list. Paths
+/// in the dep-info are relative to `cwd`, where rustc ran. bargo's project is
+/// left out: what is there are dependencies' outputs, keyed as such.
+fn outside_package(
+    out: &Path,
+    cwd: &Path,
+    roots: &Roots,
+    package: &Path,
+    reads: &[String],
+) -> CargoResult<Vec<String>> {
+    let workspace = Path::new(&roots.workspace);
+    let project = Path::new(&roots.project);
+    let mut found = BTreeSet::new();
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        // `target: dep dep...`, a space in a path escaped as `\ `.
+        let Some((_, deps)) = text.lines().next().and_then(|line| line.split_once(": ")) else {
+            continue;
+        };
+        let deps = deps.replace("\\ ", "\0");
+        for dep in deps.split(' ').filter(|d| !d.is_empty()) {
+            let dep = paths::normalize_path(&cwd.join(dep.replace('\0', " ")));
+            let inside = dep.starts_with(workspace) && !dep.starts_with(project);
+            if inside && !dep.starts_with(package) {
+                found.insert(dep.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.retain(|path| !reads.contains(path));
+    Ok(found.into_iter().collect())
+}
+
 /// Deletes the object files rustc leaves beside a library on macOS
 /// (`-C split-debuginfo=unpacked`). The rlib holds the same objects, which
 /// is what a binary's debug map names; an executable brings a `.dSYM`.
@@ -472,6 +512,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut pages = None;
     let mut linked = Vec::new();
     let mut objects_dropped = false;
+    let mut package = None;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -514,6 +555,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--pages") => pages = args.next(),
             Some("--linked") => linked.extend(args.next()),
             Some("--drop-objects") => objects_dropped = true,
+            Some("--package") => package = args.next().map(|dir| expand(dir)),
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
@@ -743,6 +785,23 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             for path in unlisted {
                 let path = roots.unroot_str(path);
                 writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
+            }
+            return Ok(1);
+        }
+    }
+    if let (Some(unit), Some(package)) = (&unit, package.filter(|_| output.status.success())) {
+        let at = Path::new(cwd.as_deref().unwrap_or(root));
+        let unlisted = outside_package(&out, at, &roots, Path::new(&package), &reads)?;
+        if !unlisted.is_empty() {
+            // As a script's: not kept, the command not naming them.
+            let mut err = std::io::stderr().lock();
+            for path in unlisted {
+                writeln!(
+                    err,
+                    "{}\t{unit}\t{}",
+                    seal::UNLISTED,
+                    roots.unroot_str(&path)
+                )?;
             }
             return Ok(1);
         }

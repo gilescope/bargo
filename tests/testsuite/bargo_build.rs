@@ -909,6 +909,45 @@ fn a_path_learned_in_one_checkout_does_not_change_another_s_key() {
         .run();
 }
 
+/// A crate may read files outside its package (`include_str!`), which its
+/// key does not cover: learned from rustc's dep-info, they are keyed, so that
+/// another checkout with other contents there does not get this one's build.
+#[cargo_test]
+fn a_file_a_crate_includes_from_outside_its_package_is_keyed() {
+    require_buck!();
+    let includes = |name: &str, text: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n")
+            .file("shared.txt", text)
+            .file("member/Cargo.toml", &basic_manifest("member", "0.1.0"))
+            .file(
+                "member/src/main.rs",
+                r#"fn main() { print!("{}", include_str!("../../shared.txt")); }"#,
+            )
+            .build()
+    };
+    let a_text = format!("a-{}\n", nonce() % 1_000_000);
+    let a = includes("a", &a_text);
+    buck(&a, "build")
+        .with_stderr_contains("[..]Learned `member` reads `shared.txt`[..]")
+        .run();
+    a.process(a.bin("member")).with_stdout_data(a_text).run();
+
+    let b_text = format!("b-{}\n", nonce() % 1_000_000);
+    let b = includes("b", &b_text);
+    buck(&b, "build").run();
+    b.process(b.bin("member"))
+        .with_stdout_data(b_text.clone())
+        .run();
+
+    // And in the same checkout, when the file changes.
+    let changed = format!("changed-{}\n", nonce() % 1_000_000);
+    b.change_file("shared.txt", &changed);
+    buck(&b, "build").run();
+    b.process(b.bin("member")).with_stdout_data(changed).run();
+}
+
 /// A script running cargo, as Substrate's `wasm-builder` does, looks for
 /// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
 /// project directory among them. Learned, that path must then be allowed.

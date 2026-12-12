@@ -596,8 +596,16 @@ fn learn_reads(
             .get(&name)
             .with_context(|| format!("paths reported for unknown unit `{name}`"))?;
         let id = unit.pkg.package_id();
-        for path in lock.learn_reads(id, paths) {
-            let reads = format!("build script of `{}` reads `{path}`", id.name());
+        let script = unit.mode.is_run_custom_build();
+        let new = match script {
+            true => lock.learn_reads(id, paths),
+            false => lock.learn_compile_reads(id, paths),
+        };
+        for path in new {
+            let reads = match script {
+                true => format!("build script of `{}` reads `{path}`", id.name()),
+                false => format!("`{}` reads `{path}`", id.name()),
+            };
             // Only what `Bargo.lock` would hold: another machine has other
             // paths, and the flag is not about those.
             if let Some(flag) = lock
@@ -1292,6 +1300,26 @@ fn export(
             };
             reads.push(format!("{path}={at}"));
         }
+        // A crate of the workspace: what it reads outside its package.
+        let ws_root = runner.bcx.ws.root();
+        let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
+        let package_dir =
+            package_dir.filter(|_| !script && !doc && unit.pkg.package_id().source_id().is_path());
+        if package_dir.is_some() {
+            for path in lock.compile_reads(unit.pkg.package_id()) {
+                let at = identity(&ws_root.join(path))?;
+                reads.push(format!("{}/{path}={at}", action::ROOT));
+            }
+        }
+        let package_dir = package_dir
+            .map(|dir| {
+                utf8(dir).map(|dir| {
+                    format!("{}/{dir}", action::ROOT)
+                        .trim_end_matches('/')
+                        .to_owned()
+                })
+            })
+            .transpose()?;
         let full = json!({
             "name": name,
             "seal": sealed.then_some(name),
@@ -1308,6 +1336,7 @@ fn export(
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
             "drop_objects": objects_dropped,
+            "package": package_dir,
             "seed": seed,
             "linked": docs.linked.get(*name),
         });
