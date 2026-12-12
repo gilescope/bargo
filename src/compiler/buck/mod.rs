@@ -332,7 +332,8 @@ fn build(
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
-    let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root), project)?;
+    let repo = git_repo(root);
+    let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root), repo.as_deref(), project)?;
     lock.seed(units.values().map(|unit| unit.pkg.package_id()));
 
     // Scripts replaced by a `links` override never run: their output is already known.
@@ -863,6 +864,27 @@ fn git_head(root: &Path) -> String {
         }
     })
     .clone()
+}
+
+/// The repository checked out, by its first commit: what its clones share
+/// and another project does not. `None` outside git, or in a shallow clone,
+/// whose oldest commit is wherever the clone stopped.
+fn git_repo(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    if git(&["rev-parse", "--is-shallow-repository"])? != "false" {
+        return None;
+    }
+    let roots = git(&["rev-list", "--max-parents=0", "HEAD"])?;
+    roots.lines().min().map(|first| format!("commit-{first}"))
 }
 
 fn buck2_version() -> String {

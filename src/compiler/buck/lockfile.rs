@@ -64,6 +64,8 @@ pub(super) struct BargoLock {
     seed: Learned,
     /// The commit checked out, as `git_head` names it.
     commit: String,
+    /// The repository, as `git_repo` names it: `None` shares nothing.
+    repo: Option<String>,
     /// Names the commit whose reads this checkout last put in
     /// [`LEARNED_FILE`], so that it does so once, not on every build.
     shared_marker: PathBuf,
@@ -80,6 +82,9 @@ struct Learned {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LearnedEntry {
+    /// The repository's first commit: only its own checkouts start from it.
+    #[serde(default)]
+    repo: Option<String>,
     commit: String,
     #[serde(flatten)]
     package: Package,
@@ -126,7 +131,12 @@ struct Package {
 impl BargoLock {
     /// Reads `Bargo.lock` from beside `Cargo.lock`; a missing file is empty.
     /// `project` is bargo's directory for the checkout's buck2 project.
-    pub(super) fn load(ws: &Workspace<'_>, commit: &str, project: &Path) -> CargoResult<Self> {
+    pub(super) fn load(
+        ws: &Workspace<'_>,
+        commit: &str,
+        repo: Option<&str>,
+        project: &Path,
+    ) -> CargoResult<Self> {
         let path = ws.lock_root().as_path_unlocked().join(FILE_NAME);
         let existed = path.exists();
         let loaded = read(&path)?;
@@ -137,7 +147,7 @@ impl BargoLock {
         let machine = read(&machine_path)?;
         // A file another version of bargo wrote that does not parse only
         // costs a script run: it is never a reason to fail.
-        let seed = match existed && machine_existed {
+        let seed = match (existed && machine_existed) || repo.is_none() {
             true => Learned::default(),
             false => read_learned(&home.as_path_unlocked().join(LEARNED_FILE)),
         };
@@ -152,18 +162,21 @@ impl BargoLock {
             machine_existed,
             seed,
             commit: commit.to_owned(),
+            repo: repo.map(str::to_owned),
             shared_marker: project.join(".bargo/learned-commit"),
         })
     }
 
-    /// Starts each of `ids` from what another checkout learned of it, where
-    /// this one has no `Bargo.lock` or no [`OBSERVED`]: at this commit if any
-    /// did, as its siblings are keyed, else the latest. A path it names that
+    /// Starts each of `ids` from what another checkout of this repository
+    /// learned of it, where this one has no `Bargo.lock` or no [`OBSERVED`]:
+    /// at this commit if any did, as its siblings are keyed, else the latest. A path it names that
     /// the script does not read costs at most a cache miss; one it misses is
     /// learned.
     pub(super) fn seed(&mut self, ids: impl IntoIterator<Item = PackageId>) {
         for id in ids {
-            let mut of_id = self.seed.entries.iter().filter(|e| e.package.is(id));
+            let entries = self.seed.entries.iter();
+            let ours = entries.filter(|e| e.repo.is_some() && e.repo == self.repo);
+            let mut of_id = ours.filter(|e| e.package.is(id));
             let here = of_id.clone().find(|e| e.commit == self.commit);
             let Some(learned) = here.or_else(|| of_id.next_back()).map(|e| &e.package) else {
                 continue;
@@ -323,6 +336,10 @@ impl BargoLock {
     /// replacing what was there: a union would only grow.
     /// `all`: every package, not only those whose entry changed.
     fn save_learned(&self, gctx: &GlobalContext, all: bool) -> CargoResult<()> {
+        // Outside a repository no checkout could tell it was this one's.
+        let Some(repo) = &self.repo else {
+            return Ok(());
+        };
         // Each package's whole record: the workspace's paths and this machine's.
         let names = self.current.packages.iter().chain(&self.machine.packages);
         let mut changed: BTreeMap<(&str, &str), Package> = BTreeMap::new();
@@ -358,17 +375,21 @@ impl BargoLock {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut merged: Learned = toml::from_str(&text).unwrap_or_default();
+        // Written before entries named their repository: nothing starts from them.
+        merged.entries.retain(|e| e.repo.is_some());
         for package in changed.values() {
             let entries = &mut merged.entries;
-            entries.retain(|e| !(e.package.same(package) && e.commit == self.commit));
+            let ours = |e: &LearnedEntry| e.package.same(package) && e.repo.as_ref() == Some(repo);
+            entries.retain(|e| !(ours(e) && e.commit == self.commit));
             entries.push(LearnedEntry {
+                repo: Some(repo.clone()),
                 commit: self.commit.clone(),
                 package: package.clone(),
             });
-            let kept = entries.iter().filter(|e| e.package.same(package)).count();
+            let kept = entries.iter().filter(|e| ours(e)).count();
             let mut excess = kept.saturating_sub(LEARNED_PER_PACKAGE);
             entries.retain(|e| {
-                let drop = excess > 0 && e.package.same(package);
+                let drop = excess > 0 && ours(e);
                 excess -= usize::from(drop);
                 !drop
             });

@@ -711,16 +711,79 @@ fn a_new_checkout_starts_from_what_another_learned() {
             .build()
     };
     let a = checkout("a");
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
     buck(&a, "build")
         .with_stderr_contains("[..]Learned build script of `peeks` reads `shared.txt`[..]")
         .run();
 
-    let b = checkout("b");
+    let b = git_clone(&a, "b");
     buck(&b, "build -v")
         .with_stderr_does_not_contain("[..]Learned build script of `peeks` reads `shared.txt`[..]")
         .with_stderr_contains("[..]remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("peeks")).with_stdout_data(shared).run();
+}
+
+/// A clone of `from`'s repository, as another checkout of it.
+fn git_clone(from: &Project, name: &str) -> Project {
+    let p = project().at(name).no_manifest().build();
+    let status = std::process::Command::new("git")
+        .args(["clone", "-q"])
+        .arg(from.root())
+        .arg(p.root())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    p
+}
+
+/// Only a checkout of the same repository starts from what another learned:
+/// another project's packages of the same names read its own files, which
+/// would be written into this one's `Bargo.lock`. Outside git there is no
+/// telling projects apart, so nothing is shared.
+#[cargo_test]
+fn another_repository_s_reads_do_not_start_a_checkout() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let peeks = |at: &str, build: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+            .file("shared.txt", at)
+            .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+            .file("peeks/build.rs", build)
+            .file("peeks/src/main.rs", "fn main() {}")
+            .build()
+    };
+    let reads = r#"
+        fn main() {
+            let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+            std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+        }
+    "#;
+    let a = peeks("a", reads);
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+
+    let b = peeks("b", "fn main() {}");
+    let repo = git::init(&b.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let c = peeks("c", "fn main() {}");
+    for p in [&b, &c] {
+        buck(p, "build").run();
+        let lock = std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
+        assert!(
+            !lock.contains("shared.txt"),
+            "another project's read: {lock}"
+        );
+    }
 }
 
 /// What a script reads changes from commit to commit: a new checkout starts
@@ -756,17 +819,7 @@ fn a_new_checkout_starts_from_what_was_learned_at_its_commit() {
     let repo = git::init(&a.root());
     git::add(&repo);
     git::commit(&repo);
-    let clone = |name: &str| {
-        let p = project().at(name).no_manifest().build();
-        let status = std::process::Command::new("git")
-            .args(["clone", "-q"])
-            .arg(a.root())
-            .arg(p.root())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        p
-    };
+    let clone = |name: &str| git_clone(&a, name);
     buck(&a, "build").run();
 
     // Another commit, whose script reads another file: learned last.
