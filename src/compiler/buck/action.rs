@@ -451,7 +451,8 @@ fn outside_package(
             }
         }
     }
-    found.retain(|path| !reads.contains(path));
+    // As paths: on Windows a listed read is spelled with `/`, rustc's with `\`.
+    found.retain(|path| !reads.iter().any(|read| Path::new(read) == Path::new(path)));
     Ok(found.into_iter().collect())
 }
 

@@ -725,7 +725,11 @@ fn run_buck2(
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
                 // In the workspace: recorded relative to its root.
                 let inside = path.strip_prefix(action::ROOT);
-                let inside = inside.map(|p| p.trim_start_matches('/').to_owned());
+                // `Bargo.lock` separates with `/` on every system.
+                let inside = inside.map(|p| match cfg!(windows) {
+                    true => p.trim_start_matches(['/', '\\']).replace('\\', "/"),
+                    false => p.trim_start_matches('/').to_owned(),
+                });
                 let ws = runner.bcx.ws.root();
                 let path = inside
                     .or_else(|| upward(ws, path))
