@@ -6,7 +6,11 @@
 
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -17,6 +21,8 @@ use cargo_test_support::ProjectBuilder;
 use cargo_test_support::basic_manifest;
 use cargo_test_support::paths;
 use cargo_test_support::project;
+#[cfg(unix)]
+use cargo_util::Sha256;
 
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 
@@ -160,6 +166,196 @@ fn second_checkout_hits_cache() {
     assert!(
         fetched.is_empty(),
         "intermediate outputs were downloaded: {fetched:?}"
+    );
+}
+
+/// On macOS a binary's debug info is left in the object files it was linked
+/// from, which it names by path. One from the cache must not name the
+/// checkout that linked it: it brings a `.dSYM` of its own, and names its
+/// objects relative to where it was linked.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
+    require_buck!();
+    if Command::new("lldb").arg("--version").output().is_err() {
+        eprintln!("skipping: no lldb on PATH");
+        return;
+    }
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -p app").run();
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    std::fs::remove_dir_all(a.root()).unwrap();
+
+    let bin = b.bin("app");
+    assert!(
+        bin.with_extension("dSYM").is_dir(),
+        "no `app.dSYM` beside {}",
+        bin.display()
+    );
+    let nm = Command::new("nm").arg("-ap").arg(&bin).output().unwrap();
+    let nm = String::from_utf8(nm.stdout).unwrap();
+    // The standard library's are the toolchain's, the same on every checkout.
+    let absolute: Vec<&str> = nm
+        .lines()
+        .filter(|line| line.contains(" OSO "))
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|path| path.starts_with('/') && !path.contains("/lib/rustlib/"))
+        .collect();
+    assert!(
+        absolute.is_empty(),
+        "objects named by absolute path: {absolute:?}"
+    );
+    let lldb = Command::new("lldb")
+        .args(["-b", "-o", "breakpoint set -n app::main"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let lldb = String::from_utf8_lossy(&lldb.stdout);
+    assert!(
+        lldb.contains("at main.rs:1"),
+        "lldb found no line for `main`:\n{lldb}"
+    );
+}
+
+/// The object files rustc leaves beside a library on macOS hold nothing
+/// its rlib does not: binaries name the rlib's members, and an executable
+/// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_library_s_loose_objects_are_dropped_unless_kept() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let objects = |p: &Project| -> Vec<String> {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().to_string_lossy().contains("__util-util-"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let dropped = workspace("dropped", &answer).build();
+    buck(&dropped, "build").run();
+    assert!(
+        objects(&dropped).is_empty(),
+        "objects kept: {:?}",
+        objects(&dropped)
+    );
+    dropped
+        .process(dropped.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    let kept = workspace("kept", &answer).build();
+    buck(&kept, "build").env("BARGO_LIB_OBJECTS", "keep").run();
+    assert!(!objects(&kept).is_empty(), "no objects with the switch off");
+}
+
+/// An output that is in the cache is linked to the cache's copy of it, so a
+/// checkout's outputs cost no more disk than the cache already does.
+#[cfg(unix)]
+#[cargo_test]
+fn an_output_the_cache_holds_is_linked_to_the_cache_s_copy() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    // A cache directory laid out as bazbuck-local's: `cas/<hh>/<sha256>`.
+    let bytes = std::fs::read(a.bin("app")).unwrap();
+    let hex = Sha256::new().update(&bytes).finish_hex();
+    let cache = paths::root().join("cache");
+    let blob = cache.join("cas").join(&hex[..2]).join(&hex);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, &bytes).unwrap();
+    let ino = std::fs::metadata(&blob).unwrap().ino();
+    let linked = |p: &Project| {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .any(|e| e.metadata().unwrap().ino() == ino)
+    };
+
+    let b = workspace("b", &answer).build();
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    assert!(linked(&b), "no output of `b` is linked to the cache's copy");
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+    // buck2 is not upset by the swap, nor by its read-only file.
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.change_file("app/src/main.rs", "fn main() { println!(\"changed\"); }");
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.process(b.bin("app")).with_stdout_data("changed\n").run();
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        bytes,
+        "the cache's copy changed"
+    );
+
+    let c = workspace("c", &answer).build();
+    buck(&c, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "off")
+        .run();
+    assert!(!linked(&c), "`c` is linked though sharing is off");
+}
+
+/// cargo copies a workspace library's rlib into `target/debug`, where
+/// nothing reads it. On a cache hit that copy is the only reason to download
+/// it, so bargo does not make one unless `BARGO_UPLIFT_RLIBS=on`.
+#[cargo_test]
+fn a_workspace_rlib_is_not_uplifted_unless_asked() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let rlibs = |p: &Project, dir: &str| -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(p.root().join(dir))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+            .map(|e| e.path().to_path_buf())
+            .collect()
+    };
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    assert!(
+        rlibs(&a, "target/debug").is_empty(),
+        "uplifted: {:?}",
+        rlibs(&a, "target/debug")
+    );
+
+    // From the cache: the library is not downloaded at all.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        rlibs(&b, "target").is_empty(),
+        "downloaded: {:?}",
+        rlibs(&b, "target")
+    );
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    buck(&b, "build").env("BARGO_UPLIFT_RLIBS", "on").run();
+    assert!(
+        !rlibs(&b, "target/debug").is_empty(),
+        "not uplifted when asked"
     );
 }
 
@@ -481,6 +677,131 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     std::fs::write(&outside, &second).unwrap();
     buck(&p, "build").env("BARGO_SEAL", "strict").run();
     p.process(p.bin("nosy")).with_stdout_data(second).run();
+}
+
+/// A checkout with no `Bargo.lock` starts from what another checkout on
+/// this machine learned, so its scripts are keyed as there at once and come
+/// from the cache, instead of running to be learned again.
+#[cargo_test]
+fn a_new_checkout_starts_from_what_another_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let checkout = |name: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+            .file("shared.txt", &shared)
+            .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+            .file(
+                "peeks/build.rs",
+                r#"
+                    fn main() {
+                        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                        let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                        println!("cargo::rustc-env=SHARED={}", text.trim());
+                    }
+                "#,
+            )
+            .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+            .build()
+    };
+    let a = checkout("a");
+    buck(&a, "build")
+        .with_stderr_contains("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .run();
+
+    let b = checkout("b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(shared).run();
+}
+
+/// A script running cargo, as Substrate's `wasm-builder` does, looks for
+/// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
+/// project directory among them. Learned, that path must then be allowed.
+#[cargo_test]
+fn build_script_looking_into_bargo_s_project_is_learned_and_allowed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // A member, as the runtime is: its directory is the script's to read,
+    // and `target/` is not in it.
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"nested\"]\n")
+        .file("nested/Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "nested/build.rs",
+            r#"
+                fn main() {
+                    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                    let found = out
+                        .ancestors()
+                        .filter(|dir| std::fs::File::open(dir.join(".cargo/config.toml")).is_ok())
+                        .count();
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "nested/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    // As many as cargo's job queue finds: none in bargo's project, the
+    // same above the workspace.
+    let ours = p.process(p.bin("nested")).exec_with_output().unwrap();
+    buck(&p, "build").env("BARGO_BACKEND", "cargo").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data(String::from_utf8(ours.stdout).unwrap())
+        .run();
+}
+
+/// A script that runs `$CARGO` reads bargo's own executable. What bargo's
+/// actions do is keyed by its epoch, not by its bytes: were the executable
+/// recorded, every rebuild of bargo would miss the cache for the script and
+/// all that depends on it.
+#[cargo_test]
+fn bargo_itself_is_not_learned_as_a_script_s_read() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"runs\"]\n")
+        .file("runs/Cargo.toml", &basic_manifest("runs", "0.1.0"))
+        .file(
+            "runs/build.rs",
+            r#"
+                fn main() {
+                    let cargo = std::env::var("CARGO").unwrap();
+                    let out = std::process::Command::new(cargo).arg("--version").output().unwrap();
+                    assert!(out.status.success());
+                }
+            "#,
+        )
+        .file("runs/src/main.rs", "fn main() {}")
+        .build();
+
+    buck(&p, "build").run();
+    // The executable, and what macOS looks at beside it when it starts.
+    let exe = crate::utils::cargo_exe();
+    let dir = exe.parent().unwrap();
+    let bargo = [exe.clone(), dir.to_path_buf(), dir.join("Info.plist")];
+    let recorded = std::fs::read_to_string(observed_file()).unwrap_or_default()
+        + &std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
+    let recorded: Vec<_> = bargo
+        .iter()
+        .filter(|path| recorded.contains(&format!("\"{}\"", path.display())))
+        .collect();
+    assert!(recorded.is_empty(), "bargo recorded as read: {recorded:?}");
 }
 
 #[cargo_test]

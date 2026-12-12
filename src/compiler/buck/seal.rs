@@ -79,6 +79,24 @@ pub(super) fn given(path: &str, given: &[String]) -> bool {
     system || given.iter().any(|dir| path.starts_with(dir) || above(dir))
 }
 
+/// Whether `path` is a bargo executable, the directory it is in, or the
+/// `Info.plist` macOS looks for beside it: what a script running `$CARGO`
+/// reads of bargo. Never part of a key: what bargo's actions do is keyed by
+/// its epoch, and its bytes change with every build of it.
+pub(super) fn is_bargo(path: &Path) -> bool {
+    let exe = |dir: &Path| {
+        ["bargo", "bargo.exe"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    };
+    let name = path.file_name().and_then(|name| name.to_str());
+    match name {
+        Some("bargo" | "bargo.exe") => path.is_file(),
+        Some("Info.plist") => path.parent().is_some_and(exe),
+        _ => path.is_dir() && exe(path),
+    }
+}
+
 /// The paths the witness wrote to `log`, which is removed.
 pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
     let seen = std::fs::read(log).unwrap_or_default();
