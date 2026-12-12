@@ -252,6 +252,50 @@ fn a_library_s_loose_objects_are_dropped_unless_kept() {
     assert!(!objects(&kept).is_empty(), "no objects with the switch off");
 }
 
+/// cargo copies a workspace library's rlib into `target/debug`, where
+/// nothing reads it. On a cache hit that copy is the only reason to download
+/// it, so bargo does not make one unless `BARGO_UPLIFT_RLIBS=on`.
+#[cargo_test]
+fn a_workspace_rlib_is_not_uplifted_unless_asked() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let rlibs = |p: &Project, dir: &str| -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(p.root().join(dir))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+            .map(|e| e.path().to_path_buf())
+            .collect()
+    };
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    assert!(
+        rlibs(&a, "target/debug").is_empty(),
+        "uplifted: {:?}",
+        rlibs(&a, "target/debug")
+    );
+
+    // From the cache: the library is not downloaded at all.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        rlibs(&b, "target").is_empty(),
+        "downloaded: {:?}",
+        rlibs(&b, "target")
+    );
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    buck(&b, "build").env("BARGO_UPLIFT_RLIBS", "on").run();
+    assert!(
+        !rlibs(&b, "target/debug").is_empty(),
+        "not uplifted when asked"
+    );
+}
+
 #[cargo_test]
 fn compile_error_is_reported() {
     require_buck!();

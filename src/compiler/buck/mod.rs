@@ -146,6 +146,10 @@ const PIPELINE_ENV: &str = "BARGO_PIPELINE";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
 const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
+/// Set to `on` to copy a workspace library's rlib to cargo's build directory,
+/// as cargo does. Off by default: nothing reads that copy, and on a cache hit
+/// it is the only reason to download the library (6 GB for one crate seen).
+const UPLIFT_RLIBS_ENV: &str = "BARGO_UPLIFT_RLIBS";
 /// Suffix of the name of a library's metadata-only action.
 const META: &str = "-meta";
 const GENERATION: &str = "generation-";
@@ -347,13 +351,20 @@ fn build(
     // `--extern` and `-L dependency=` naming those paths.
     let doctest_deps = doctest_libraries(runner);
     let json = runner.bcx.build_config.emit_json();
+    let uplift_rlibs = gctx.get_env(UPLIFT_RLIBS_ENV).is_ok_and(|v| v == "on");
     let mut uplifted: BTreeSet<&str> = BTreeSet::new();
     for name in all.iter().copied() {
         let unit = units[name];
         // cargo copies a binary or dylib into the target directory whatever
         // asked for it, such as an integration test that runs the binary.
         let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
-        let root = runner.bcx.roots.contains(unit);
+        // A library that is an rlib alone is read only by the units that
+        // depend on it, which take it from buck2.
+        let rlib = unit.target.is_lib()
+            && !unit.target.kind().requires_upstream_objects()
+            && !unit.mode.is_any_test()
+            && !unit.mode.is_check();
+        let root = runner.bcx.roots.contains(unit) && (uplift_rlibs || !rlib);
         // JSON readers load proc-macros from the files they are told of,
         // as rust-analyzer does.
         let loaded = json && unit.target.proc_macro();
