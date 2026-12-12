@@ -82,6 +82,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::TargetKind;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
 use upstream::ScriptTargets;
@@ -1044,6 +1045,7 @@ fn export(
         };
 
         let doc = unit.mode.is_doc();
+        let debug_info = apple_debug_info(runner, unit, script);
         let mut args = Vec::new();
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
@@ -1058,9 +1060,16 @@ fn export(
             if arg == "-C" && !script {
                 let value = cmd_args.next().flatten().context("`-C` without a value")?;
                 // Incremental state is per checkout and would defeat the shared cache.
-                if !value.starts_with("incremental=") {
-                    args.extend([json!(["-C"]), paths.rewrite(value)]);
+                if value.starts_with("incremental=") {
+                    continue;
                 }
+                let value = match value {
+                    "split-debuginfo=unpacked" if debug_info == AppleDebugInfo::Packed => {
+                        "split-debuginfo=packed"
+                    }
+                    value => value,
+                };
+                args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
             }
             // Follows the terminal, and only changes how diagnostics are wrapped.
@@ -1135,6 +1144,10 @@ fn export(
 
         if doc {
             args.extend(docs.mode.crate_args());
+        }
+        if debug_info != AppleDebugInfo::None {
+            // `.` is where the action runs, which `dsymutil` reads from too.
+            args.extend([json!(["-C"]), json!(["link-arg=-Wl,-oso_prefix,."])]);
         }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.
@@ -1827,6 +1840,59 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     Ok(outputs)
 }
 
+/// How a unit's debug info is kept on an Apple target, where by default
+/// (`-C split-debuginfo=unpacked`) it stays in the object files a linked
+/// output names by path, rather than being copied in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppleDebugInfo {
+    /// Not linked, or not for an Apple target.
+    None,
+    /// Linked: its objects are named relative to where the action ran, so no
+    /// checkout's path is in an output that is cached.
+    Relative,
+    /// An executable: as [`Self::Relative`], and with a `.dSYM` of its own
+    /// (`packed`). One from the cache then needs neither the checkout that
+    /// linked it nor its dependencies' objects to be debugged. Cargo's
+    /// default is `unpacked`, which an explicit `unpacked` cannot be told from.
+    Packed,
+}
+
+fn apple_debug_info(runner: &BuildRunner<'_, '_>, unit: &Unit, script: bool) -> AppleDebugInfo {
+    let target = runner.bcx.target_data.short_name(&unit.kind);
+    let test = unit.mode.is_rustc_test();
+    let links = unit.target.kind().requires_upstream_objects() || test;
+    if script || unit.mode.is_doc() || unit.mode.is_check() || !links || !target.contains("-apple-")
+    {
+        return AppleDebugInfo::None;
+    }
+    let library = matches!(
+        unit.target.kind(),
+        TargetKind::Lib(_) | TargetKind::ExampleLib(_)
+    );
+    if library && !test {
+        AppleDebugInfo::Relative
+    } else {
+        AppleDebugInfo::Packed
+    }
+}
+
+/// Copies a directory, such as a `.dSYM` bundle, file by file.
+fn copy_dir(from: &Path, to: &Path) -> CargoResult<()> {
+    if to.exists() {
+        paths::remove_dir_all(to)?;
+    }
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry?;
+        let dst = to.join(entry.path().strip_prefix(from)?);
+        if entry.file_type().is_dir() {
+            paths::create_dir_all(&dst)?;
+        } else {
+            paths::copy(entry.path(), &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies a root unit's files from buck2's output to cargo's paths.
 ///
 /// Copies rather than links: buck2 owns its outputs and may replace them.
@@ -1864,9 +1930,21 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::remove_file(dst)?;
             }
             paths::copy(&built, dst)?;
+            // An executable's debug info, packed for an Apple target:
+            // `foo.dSYM` beside `foo`, as cargo puts it.
+            let dsym = dsym_of(&built);
+            if dsym.is_dir() {
+                copy_dir(&dsym, &dsym_of(dst))?;
+            }
         }
     }
     Ok(())
+}
+
+fn dsym_of(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".dSYM");
+    PathBuf::from(name)
 }
 
 /// Prints cargo's closing status line, worded as the job queue words it.

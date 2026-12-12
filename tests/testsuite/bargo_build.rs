@@ -7,6 +7,8 @@
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -160,6 +162,58 @@ fn second_checkout_hits_cache() {
     assert!(
         fetched.is_empty(),
         "intermediate outputs were downloaded: {fetched:?}"
+    );
+}
+
+/// On macOS a binary's debug info is left in the object files it was linked
+/// from, which it names by path. One from the cache must not name the
+/// checkout that linked it: it brings a `.dSYM` of its own, and names its
+/// objects relative to where it was linked.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
+    require_buck!();
+    if Command::new("lldb").arg("--version").output().is_err() {
+        eprintln!("skipping: no lldb on PATH");
+        return;
+    }
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -p app").run();
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    std::fs::remove_dir_all(a.root()).unwrap();
+
+    let bin = b.bin("app");
+    assert!(
+        bin.with_extension("dSYM").is_dir(),
+        "no `app.dSYM` beside {}",
+        bin.display()
+    );
+    let nm = Command::new("nm").arg("-ap").arg(&bin).output().unwrap();
+    let nm = String::from_utf8(nm.stdout).unwrap();
+    // The standard library's are the toolchain's, the same on every checkout.
+    let absolute: Vec<&str> = nm
+        .lines()
+        .filter(|line| line.contains(" OSO "))
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|path| path.starts_with('/') && !path.contains("/lib/rustlib/"))
+        .collect();
+    assert!(
+        absolute.is_empty(),
+        "objects named by absolute path: {absolute:?}"
+    );
+    let lldb = Command::new("lldb")
+        .args(["-b", "-o", "breakpoint set -n app::main"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let lldb = String::from_utf8_lossy(&lldb.stdout);
+    assert!(
+        lldb.contains("at main.rs:1"),
+        "lldb found no line for `main`:\n{lldb}"
     );
 }
 
