@@ -525,6 +525,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--epoch") => drop(args.next()),
             Some("--unit") => unit = args.next(),
             Some("--seal") => sealed = args.next(),
+            // Only for the key: see `rules.bzl`.
+            Some("--seal-epoch") => drop(args.next()),
             Some("--strict") => strict = true,
             Some("--read") => {
                 // What is at the path follows the `=`. It is only here to be
@@ -633,8 +635,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         ];
         // Downloaded sources are named by version or commit, so Cargo.lock
         // fixes what is in them: recording what `cargo metadata` in a script
-        // reads there would put every dependency's files in its key.
-        for dir in ["bin", "registry", "git"] {
+        // reads there would put every dependency's files in its key. Not
+        // `bin`: what is installed there changes in place, so is learned.
+        for dir in ["registry", "git"] {
             given.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/{dir}")));
         }
         given.extend(home("RUSTUP_HOME", ".rustup"));

@@ -726,6 +726,48 @@ fn a_new_checkout_starts_from_what_another_learned() {
     b.process(b.bin("peeks")).with_stdout_data(shared).run();
 }
 
+/// A tool installed in cargo's `bin` that a script runs or reads is keyed:
+/// upgrading it runs the script again, not gives the old tool's output.
+#[cargo_test]
+fn a_tool_in_cargo_s_bin_is_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tool = paths::home().join(".cargo/bin/tool");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    let old = format!("old-{}", nonce() % 1_000_000);
+    std::fs::write(&tool, &old).unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("runs", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+                    let text = std::fs::read_to_string(home.join(".cargo/bin/tool")).unwrap();
+                    println!("cargo::rustc-env=TOOL={text}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("TOOL")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("runs"))
+        .with_stdout_data(format!("{old}\n"))
+        .run();
+
+    let new = format!("new-{}", nonce() % 1_000_000);
+    std::fs::write(&tool, &new).unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("runs"))
+        .with_stdout_data(format!("{new}\n"))
+        .run();
+}
+
 /// A clone of `from`'s repository, as another checkout of it.
 fn git_clone(from: &Project, name: &str) -> Project {
     let p = project().at(name).no_manifest().build();

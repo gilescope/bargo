@@ -40,7 +40,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     if ctx.attrs.script:
         args.append("--script")
     if ctx.attrs.seal != None:
-        args += ["--seal", ctx.attrs.seal]
+        # The seal's own epoch, in the key of sealed scripts alone: raised when
+        # what the seal gives a script unrecorded shrinks, so no result run
+        # under the wider seal is used. 1: cargo's `bin` is no longer given.
+        args += ["--seal", ctx.attrs.seal, "--seal-epoch", "1"]
     if ctx.attrs.strict:
         args.append("--strict")
     for read in ctx.attrs.reads:
