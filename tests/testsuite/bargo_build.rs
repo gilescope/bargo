@@ -659,6 +659,46 @@ fn build_script_looking_into_bargo_s_project_is_learned_and_allowed() {
         .run();
 }
 
+/// A script that runs `$CARGO` reads bargo's own executable. What bargo's
+/// actions do is keyed by its epoch, not by its bytes: were the executable
+/// recorded, every rebuild of bargo would miss the cache for the script and
+/// all that depends on it.
+#[cargo_test]
+fn bargo_itself_is_not_learned_as_a_script_s_read() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"runs\"]\n")
+        .file("runs/Cargo.toml", &basic_manifest("runs", "0.1.0"))
+        .file(
+            "runs/build.rs",
+            r#"
+                fn main() {
+                    let cargo = std::env::var("CARGO").unwrap();
+                    let out = std::process::Command::new(cargo).arg("--version").output().unwrap();
+                    assert!(out.status.success());
+                }
+            "#,
+        )
+        .file("runs/src/main.rs", "fn main() {}")
+        .build();
+
+    buck(&p, "build").run();
+    // The executable, and what macOS looks at beside it when it starts.
+    let exe = crate::utils::cargo_exe();
+    let dir = exe.parent().unwrap();
+    let bargo = [exe.clone(), dir.to_path_buf(), dir.join("Info.plist")];
+    let recorded = std::fs::read_to_string(observed_file()).unwrap_or_default()
+        + &std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
+    let recorded: Vec<_> = bargo
+        .iter()
+        .filter(|path| recorded.contains(&format!("\"{}\"", path.display())))
+        .collect();
+    assert!(recorded.is_empty(), "bargo recorded as read: {recorded:?}");
+}
+
 #[cargo_test]
 fn build_script_read_outside_the_workspace_is_learned() {
     if let Some(reason) = seal_skip_reason() {

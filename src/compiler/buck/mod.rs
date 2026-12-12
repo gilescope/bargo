@@ -1224,7 +1224,9 @@ fn export(
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             let name = Path::new(path).file_name().and_then(|name| name.to_str());
             // Recorded before they were given.
-            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name)) {
+            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name))
+                || seal::is_bargo(Path::new(path))
+            {
                 continue;
             }
             // In bargo's own project, as when a script runs cargo, which looks

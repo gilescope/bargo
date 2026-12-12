@@ -596,6 +596,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given.extend(home("RUSTUP_HOME", ".rustup"));
         // Read by the system's libraries when a process starts.
         given.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
+        // The bargo `$CARGO` runs: never recorded (see `seal::is_bargo`), so
+        // given, or a strict seal would deny a script that runs it.
+        if let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize())
+            && let (Some(exe), Some(dir)) = (exe.to_str(), exe.parent())
+        {
+            given.push(exe.to_owned());
+            given.extend(dir.join("Info.plist").to_str().map(str::to_owned));
+        }
         let tmp = std::env::var_os("TMPDIR").and_then(|tmp| tmp.into_string().ok());
         given.extend(tmp);
         // A listed repository stands for its commit: what is under it, git's
@@ -723,7 +731,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let seen = seal::witnessed(Path::new(log));
         let unlisted = seen
             .iter()
-            .filter(|path| !seal::given(path, &given) && !reads.contains(path));
+            .filter(|path| !seal::given(path, &given) && !reads.contains(path))
+            .filter(|path| !seal::is_bargo(Path::new(path)));
         let unlisted: Vec<_> = unlisted.collect();
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache
