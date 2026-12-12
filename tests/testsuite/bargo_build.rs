@@ -217,6 +217,41 @@ fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
     );
 }
 
+/// The object files rustc leaves beside a library on macOS hold nothing
+/// its rlib does not: binaries name the rlib's members, and an executable
+/// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_library_s_loose_objects_are_dropped_unless_kept() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let objects = |p: &Project| -> Vec<String> {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().to_string_lossy().contains("__util-util-"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let dropped = workspace("dropped", &answer).build();
+    buck(&dropped, "build").run();
+    assert!(
+        objects(&dropped).is_empty(),
+        "objects kept: {:?}",
+        objects(&dropped)
+    );
+    dropped
+        .process(dropped.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    let kept = workspace("kept", &answer).build();
+    buck(&kept, "build").env("BARGO_LIB_OBJECTS", "keep").run();
+    assert!(!objects(&kept).is_empty(), "no objects with the switch off");
+}
+
 #[cargo_test]
 fn compile_error_is_reported() {
     require_buck!();

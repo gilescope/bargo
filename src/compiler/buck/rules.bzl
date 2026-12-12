@@ -53,6 +53,8 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--linked", crate]
     if ctx.attrs.pages != None:
         args += ["--pages", ctx.attrs.pages]
+    if ctx.attrs.drop_objects:
+        args.append("--drop-objects")
     for parts in ctx.attrs.script_outputs:
         args += ["--script-output", _resolve(parts, deps)]
     if ctx.attrs.cwd != None:
@@ -110,6 +112,8 @@ bargo_unit = rule(
         # A build script to run, rather than a rustc invocation.
         # Sealed without reporting what it was denied.
         "strict": attrs.bool(default = False),
+        # Deletes the object files rustc leaves beside a library on macOS.
+        "drop_objects": attrs.bool(default = False),
         "script": attrs.bool(default = False),
         # Output directories of the build scripts whose output this unit uses.
         "script_outputs": attrs.list(attrs.list(_PART), default = []),
@@ -145,5 +149,6 @@ def bargo_units(graph):
             script_outputs = unit.get("script_outputs", []),
             seal = unit.get("seal"),
             strict = unit.get("strict", False),
+            drop_objects = unit.get("drop_objects", False),
             visibility = ["PUBLIC"],
         )

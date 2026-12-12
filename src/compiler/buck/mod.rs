@@ -143,6 +143,9 @@ const EPOCH: u32 = 6;
 /// Set to `on` to compile a library's dependents before its code generation
 /// ends. Off by default: see [`metadata_only`] for what it costs.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// Set to `keep` to keep the object files rustc leaves beside a library on
+/// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
+const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
 /// Suffix of the name of a library's metadata-only action.
 const META: &str = "-meta";
 const GENERATION: &str = "generation-";
@@ -992,6 +995,7 @@ fn export(
     // action that emits it alone. Those dependents need not wait for code
     // generation: cargo's pipelining, as two actions.
     let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
+    let drop_lib_objects = !gctx.get_env(LIB_OBJECTS_ENV).is_ok_and(|v| v == "keep");
     let metas: BTreeMap<&str, String> = known
         .iter()
         .filter(|name| pipeline && runner.rmeta_required(units[**name]))
@@ -1046,6 +1050,18 @@ fn export(
 
         let doc = unit.mode.is_doc();
         let debug_info = apple_debug_info(runner, unit, script);
+        // Only a library that is an rlib alone: a dylib's debug map names them.
+        let objects_dropped = drop_lib_objects
+            && !script
+            && !doc
+            && !unit.mode.is_check()
+            && !unit.mode.is_rustc_test()
+            && !unit.target.kind().requires_upstream_objects()
+            && runner
+                .bcx
+                .target_data
+                .short_name(&unit.kind)
+                .contains("-apple-");
         let mut args = Vec::new();
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
@@ -1234,6 +1250,7 @@ fn export(
             "script_outputs": script_outputs,
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
+            "drop_objects": objects_dropped,
             "seed": seed,
             "linked": docs.linked.get(*name),
         });

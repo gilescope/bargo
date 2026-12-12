@@ -415,6 +415,21 @@ fn end_with_parent() {
     });
 }
 
+/// Deletes the object files rustc leaves beside a library on macOS
+/// (`-C split-debuginfo=unpacked`). The rlib holds the same objects, which
+/// is what a binary's debug map names; an executable brings a `.dSYM`.
+fn drop_objects(out: &Path) -> CargoResult<()> {
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "o") {
+            paths::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
     clippy::disallowed_methods,
@@ -456,6 +471,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut seed = None;
     let mut pages = None;
     let mut linked = Vec::new();
+    let mut objects_dropped = false;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -495,6 +511,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--seed") => seed = args.next().map(|dir| PathBuf::from(expand(dir))),
             Some("--pages") => pages = args.next(),
             Some("--linked") => linked.extend(args.next()),
+            Some("--drop-objects") => objects_dropped = true,
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
@@ -723,6 +740,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         && let Some(unit) = &unit
     {
         save_failure(project, unit, &output)?;
+    }
+    if objects_dropped && output.status.success() {
+        drop_objects(&out)?;
     }
     if let Some(crate_name) = pages.filter(|_| output.status.success()) {
         split_pages(&out, crate_name)?;
