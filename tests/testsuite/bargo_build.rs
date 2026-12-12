@@ -1,0 +1,2597 @@
+//! Tests for the buck2 backend (`BARGO_BACKEND=buck`).
+//!
+//! Integration tests: they need `buck2` on `PATH` and a REAPI cache
+//! (bazel-remote) listening on `BARGO_CACHE_ADDRESS`. Where either is missing
+//! they skip, naming the reason, rather than fail.
+
+use std::net::TcpStream;
+use std::net::ToSocketAddrs;
+use std::path::Path;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use crate::prelude::*;
+use cargo_test_support::Project;
+use cargo_test_support::ProjectBuilder;
+use cargo_test_support::basic_manifest;
+use cargo_test_support::paths;
+use cargo_test_support::project;
+
+const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
+
+/// Why these tests cannot run here, if they cannot.
+fn skip_reason() -> Option<String> {
+    let found = std::process::Command::new("buck2")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !found {
+        return Some("`buck2` is not on PATH".to_string());
+    }
+    let address = std::env::var("BARGO_CACHE_ADDRESS").unwrap_or_else(|_| DEFAULT_CACHE.into());
+    if address == "off" {
+        return None;
+    }
+    let host = address.rsplit("//").next().unwrap();
+    let reachable = host
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok());
+    if !reachable {
+        return Some(format!("no REAPI cache is listening on {address}"));
+    }
+    None
+}
+
+macro_rules! require_buck {
+    () => {
+        if let Some(reason) = skip_reason() {
+            // Where buck2 is set up on purpose, as in bargo's CI, a skip is a failure.
+            if std::env::var_os("BARGO_TESTS_REQUIRE_BUCK").is_some() {
+                panic!("buck2 backend test cannot run: {reason}");
+            }
+            eprintln!("skipping buck2 backend test: {reason}");
+            return;
+        }
+    };
+}
+
+fn workspace(name: &str, answer: &str) -> ProjectBuilder {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["app", "util"]
+            "#,
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                util = { path = "../util" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("answer {}", util::answer()); }"#,
+        )
+        .file(
+            "util/Cargo.toml",
+            r#"
+                [package]
+                name = "util"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "util/src/lib.rs",
+            &format!("pub fn answer() -> u32 {{ {answer} }}"),
+        )
+}
+
+fn buck(p: &Project, args: &str) -> cargo_test_support::Execs {
+    let mut e = p.cargo(args);
+    e.env("BARGO_BACKEND", "buck");
+    // A daemon outlives the test and, started while another test thread is
+    // spawning, can inherit that test's output pipe and hold it open forever.
+    e.env("BARGO_BUCK2_ARGS", "--no-buckd");
+    // buck2's cache statistics, which the cache tests read.
+    e.env("BARGO_SHOW_BUCK2", "1");
+    e
+}
+
+#[cargo_test]
+fn builds_workspace_and_runs() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+
+    buck(&p, "build").run();
+
+    // buck2's project, `buck-out` and all, is in the target directory.
+    assert!(
+        p.root().join("target/bargo/buck-out/v2").is_dir(),
+        "the buck2 backend did not build into target/bargo"
+    );
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 42\n")
+        .run();
+}
+
+#[cargo_test]
+fn second_checkout_hits_cache() {
+    require_buck!();
+    // The same sources in two directories: the second must compile nothing.
+    // The same command in both: a whole-workspace build makes `util` a
+    // primary package, which is part of its key.
+    // Unique, so nothing an earlier run cached is reused.
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app").run();
+
+    let b = workspace("b", &answer).build();
+    // Only `app` is asked for, so `util` is an intermediate: a whole-workspace
+    // build would rightly fetch its library into `target/debug`.
+    buck(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    // On a full hit only the binary is wanted: the library it was linked
+    // from stays in the cache instead of being downloaded.
+    let fetched = walkdir::WalkDir::new(b.root().join("target/bargo"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect::<Vec<_>>();
+    assert!(
+        fetched.is_empty(),
+        "intermediate outputs were downloaded: {fetched:?}"
+    );
+}
+
+#[cargo_test]
+fn compile_error_is_reported() {
+    require_buck!();
+    let p = workspace("foo", r#""not a number""#).build();
+
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]mismatched types[..]")
+        .run();
+}
+
+/// A package whose build script generates code, sets a cfg and sets an env var.
+fn with_build_script(name: &str) -> ProjectBuilder {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "gen"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/gen.rs"), "pub const N: u32 = 7;").unwrap();
+                    println!("cargo::rustc-check-cfg=cfg(has_gen)");
+                    println!("cargo::rustc-cfg=has_gen");
+                    println!("cargo::rustc-env=GREETING=hello");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+
+                #[cfg(has_gen)]
+                fn main() { println!("{} {N}", env!("GREETING")); }
+            "#,
+        )
+}
+
+#[cargo_test]
+fn build_script_output_reaches_rustc() {
+    require_buck!();
+    let p = with_build_script("foo").build();
+
+    buck(&p, "build").run();
+
+    p.process(p.bin("gen")).with_stdout_data("hello 7\n").run();
+}
+
+#[cargo_test]
+fn build_script_hits_cache_in_second_checkout() {
+    require_buck!();
+    let a = with_build_script("a").build();
+    buck(&a, "build -v").run();
+
+    // Compile the script, run it, compile the binary: all three from the cache.
+    let b = with_build_script("b").build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]cached: [..]local: 0)[..]")
+        .with_stderr_does_not_contain("[..]local: 1)[..]")
+        .with_stderr_does_not_contain("[..]local: 2)[..]")
+        .with_stderr_does_not_contain("[..]local: 3)[..]")
+        .run();
+    b.process(b.bin("gen")).with_stdout_data("hello 7\n").run();
+}
+
+#[cargo_test]
+fn links_metadata_reaches_dependent_build_script() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                native-sys = { path = "native-sys" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let flavour = std::env::var("DEP_NATIVE_FLAVOUR").unwrap();
+                    println!("cargo::rustc-env=FLAVOUR={flavour}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FLAVOUR")); }"#,
+        )
+        .file(
+            "native-sys/Cargo.toml",
+            r#"
+                [package]
+                name = "native-sys"
+                version = "0.1.0"
+                edition = "2024"
+                links = "native"
+            "#,
+        )
+        .file(
+            "native-sys/build.rs",
+            r#"fn main() { println!("cargo::metadata=flavour=vanilla"); }"#,
+        )
+        .file("native-sys/src/lib.rs", "")
+        .build();
+
+    buck(&p, "build").run();
+
+    p.process(p.bin("top")).with_stdout_data("vanilla\n").run();
+}
+
+#[cargo_test]
+fn build_script_env_is_learned_into_bargo_lock() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "setting"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_SETTING");
+                    let value = std::env::var("BARGO_TEST_SETTING").unwrap_or("unset".into());
+                    println!("cargo::rustc-env=SETTING={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("SETTING")); }"#,
+        )
+        .build();
+
+    // The first build cannot know the script reads the variable. It learns it
+    // from the script's output, records it, and runs the script again with it.
+    buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
+    p.process(p.bin("setting")).with_stdout_data("one\n").run();
+    let lock = p.read_file("Bargo.lock");
+    assert!(
+        lock.contains("BARGO_TEST_SETTING"),
+        "Bargo.lock does not record the variable:\n{lock}"
+    );
+
+    // From then on the variable's value is part of the script's cache key.
+    buck(&p, "build").env("BARGO_TEST_SETTING", "two").run();
+    p.process(p.bin("setting")).with_stdout_data("two\n").run();
+}
+
+#[cargo_test]
+fn plaintext_cache_on_another_host_is_refused() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+
+    // 192.0.2.0/24 is reserved for documentation: nothing is contacted.
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "grpc://192.0.2.1:9092")
+        .with_status(101)
+        .with_stderr_contains("[..]without TLS[..]")
+        .run();
+}
+
+#[cargo_test]
+fn bargo_lock_is_not_an_input_of_the_root_package() {
+    require_buck!();
+    // The cache outlives the test run: without something new to compile, an
+    // earlier run's upload would hide a miss.
+    let main = format!(r#"fn main() {{ println!("rootpkg {}"); }}"#, nonce());
+    let package = |name: &str| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "rootpkg"
+                    version = "0.1.0"
+                    edition = "2024"
+                "#,
+            )
+            .file("src/main.rs", &main)
+            // Something to learn, so that a `Bargo.lock` is written.
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo::rerun-if-env-changed=ROOTPKG_7141"); }"#,
+            )
+    };
+    // The first checkout builds before its `Bargo.lock` exists.
+    let a = package("a").build();
+    buck(&a, "build").run();
+    let lock = a.read_file("Bargo.lock");
+
+    // The second has one from the start, as a clone of a repository does.
+    let b = package("b").file("Bargo.lock", &lock).build();
+    buck(&b, "build -v")
+        // Compile the script, run it, compile the binary: all from the cache.
+        .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
+        .run();
+}
+
+/// Something no earlier test run can have put in the cache, which outlives them.
+fn nonce() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// A package whose build script reads `outside`, a file that is not in the
+/// workspace, and passes what it finds to the binary.
+fn reads_outside(outside: &std::path::Path) -> Project {
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let found = std::fs::read_to_string({outside:?}).unwrap_or("nothing".into());
+                println!("cargo::rustc-env=FOUND={{}}", found.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "nosy"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build()
+}
+
+/// Where paths outside a workspace that build scripts look at are recorded.
+fn observed_file() -> std::path::PathBuf {
+    paths::home().join(".cargo/bargo-observed.toml")
+}
+
+/// Why the sealing tests cannot run here, if they cannot.
+fn seal_skip_reason() -> Option<String> {
+    skip_reason().or_else(|| {
+        (!cfg!(target_os = "macos")).then(|| "build scripts are only sealed on macOS".to_string())
+    })
+}
+
+// These run `strict`: whether a denial is also learned depends on the
+// kernel reporting it, which it does not always do.
+
+#[cargo_test]
+fn sealed_build_script_cannot_read_outside_the_workspace() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data("nothing\n").run();
+
+    // Unsealed, it can.
+    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+}
+
+#[cargo_test]
+fn path_in_bargo_lock_is_readable_and_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    p.change_file(
+        "Bargo.lock",
+        &format!(
+            "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            outside.canonicalize().unwrap()
+        ),
+    );
+
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+
+    // What is at the path is part of the script's cache key.
+    // Short, or the test harness takes it for a hash and redacts it.
+    let second = format!("second-{}\n", nonce() % 1_000_000);
+    std::fs::write(&outside, &second).unwrap();
+    buck(&p, "build").env("BARGO_SEAL", "strict").run();
+    p.process(p.bin("nosy")).with_stdout_data(second).run();
+}
+
+#[cargo_test]
+fn build_script_read_outside_the_workspace_is_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+
+    // The script is refused the file. That is witnessed, the path recorded,
+    // and the script run again with it allowed.
+    buck(&p, "build")
+        .with_stderr_contains("[..]build script of `nosy`[..]outside.txt[..]")
+        .run();
+    p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+    // A path outside the workspace is this machine's, not the project's.
+    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    assert!(
+        observed.contains("outside.txt"),
+        "the path is not recorded:\n{observed}"
+    );
+    assert!(!p.root().join("Bargo.lock").exists());
+}
+
+#[cargo_test]
+fn build_script_reads_of_downloaded_sources_are_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // A registry source or git checkout is named by its version or commit,
+    // so what is in it is fixed by Cargo.lock: as `cargo metadata` in a
+    // build script finds, recording each file only bloats the key.
+    for downloaded in [
+        "registry/src/index/dep-1.0.0",
+        "git/checkouts/dep-0123abc/4567def",
+    ] {
+        let dir = paths::home().join(".cargo").join(downloaded);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Cargo.toml");
+        std::fs::write(&file, "downloaded\n").unwrap();
+        let p = reads_outside(&file);
+
+        buck(&p, "build")
+            .with_stderr_does_not_contain("[..]Learned build script[..]")
+            .run();
+        p.process(p.bin("nosy"))
+            .with_stdout_data("downloaded\n")
+            .run();
+    }
+}
+
+#[cargo_test]
+fn build_script_read_outside_its_package_is_refused_when_locked() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let shared = concat!(env!("CARGO_MANIFEST_DIR"), "/../shared.txt");
+                let found = std::fs::read_to_string(shared).unwrap();
+                println!("cargo::rustc-env=FOUND={{}}", found.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["nosy"]
+            "#,
+        )
+        .file("shared.txt", "shared\n")
+        .file(
+            "nosy/Cargo.toml",
+            r#"
+                [package]
+                name = "nosy"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nosy/build.rs", &script)
+        .file(
+            "nosy/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+    p.cargo("generate-lockfile").run();
+    // --locked holds an existing `Bargo.lock`; a missing one would be written.
+    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
+
+    // A file elsewhere in the workspace is the project's business, and
+    // `Bargo.lock` is where it would be recorded.
+    buck(&p, "build --locked")
+        .with_status(101)
+        .with_stderr_contains("[..]build script of `nosy`[..]shared.txt[..]")
+        .with_stderr_contains("[..]--locked[..]")
+        .run();
+
+    buck(&p, "build").run();
+    p.process(p.bin("nosy")).with_stdout_data("shared\n").run();
+    let lock = p.read_file("Bargo.lock");
+    assert!(
+        lock.contains("read = [\"shared.txt\"]"),
+        "Bargo.lock does not record the path relative to the workspace:\n{lock}"
+    );
+}
+
+#[cargo_test]
+fn check_for_a_missing_file_is_recorded_and_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("maybe.txt");
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let there = std::path::Path::new({outside:?}).exists();
+                println!("cargo::rustc-env=THERE={{there}}");
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "peeks"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("THERE")); }"#,
+        )
+        .build();
+
+    // Finding nothing is an observation too: without it, the script's result
+    // would be served from the cache after the file had appeared.
+    buck(&p, "build").run();
+    p.process(p.bin("peeks")).with_stdout_data("false\n").run();
+    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    assert!(
+        observed.contains("maybe.txt"),
+        "the path that was looked for is not recorded:\n{observed}"
+    );
+
+    std::fs::write(&outside, "").unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("peeks")).with_stdout_data("true\n").run();
+}
+
+#[cargo_test]
+fn build_scripts_do_not_split_the_build_into_rounds() {
+    require_buck!();
+    // Three layers of build scripts: `base`'s output reaches `mid`'s script
+    // as metadata, and every script's output changes its crate's flags.
+    let script = |name: &str, extra: &str| {
+        format!(
+            r#"
+                fn main() {{
+                    // {nonce}
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    println!("cargo::rustc-link-search=native={{out}}");
+                    println!("cargo::rustc-check-cfg=cfg({name}_ok)");
+                    println!("cargo::rustc-cfg={name}_ok");
+                    println!("cargo::rustc-env={upper}_SAYS=from {name}");
+                    println!("cargo::metadata=flavour={name}");
+                    {extra}
+                }}
+            "#,
+            nonce = nonce(),
+            upper = name.to_uppercase(),
+        )
+    };
+    let lib = |name: &str| {
+        format!(
+            r#"
+                #[cfg({name}_ok)]
+                pub fn says() -> &'static str {{ env!("{upper}_SAYS") }}
+            "#,
+            upper = name.to_uppercase(),
+        )
+    };
+    let manifest = |name: &str, dep: Option<&str>| {
+        let deps = dep.map_or(String::new(), |d| format!("{d} = {{ path = \"../{d}\" }}"));
+        format!(
+            r#"
+                [package]
+                name = "{name}"
+                version = "0.1.0"
+                edition = "2024"
+                links = "{name}"
+
+                [dependencies]
+                {deps}
+            "#
+        )
+    };
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file("base/Cargo.toml", &manifest("base", None))
+        .file("base/build.rs", &script("base", ""))
+        .file("base/src/lib.rs", &lib("base"))
+        .file("mid/Cargo.toml", &manifest("mid", Some("base")))
+        .file(
+            "mid/build.rs",
+            &script(
+                "mid",
+                r#"assert_eq!(std::env::var("DEP_BASE_FLAVOUR").unwrap(), "base");"#,
+            ),
+        )
+        .file(
+            "mid/src/lib.rs",
+            &(lib("mid") + "pub fn chain() -> String { format!(\"{} {}\", base::says(), says()) }"),
+        )
+        .file("app/Cargo.toml", &manifest("app", Some("mid")))
+        .file("app/build.rs", &script("app", ""))
+        .file(
+            "app/src/main.rs",
+            r#"
+                #[cfg(app_ok)]
+                fn main() { println!("{}, {}", mid::chain(), env!("APP_SAYS")); }
+            "#,
+        )
+        .build();
+
+    // One buck2 invocation: what a script prints is applied inside the
+    // action that needs it, not by bargo between rounds.
+    let output = buck(&p, "build -v").run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let invocations = stderr.matches("Build ID:").count();
+    assert_eq!(invocations, 1, "buck2 ran {invocations} times:\n{stderr}");
+    p.process(p.bin("app"))
+        .with_stdout_data("from base from mid, from app\n")
+        .run();
+}
+
+#[cargo_test]
+fn build_script_shares_the_build_jobserver() {
+    require_buck!();
+    if cfg!(windows) {
+        eprintln!("skipping buck2 backend test: the jobserver is a named pipe on unix only");
+        return;
+    }
+    // Without one, a script compiling C starts a compiler per core while
+    // buck2 runs an action per core.
+    let script = format!(
+        r#"
+            use std::io::{{Read, Write}};
+            fn main() {{
+                // {nonce}
+                let flags = std::env::var("CARGO_MAKEFLAGS").expect("no jobserver");
+                // Inherited descriptors, as cargo gives: GNU make before 4.4
+                // stops on the `fifo:<path>` form.
+                let auth = flags
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("--jobserver-auth="))
+                    .expect("no --jobserver-auth");
+                let (read, _) = auth.split_once(',').expect("not descriptors");
+                let read: u32 = read.parse().expect("not descriptors");
+                // A token can be taken and given back.
+                let mut pipe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/dev/fd/{{read}}"))
+                    .unwrap();
+                let mut token = [0u8];
+                pipe.read_exact(&mut token).unwrap();
+                pipe.write_all(&token).unwrap();
+                println!("cargo::rustc-env=SHARED=yes");
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "shares"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("SHARED")); }"#,
+        )
+        .build();
+
+    buck(&p, "build -j 2").run();
+    p.process(p.bin("shares")).with_stdout_data("yes\n").run();
+}
+
+#[cargo_test]
+fn library_dependents_compile_against_metadata_only() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("base/src/lib.rs", "pub fn n() -> u32 { 2 }")
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6\n").run();
+
+    // `mid` needs only `base`'s metadata, so it does not wait for `base`'s
+    // code generation: it depends on an action that generates no code.
+    let graph: serde_json::Value =
+        serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+    let units = graph["units"].as_array().unwrap();
+    let unit = |prefix: &str| {
+        units
+            .iter()
+            .find(|u| u["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("no unit named `{prefix}...`"))
+    };
+    let name = |u: &serde_json::Value| u["name"].as_str().unwrap().to_owned();
+    let base_meta = units
+        .iter()
+        .find(|u| name(u).starts_with("base-") && name(u).ends_with("-meta"))
+        .unwrap_or_else(|| panic!("no metadata action for `base`: {}", unit("base-base-")));
+    let emits = |u: &serde_json::Value| u["args"].to_string();
+    assert!(emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    let meta_name = base_meta["name"].as_str().unwrap();
+    let mid = unit("mid-mid-");
+    let deps: Vec<&str> = mid["deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        deps,
+        [meta_name],
+        "`mid` should depend on `base`'s metadata only"
+    );
+}
+
+#[cargo_test]
+fn timings_report_covers_actions_buck2_ran() {
+    require_buck!();
+    // A package's every file is an input: this one makes every unit run.
+    let p = with_build_script("timings")
+        .file("nonce.txt", &nonce().to_string())
+        .build();
+
+    buck(&p, "build --timings")
+        .with_stderr_contains("[..]Timing[..]report saved to[..]cargo-timing[..].html[..]")
+        .run();
+    let report = p.read_file("target/cargo-timings/cargo-timing.html");
+    // Each unit that ran, with how long it waited for a jobserver token
+    // before its tool started, as a section of its bar.
+    assert!(report.contains(r#""name": "gen""#), "no unit for `gen`");
+    assert!(report.contains(r#""token""#), "no token section");
+    assert!(report.contains(r#""run""#), "no run section");
+}
+
+#[cargo_test]
+fn rustc_workspace_wrapper_sees_the_environment_it_relies_on() {
+    require_buck!();
+    // cargo-auditable is a real `RUSTC_WORKSPACE_WRAPPER`: `cargo auditable
+    // build` sets variables on cargo that its wrapper reads when it runs.
+    let auditable = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-auditable"))
+        .find(|path| path.is_file());
+    if auditable.is_none() {
+        eprintln!("skipping buck2 backend test: cargo-auditable is not on PATH");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "audited"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/main.rs", r#"fn main() { println!("audited"); }"#)
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    buck(&p, "auditable build").run();
+    p.process(p.bin("audited"))
+        .with_stdout_data("audited\n")
+        .run();
+    // The dependency list is embedded, zlib-compressed JSON, in a section of
+    // this name.
+    let binary = std::fs::read(p.bin("audited")).unwrap();
+    assert!(
+        binary.windows(7).any(|w| w == b".dep-v0"),
+        "the binary has no `.dep-v0` section"
+    );
+    let audit = embedded_audit_data(&binary).expect("no audit data in the binary");
+    assert!(
+        audit.contains(r#""name":"audited""#) && audit.contains(r#""packages""#),
+        "the audit data does not list the package: {audit}"
+    );
+}
+
+/// The first zlib stream in `binary` that inflates to cargo-auditable's JSON.
+fn embedded_audit_data(binary: &[u8]) -> Option<String> {
+    (0..binary.len().saturating_sub(2))
+        .filter(|&at| binary[at] == 0x78 && [0x01, 0x5e, 0x9c, 0xda].contains(&binary[at + 1]))
+        .find_map(|at| {
+            let mut json = String::new();
+            let mut inflate = flate2::read::ZlibDecoder::new(&binary[at..]);
+            std::io::Read::read_to_string(&mut inflate, &mut json).ok()?;
+            json.contains(r#""packages""#).then_some(json)
+        })
+}
+
+#[cargo_test]
+fn test_runs_doctests_against_dependencies_buck2_built() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "documented"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                helper = { path = "helper" }
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "src/lib.rs",
+            r#"
+                /// ```
+                /// assert_eq!(documented::twice(helper::ONE), 2);
+                /// ```
+                pub fn twice(n: u32) -> u32 { 2 * n }
+
+                #[test]
+                fn unit_test_passes() {
+                    assert_eq!(twice(helper::ONE), 2);
+                }
+            "#,
+        )
+        .file(
+            "helper/Cargo.toml",
+            r#"
+                [package]
+                name = "helper"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                leaf = { path = "../leaf" }
+            "#,
+        )
+        // rustdoc finds `leaf`, a dependency of a dependency, through `-L`.
+        .file("helper/src/lib.rs", "pub const ONE: u32 = leaf::ONE;")
+        .file("leaf/Cargo.toml", &basic_manifest("leaf", "0.1.0"))
+        .file("leaf/src/lib.rs", "pub const ONE: u32 = 1;")
+        .build();
+
+    // A fresh target directory: no rlib left behind by another backend.
+    buck(&p, "test")
+        .with_stderr_contains("[DOCTEST] documented")
+        .with_stdout_contains("test src/lib.rs - twice (line 2) ... ok")
+        .with_stdout_contains("test unit_test_passes ... ok")
+        .run();
+}
+
+#[cargo_test]
+fn nextest_runs_tests_built_by_buck2() {
+    require_buck!();
+    let nextest = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-nextest"))
+        .find(|path| path.is_file());
+    if nextest.is_none() {
+        eprintln!("skipping buck2 backend test: cargo-nextest is not on PATH");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "tested"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/answer.txt"), "42").unwrap();
+                    println!("cargo::rustc-env=FROM_SCRIPT=yes");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                pub fn answer() -> u32 { 42 }
+
+                #[cfg(test)]
+                mod tests {
+                    #[test]
+                    fn unit_test_passes() {
+                        assert_eq!(super::answer(), 42);
+                        assert_eq!(env!("FROM_SCRIPT"), "yes");
+                    }
+                }
+            "#,
+        )
+        .file(
+            "tests/integration.rs",
+            r#"
+                #[test]
+                fn integration_test_passes() {
+                    assert_eq!(tested::answer(), 42);
+                }
+
+                #[test]
+                fn sees_its_out_dir_at_run_time() {
+                    // nextest sets OUT_DIR from cargo's build-script message.
+                    let out = std::env::var("OUT_DIR").expect("no OUT_DIR at run time");
+                    let answer = std::fs::read_to_string(format!("{out}/answer.txt")).unwrap();
+                    assert_eq!(answer, "42");
+                }
+            "#,
+        )
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    buck(&p, "nextest run --no-fail-fast")
+        .with_stderr_contains("[..]PASS[..]tested::integration integration_test_passes[..]")
+        .with_stderr_contains("[..]PASS[..]tested::integration sees_its_out_dir_at_run_time[..]")
+        .with_stderr_contains("[..]PASS[..]tested tests::unit_test_passes[..]")
+        .with_stderr_contains("[..]3 tests run: 3 passed[..]")
+        .run();
+}
+
+#[cargo_test]
+fn project_may_have_its_own_bargo_directory() {
+    require_buck!();
+    // macOS file systems ignore case: a `bargo` directory is `BARGO` too.
+    let p = project()
+        .file("src/lib.rs", "pub fn f() {}")
+        .file("bargo/notes.txt", "the project's own files")
+        .file("nonce.txt", &nonce().to_string())
+        .build();
+
+    buck(&p, "build").run();
+    assert!(p.root().join("bargo").is_dir());
+}
+
+#[cargo_test]
+fn integration_tests_can_run_the_package_binary() {
+    require_buck!();
+    let p = project()
+        .file("src/main.rs", "fn main() { std::process::exit(7) }")
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "tests/runs_binary.rs",
+            r#"
+                #[test]
+                fn binary_is_in_target_debug() {
+                    let status = std::process::Command::new("target/debug/foo").status().unwrap();
+                    assert_eq!(status.code(), Some(7));
+                }
+            "#,
+        )
+        .build();
+
+    buck(&p, "test --test runs_binary")
+        .with_stdout_contains("test binary_is_in_target_debug ... ok")
+        .run();
+}
+
+#[cargo_test]
+fn tests_see_build_script_paths_under_the_project_at_run_time() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("data/answer.txt", "42")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    println!("cargo::rustc-env=DATA_DIR={dir}/data");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                #[test]
+                fn data_dir_is_real_at_run_time() {
+                    // `cargo test` sets the script's variables when it runs tests.
+                    let dir = std::env::var("DATA_DIR").unwrap();
+                    assert_eq!(dir, env!("DATA_DIR"));
+                    assert_eq!(std::fs::read_to_string(format!("{dir}/answer.txt")).unwrap(), "42");
+                }
+            "#,
+        )
+        .build();
+
+    buck(&p, "test --lib")
+        .with_stdout_contains("test data_dir_is_real_at_run_time ... ok")
+        .run();
+}
+
+/// The JSON messages bargo printed on stdout, by `reason`.
+fn messages(stdout: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn with_reason<'a>(
+    messages: &'a [serde_json::Value],
+    reason: &'a str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    messages.iter().filter(move |m| m["reason"] == reason)
+}
+
+/// Each message's reason, target and diagnostic text: what both backends
+/// must agree on, unlike paths, timing and freshness.
+fn summary(messages: &[serde_json::Value]) -> Vec<String> {
+    let mut summary: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            let target = &m["target"];
+            let what = format!(
+                "{} {} {}",
+                target["kind"], target["name"], m["profile"]["test"]
+            );
+            match m["reason"].as_str().unwrap() {
+                "compiler-message" => format!("message {what} {}", m["message"]["rendered"]),
+                "compiler-artifact" => {
+                    format!("artifact {what} exe={}", m["executable"].is_string())
+                }
+                "build-script-executed" => format!("script {} {}", m["cfgs"], m["env"]),
+                reason => format!("{reason} {}", m["success"]),
+            }
+        })
+        .collect();
+    summary.sort();
+    summary
+}
+
+#[cargo_test]
+fn json_messages_match_the_job_queue() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rustc-cfg=from_script"); }"#,
+        )
+        .file("src/lib.rs", "pub fn unused_variable() { let x = 1; }")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    let out = buck(&p, "build --message-format=json").run();
+    let all = messages(&out.stdout);
+    let cargo = p
+        .cargo("build --message-format=json")
+        .env("BARGO_BACKEND", "cargo")
+        .run();
+    assert_eq!(summary(&all), summary(&messages(&cargo.stdout)));
+
+    let rendered = with_reason(&all, "compiler-message")
+        .filter_map(|m| m["message"]["rendered"].as_str())
+        .find(|r| r.contains("unused variable: `x`"))
+        .expect("no warning");
+    assert!(
+        !rendered.contains('\x1b'),
+        "colour is for json-diagnostic-rendered-ansi"
+    );
+    let script = with_reason(&all, "build-script-executed").next().unwrap();
+    assert!(Path::new(script["out_dir"].as_str().unwrap()).is_dir());
+    for artifact in with_reason(&all, "compiler-artifact") {
+        if let Some(exe) = artifact["executable"].as_str() {
+            assert!(Path::new(exe).is_file(), "{exe}");
+        }
+    }
+}
+
+#[cargo_test]
+fn json_render_diagnostics_renders_them_on_stderr() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/lib.rs", "pub fn unused_variable() { let x = 1; }")
+        .build();
+
+    let out = buck(&p, "build --message-format=json-render-diagnostics")
+        .with_stderr_contains("[WARNING] unused variable: `x`")
+        .run();
+    let all = messages(&out.stdout);
+    assert_eq!(with_reason(&all, "compiler-message").count(), 0);
+    assert_eq!(with_reason(&all, "compiler-artifact").count(), 1);
+}
+
+#[cargo_test]
+fn json_build_finished_reports_failure() {
+    require_buck!();
+    let p = project()
+        .file("nonce.txt", &nonce().to_string())
+        .file("src/lib.rs", "pub fn broken() -> u32 { \"not a number\" }")
+        .build();
+
+    let out = buck(&p, "build --message-format=json")
+        .with_status(101)
+        .with_stderr_contains("[..]could not compile `foo` (lib) due to 1 previous error[..]")
+        .run();
+    let all = messages(&out.stdout);
+    let cargo = p
+        .cargo("build --message-format=json")
+        .env("BARGO_BACKEND", "cargo")
+        .with_status(101)
+        .with_stderr_contains("[..]could not compile[..]")
+        .run();
+    assert_eq!(summary(&all), summary(&messages(&cargo.stdout)));
+    let error = with_reason(&all, "compiler-message")
+        .next()
+        .expect("no error message");
+    assert_eq!(error["message"]["level"], "error");
+    let finished: Vec<_> = with_reason(&all, "build-finished").collect();
+    assert_eq!(
+        finished,
+        [&serde_json::json!({"reason": "build-finished", "success": false})]
+    );
+}
+
+#[cargo_test]
+fn doctests_match_the_job_queue_in_awkward_cases() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "awkward"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                shout = { path = "shout" }
+
+                [dev-dependencies]
+                only_in_docs = { path = "only_in_docs" }
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/generated.txt"), "from the script").unwrap();
+                    println!("cargo::rustc-cfg=scripted");
+                    println!("cargo::rustc-check-cfg=cfg(scripted)");
+                }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+                /// Reads what the build script wrote, at doctest compile time.
+                /// ```
+                /// let text = include_str!(concat!(env!("OUT_DIR"), "/generated.txt"));
+                /// assert_eq!(text, "from the script");
+                /// assert!(awkward::scripted());
+                /// ```
+                pub fn scripted() -> bool { cfg!(scripted) }
+
+                /// A proc-macro dependency and a dev-dependency.
+                /// ```
+                /// assert_eq!(shout::shout!(), "LOUD");
+                /// assert_eq!(only_in_docs::VALUE, 3);
+                /// ```
+                /// ```compile_fail
+                /// let x: u32 = "not a number";
+                /// ```
+                /// ```should_panic
+                /// panic!("expected");
+                /// ```
+                /// ```no_run
+                /// loop {}
+                /// ```
+                pub fn uses_macros() {}
+            "#,
+        )
+        .file(
+            "shout/Cargo.toml",
+            r#"
+                [package]
+                name = "shout"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "shout/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn shout(_: TokenStream) -> TokenStream { "\"LOUD\"".parse().unwrap() }
+            "#,
+        )
+        .file(
+            "only_in_docs/Cargo.toml",
+            &basic_manifest("only_in_docs", "0.1.0"),
+        )
+        .file("only_in_docs/src/lib.rs", "pub const VALUE: u32 = 3;")
+        .build();
+
+    let results = |stdout: &[u8]| {
+        let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|l| l.starts_with("test ") || l.starts_with("test result"))
+            .map(|l| l.split("; finished").next().unwrap().to_owned())
+            .collect();
+        lines.sort();
+        lines
+    };
+    let buck = buck(&p, "test --doc").run();
+    let cargo = p.cargo("test --doc").env("BARGO_BACKEND", "cargo").run();
+    let buck = results(&buck.stdout);
+    assert_eq!(buck, results(&cargo.stdout));
+    // Edition 2024 merges doctests into groups, each with its own summary.
+    let ok = buck
+        .iter()
+        .filter(|l| l.starts_with(&format!("test src{}", std::path::MAIN_SEPARATOR)))
+        .filter(|l| l.ends_with("... ok"));
+    assert_eq!(ok.count(), 5, "{buck:#?}");
+}
+
+#[cargo_test]
+fn build_script_may_run_a_nested_build_as_the_wasm_builder_does() {
+    require_buck!();
+    // substrate-wasm-builder finds the target directory as the parent of
+    // the `build` directory above OUT_DIR, builds the runtime with $CARGO
+    // in `wbuild/` there, and includes the result by absolute path.
+    let script = format!(
+        r##"
+            use std::path::PathBuf;
+            fn main() {{
+                // {nonce}
+                let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                let target = out_dir
+                    .ancestors()
+                    .find(|dir| dir.ends_with("build"))
+                    .and_then(|build| build.parent())
+                    .expect("no `build` directory above OUT_DIR")
+                    .to_path_buf();
+                let project = target.join("wbuild/inner");
+                std::fs::create_dir_all(project.join("src")).unwrap();
+                std::fs::write(
+                    project.join("Cargo.toml"),
+                    "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    project.join("src/main.rs"),
+                    "fn main() {{ print!(\"nested ok\") }}",
+                )
+                .unwrap();
+                let cargo = std::env::var("CARGO").unwrap();
+                let status = std::process::Command::new(&cargo)
+                    .args(["build", "--quiet", "--manifest-path"])
+                    .arg(project.join("Cargo.toml"))
+                    .env("CARGO_TARGET_DIR", project.join("target"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let built = project.join("target/debug/inner");
+                let blob = std::process::Command::new(built).output().unwrap().stdout;
+                let blob_path = project.join("blob.bin");
+                std::fs::write(&blob_path, blob).unwrap();
+                std::fs::write(
+                    out_dir.join("blob.rs"),
+                    format!("pub const BLOB: &[u8] = include_bytes!({{:?}});", blob_path),
+                )
+                .unwrap();
+            }}
+        "##,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "runtime"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/blob.rs"));
+                fn main() { print!("{}", std::str::from_utf8(BLOB).unwrap()); }
+            "#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    p.process(p.bin("runtime"))
+        .with_stdout_data("nested ok")
+        .run();
+
+    // The nested build ran on the job queue, not as a buck2 project inside
+    // buck2's output; and its target directory, a cache by its CACHEDIR.TAG,
+    // is not kept as part of the script's output.
+    // Action outputs; buck2 tags `v2` itself as a cache.
+    let buck_out = p.root().join("target/bargo/buck-out/v2/art");
+    assert!(buck_out.is_dir());
+    let found = |name: &str| {
+        walkdir::WalkDir::new(&buck_out)
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name() == name)
+    };
+    assert!(!found(".bargo.buck"), "the nested build used buck2");
+    assert!(
+        !found("CACHEDIR.TAG"),
+        "the nested target directory was kept"
+    );
+}
+
+/// A package whose build script generates code naming a file it wrote, by
+/// absolute path, as substrate-wasm-builder's `wasm_binary.rs` does; it
+/// depends on `dep`, which says `word`.
+fn includes_by_absolute_path(dir: &str, nonce: u128, word: &str) -> Project {
+    let script = format!(
+        r##"
+            fn main() {{
+                // {nonce}
+                let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                std::fs::write(out.join("blob.bin"), "from the script").unwrap();
+                std::fs::write(
+                    out.join("blob.rs"),
+                    format!("pub const BLOB: &[u8] = include_bytes!({{:?}});", out.join("blob.bin")),
+                )
+                .unwrap();
+            }}
+        "##
+    );
+    project()
+        .at(dir)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["runtime", "dep"]
+            "#,
+        )
+        .file(
+            "runtime/Cargo.toml",
+            r#"
+                [package]
+                name = "runtime"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                dep = { path = "../dep" }
+            "#,
+        )
+        .file("runtime/build.rs", &script)
+        .file(
+            "runtime/src/main.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/blob.rs"));
+                fn main() { print!("{} {}", std::str::from_utf8(BLOB).unwrap(), dep::WORD); }
+            "#,
+        )
+        .file("dep/Cargo.toml", &basic_manifest("dep", "0.1.0"))
+        .file(
+            "dep/src/lib.rs",
+            &format!("// {nonce}\npub const WORD: &str = {word:?};"),
+        )
+        .build()
+}
+
+#[cargo_test]
+fn script_output_naming_its_checkout_is_used_from_another() {
+    require_buck!();
+    let nonce = nonce();
+    let a = includes_by_absolute_path("a", nonce, "first");
+    buck(&a, "build").run();
+
+    // `dep` differs, so `runtime` is compiled again; its build script's
+    // result comes from the cache, made in `a`. Without `a`, the path it
+    // names must still lead to this checkout's copy.
+    let b = includes_by_absolute_path("b", nonce, "second");
+    std::fs::remove_dir_all(a.root()).unwrap();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 4 (cached: 2, remote: 0, local: 2)[..]")
+        .run();
+    b.process(b.bin("runtime"))
+        .with_stdout_data("from the script second")
+        .run();
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        // Not the machine's own hooks and signing.
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[cargo_test]
+fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // As substrate's scripts do: stamp the commit, and ask cargo about the
+    // workspace. A clone at the same commit must get the same result.
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let run = |program: &str, args: &[&str]| {{
+                    let out = std::process::Command::new(program).args(args).output().unwrap();
+                    assert!(out.status.success(), "{{program}} {{args:?}}");
+                    String::from_utf8(out.stdout).unwrap()
+                }};
+                let commit = run("git", &["rev-parse", "--short", "HEAD"]);
+                let cargo = std::env::var("CARGO").unwrap();
+                run(&cargo, &["metadata", "--format-version", "1", "--no-deps", "--offline"]);
+                println!("cargo::rustc-env=COMMIT={{}}", commit.trim());
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    // In a member: the repository around it is outside its package.
+    let a = project()
+        .at("a")
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["stamped"]
+            "#,
+        )
+        .file(
+            "stamped/Cargo.toml",
+            r#"
+                [package]
+                name = "stamped"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(".gitignore", "/target\n")
+        .file("stamped/build.rs", &script)
+        .file(
+            "stamped/src/main.rs",
+            r#"fn main() { print!("{}", env!("COMMIT").len()); }"#,
+        )
+        .build();
+    git(&a.root(), &["init", "-q"]);
+    git(&a.root(), &["add", "."]);
+    git(&a.root(), &["commit", "-q", "-m", "first"]);
+    buck(&a, "build").run();
+    // What the build learned about the workspace, committed as a project would.
+    git(&a.root(), &["add", "Bargo.lock"]);
+    git(&a.root(), &["commit", "-q", "-m", "learned"]);
+    buck(&a, "build").run();
+
+    let b = paths::root().join("b");
+    git(&paths::root(), &["clone", "-q", "a", "b"]);
+    let b = Project::from_template(&b);
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script[..]")
+        .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("stamped")).with_stdout_data("7").run();
+}
+
+#[cargo_test]
+fn bargo_installed_elsewhere_hits_cache() {
+    require_buck!();
+    // As a CI image installing bargo where a laptop builds it: where bargo
+    // lives is not what its actions do.
+    // Unique, so nothing an earlier run cached is reused.
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app").run();
+
+    let elsewhere = paths::root().join("installed/bin");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let bargo = elsewhere.join("bargo");
+    std::fs::copy(crate::utils::cargo_exe(), &bargo).unwrap();
+    let b = workspace("b", &answer).build();
+    b.process(&bargo)
+        .arg("build")
+        .arg("-v")
+        .arg("-p")
+        .arg("app")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+}
+
+#[cargo_test]
+fn buck2_is_the_default_backend() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    p.cargo("build -v")
+        .env_remove("BARGO_BACKEND")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    assert!(p.root().join("target/bargo/buck-out/v2").is_dir());
+}
+
+/// A `PATH` with no `buck2` on it, but still `rustc`.
+fn path_without_buck2() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let buck2 = format!("buck2{}", std::env::consts::EXE_SUFFIX);
+    let kept = std::env::split_paths(&path).filter(|dir| !dir.join(&buck2).exists());
+    std::env::join_paths(kept).unwrap()
+}
+
+#[cargo_test]
+fn default_backend_falls_back_to_cargo_without_buck2() {
+    let p = workspace("foo", "8").build();
+    p.cargo("build")
+        .env_remove("BARGO_BACKEND")
+        .env("PATH", path_without_buck2())
+        .with_stderr_contains(
+            "[WARNING] `buck2` is not on PATH; building with cargo's job queue[..]",
+        )
+        .run();
+    assert!(!p.root().join("target/bargo").exists());
+    p.process(p.bin("app")).with_stdout_data("answer 8\n").run();
+}
+
+#[cargo_test]
+fn buck_backend_asked_for_requires_buck2() {
+    let p = workspace("foo", "9").build();
+    p.cargo("build")
+        .env("BARGO_BACKEND", "buck")
+        .env("PATH", path_without_buck2())
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `buck2` is not on PATH[..]")
+        .run();
+}
+
+/// Another build's `target/` can hold FIFOs (cargo's own testsuite leaves some);
+/// buck2 hashing one would block forever.
+#[cfg(unix)]
+#[cargo_test]
+fn default_target_dir_is_ignored_with_another_target_dir() {
+    require_buck!();
+    let p = workspace("foo", "10").build();
+    std::fs::create_dir_all(p.root().join("target/tmp")).unwrap();
+    let fifo = p.root().join("target/tmp/blocks-when-read");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    p.cargo("build --target-dir out")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .run();
+}
+
+/// buck2 takes the outermost `.buckconfig` as its project root; a workspace
+/// inside another buck2 project (or another bargo build) must stay its own root.
+#[cargo_test]
+fn workspace_inside_another_buck2_project_is_its_own_root() {
+    require_buck!();
+    let p = workspace("outer/foo", "11").build();
+    std::fs::write(p.root().join("../.buckconfig"), "[cells]\nroot = .\n").unwrap();
+    p.cargo("build")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 11\n")
+        .run();
+    assert!(!p.root().join("../buck-out").exists());
+}
+
+/// Where no REAPI cache can run (bazel-remote has no Windows build), buck2
+/// still builds, with its local cache only.
+#[cargo_test]
+fn cache_off_builds_with_buck2_alone() {
+    let found = std::process::Command::new("buck2")
+        .arg("--version")
+        .output();
+    if !found.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipping buck2 backend test: `buck2` is not on PATH");
+        return;
+    }
+    let p = workspace("foo", "12").build();
+    p.cargo("build -v")
+        .env("BARGO_BACKEND", "buck")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 12\n")
+        .run();
+    let config = std::fs::read_to_string(p.root().join("target/bargo/.buckconfig")).unwrap();
+    assert!(!config.contains("buck2_re_client"), "{config}");
+}
+
+/// bargo installed as `cargo`, linked under that name, as setup-bargo does.
+fn as_cargo(p: &cargo_test_support::Project) -> std::path::PathBuf {
+    let dir = p.root().join("shim");
+    std::fs::create_dir_all(&dir).unwrap();
+    let link = dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    let bargo = crate::utils::cargo_exe();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&bargo, &link).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(&bargo, &link).unwrap();
+    link
+}
+
+fn have_rustup() -> bool {
+    std::process::Command::new("rustup")
+        .arg("--version")
+        .output()
+        .is_ok()
+}
+
+/// As rustup's proxy does, `+toolchain` picks the toolchain: bargo installed
+/// as `cargo` takes the proxy's place.
+#[cargo_test]
+fn plus_toolchain_is_handed_to_rustup() {
+    if !have_rustup() {
+        eprintln!("skipping: `rustup` is not on PATH");
+        return;
+    }
+    let p = workspace("foo", "13").build();
+    p.process(as_cargo(&p))
+        .arg("+bargo-no-such-toolchain")
+        .arg("build")
+        .with_status(1)
+        .with_stderr_contains("[..]bargo-no-such-toolchain[..]")
+        .with_stderr_does_not_contain("[..]no such command[..]")
+        .run();
+}
+
+/// Under its own name bargo is cargo, which rustup's proxy runs: `+` is
+/// cargo's error, as upstream's tests expect.
+#[cargo_test]
+fn plus_toolchain_is_cargo_s_error_under_bargo_s_name() {
+    let p = workspace("foo", "15").build();
+    p.cargo("+bargo-no-such-toolchain build")
+        .with_status(101)
+        .with_stderr_contains("[..]no such command: `+bargo-no-such-toolchain`[..]")
+        .run();
+}
+
+/// The proxy runs cargo with RUSTUP_TOOLCHAIN set, which nested cargo and
+/// rustc calls rely on: bargo as `cargo` does the same.
+#[cargo_test]
+fn as_cargo_runs_under_rustup_like_its_proxy() {
+    if !have_rustup() {
+        eprintln!("skipping: `rustup` is not on PATH");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", std::env::var("RUSTUP_TOOLCHAIN").is_ok()); }"#,
+        )
+        .build();
+    p.process(as_cargo(&p))
+        .args(&["run", "-q"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("BARGO_BACKEND", "cargo")
+        .with_stdout_data("true")
+        .run();
+}
+
+/// `cargo doc` builds on buck2 by default, as `cargo build` does.
+#[cargo_test]
+fn doc_builds_with_buck2_by_default() {
+    require_buck!();
+    let p = workspace("foo", "14").build();
+    p.cargo("doc --no-deps")
+        .env_remove("BARGO_BACKEND")
+        .env("BARGO_BUCK2_ARGS", "--no-buckd")
+        .env("BARGO_SHOW_BUCK2", "1")
+        .with_stderr_contains("[..]Commands: [..]")
+        .with_stderr_does_not_contain("[WARNING][..]")
+        .run();
+    assert!(p.root().join("target/doc/util/index.html").is_file());
+    assert!(p.root().join("target/doc/app/index.html").is_file());
+}
+
+/// A script that reads `BARGO_TEST_SETTING`, which bargo learns into `Bargo.lock`.
+fn setting_project(name: &str) -> Project {
+    let p = project()
+        .at(name)
+        .file("Cargo.toml", &basic_manifest("setting", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                    fn main() {{
+                        // {}
+                        println!("cargo::rerun-if-env-changed=BARGO_TEST_SETTING");
+                        let value = std::env::var("BARGO_TEST_SETTING").unwrap_or("unset".into());
+                        println!("cargo::rustc-env=SETTING={{value}}");
+                    }}
+                "#,
+                nonce()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("SETTING")); }"#,
+        )
+        .build();
+    // --locked is about Bargo.lock here, not Cargo.lock.
+    p.cargo("generate-lockfile").run();
+    p
+}
+
+/// CI builds with --locked, and a project new to bargo has no `Bargo.lock`:
+/// writing one changes nothing that is built, so it is written, with a nudge.
+#[cargo_test]
+fn locked_writes_a_missing_bargo_lock_with_a_warning() {
+    require_buck!();
+    let p = setting_project("first");
+    buck(&p, "build --locked")
+        .env("BARGO_TEST_SETTING", "one")
+        .with_stderr_contains("[WARNING] wrote `Bargo.lock`, new, although --locked was passed[..]")
+        .run();
+    assert!(p.read_file("Bargo.lock").contains("BARGO_TEST_SETTING"));
+}
+
+/// Once `Bargo.lock` exists, --locked keeps it as it is: a script newly
+/// reading something stops a CI build.
+#[cargo_test]
+fn locked_refuses_to_change_an_existing_bargo_lock() {
+    require_buck!();
+    let p = setting_project("second");
+    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
+    buck(&p, "build --locked")
+        .env("BARGO_TEST_SETTING", "one")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] cannot update the lock file `[..]Bargo.lock` because --locked was passed[..]",
+        )
+        .run();
+}
+
+/// A workspace that is a buck2 project of its own builds on buck2 too:
+/// bargo's project is in the target directory, and theirs is left alone.
+#[cargo_test]
+fn own_buckconfig_is_left_alone() {
+    require_buck!();
+    let p = workspace("foo", "10")
+        .file(".buckconfig", "[cells]\nroot = .\n")
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 10\n")
+        .run();
+    assert_eq!(p.read_file(".buckconfig"), "[cells]\nroot = .\n");
+}
+
+/// Upstream may not want bargo's files: a build leaves nothing in the
+/// workspace but `Bargo.lock` and the target directory.
+#[cargo_test]
+fn a_build_leaves_only_bargo_lock_and_target() {
+    require_buck!();
+    let p = workspace("foo", "13").build();
+    let before = entries(&p.root());
+    buck(&p, "build").run();
+    buck(&p, "doc").run();
+    let mut added: Vec<String> = entries(&p.root()).difference(&before).cloned().collect();
+    // Only a build script's reads go in `Bargo.lock`, and this has none.
+    added.retain(|name| name != "Cargo.lock" && name != "Bargo.lock");
+    assert_eq!(added, ["target"]);
+}
+
+/// Every name in `dir`, its subdirectories' included, relative to it; not
+/// under `target`.
+fn entries(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    walkdir::WalkDir::new(dir)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "target" || e.depth() > 1)
+        .filter_map(Result::ok)
+        .map(|e| {
+            e.path()
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .chain(dir.join("target").exists().then(|| "target".to_owned()))
+        .collect()
+}
+
+/// cc-rs reports a C compiler's errors on the script's stdout, as
+/// `cargo:warning`s: a failed script's stdout must be shown, as cargo does.
+#[cargo_test]
+fn failed_build_script_shows_its_stdout() {
+    require_buck!();
+    let p = project()
+        .at("failing")
+        .file("Cargo.toml", &basic_manifest("failing", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                    fn main() {{
+                        // {}
+                        println!("cargo:warning=openssl/ssl.h: No such file or directory");
+                        std::process::exit(1);
+                    }}
+                "#,
+                nonce()
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]openssl/ssl.h: No such file or directory[..]")
+        .run();
+}
+
+/// A build that went to another target directory inside the workspace leaves
+/// that directory behind, with buck2's output and bargo's jobserver FIFO in it.
+/// buck2 must not read it as source: hashing a FIFO blocks forever.
+#[cargo_test]
+fn another_target_dir_in_the_workspace_is_not_source() {
+    require_buck!();
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    buck(&p, "build")
+        .env("CARGO_TARGET_DIR", "foo/target")
+        .run();
+    buck(&p, "build").run();
+    assert!(p.bin("foo").is_file());
+}
+
+/// One step of a [`same_as_job_queue`] script.
+enum Step<'a> {
+    /// A cargo command, as `p.cargo` takes it.
+    Run(&'a str),
+    /// Replaces a file's contents.
+    Edit(&'a str, &'a str),
+}
+
+/// Runs `steps` on cargo's job queue, then from a clean target directory on
+/// buck2, and fails unless every command printed the same and exited the same.
+fn same_as_job_queue(p: &Project, steps: &[Step<'_>]) {
+    compare_with_job_queue(p, steps, str::to_owned);
+}
+
+/// [`same_as_job_queue`] where units run side by side: the job queue starts
+/// each when what it waits on finishes, so the order of a run of status
+/// lines depends on which finished first. Each such run is compared sorted.
+fn same_as_job_queue_in_any_order(p: &Project, steps: &[Step<'_>]) {
+    compare_with_job_queue(p, steps, sort_status_runs);
+}
+
+fn sort_status_runs(transcript: &str) -> String {
+    const STATUS: &[&str] = &["Checking ", "Compiling ", "Documenting ", "Fresh "];
+    let mut out = String::new();
+    let mut run: Vec<&str> = Vec::new();
+    for line in transcript.lines() {
+        if STATUS.iter().any(|s| line.trim_start().starts_with(s)) {
+            run.push(line);
+            continue;
+        }
+        run.sort();
+        run.drain(..).for_each(|l| out.push_str(&format!("{l}\n")));
+        out.push_str(&format!("{line}\n"));
+    }
+    run.sort();
+    run.drain(..).for_each(|l| out.push_str(&format!("{l}\n")));
+    out
+}
+
+fn compare_with_job_queue(p: &Project, steps: &[Step<'_>], canon: fn(&str) -> String) {
+    p.cargo("generate-lockfile").run();
+    let originals: Vec<(&str, String)> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Edit(path, _) => Some((*path, p.read_file(path))),
+            Step::Run(_) => None,
+        })
+        .collect();
+    let mut transcripts = Vec::new();
+    for backend in ["cargo", "buck"] {
+        for (path, contents) in &originals {
+            p.change_file(path, contents);
+        }
+        let target = p.root().join("target");
+        if target.exists() {
+            std::fs::remove_dir_all(&target).unwrap();
+        }
+        let mut transcript = String::new();
+        for step in steps {
+            match step {
+                Step::Edit(path, contents) => p.change_file(path, contents),
+                Step::Run(args) => {
+                    let mut e = buck(p, args);
+                    e.env("BARGO_BACKEND", backend);
+                    // Only what cargo would print.
+                    e.env_remove("BARGO_SHOW_BUCK2");
+                    let out = e.build_command().output().unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    transcript.push_str(&format!("$ cargo {args}  [{}]\n", out.status));
+                    transcript.push_str(&normalise(&stderr, &p.root()));
+                }
+            }
+        }
+        transcripts.push(transcript);
+    }
+    let [job_queue, buck] = &transcripts[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        canon(job_queue),
+        canon(buck),
+        "\n--- job queue ---\n{job_queue}\n--- buck2 ---\n{buck}"
+    );
+}
+
+/// `stderr` without what differs from run to run: the time taken.
+fn normalise(stderr: &str, root: &Path) -> String {
+    let stderr = stderr.replace(&root.display().to_string(), "[ROOT]");
+    stderr
+        .lines()
+        .map(|line| match line.find(" target(s) in ") {
+            Some(at) => format!("{} target(s) in [ELAPSED]\n", &line[..at]),
+            // A panic names its thread's id, which differs every run.
+            None => match line.split_once("thread 'main' (") {
+                Some((head, rest)) => {
+                    let tail = rest.split_once(')').map_or("", |(_, tail)| tail);
+                    format!("{head}thread 'main' ([TID]){tail}\n")
+                }
+                None => format!("{line}\n"),
+            },
+        })
+        .collect()
+}
+
+#[cargo_test]
+fn buck_prints_compiling_and_fresh_as_the_job_queue_does() {
+    require_buck!();
+    let lib = format!("pub fn answer() -> u32 {{ {} }}", nonce() % 1_000_000_000);
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &lib),
+            Step::Run("build"),
+            Step::Run("build"),
+            Step::Run("build -v"),
+            Step::Edit("util/src/lib.rs", "pub fn answer() -> u32 { 7 }"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_prints_warnings_as_the_job_queue_does() {
+    require_buck!();
+    let unused = format!(
+        "pub fn answer() -> u32 {{ let x = {}; 1 }}",
+        nonce() % 1_000_000_000
+    );
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &unused),
+            Step::Edit(
+                "app/src/main.rs",
+                "fn main() { let y = 2; println!(\"{}\", util::answer()); }",
+            ),
+            Step::Run("build"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_reports_a_compile_error_as_the_job_queue_does() {
+    require_buck!();
+    let broken = format!(
+        "pub fn answer() -> u32 {{ {} + \"no\" }}",
+        nonce() % 1_000_000_000
+    );
+    let p = workspace("foo", "1").build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("util/src/lib.rs", &broken),
+            Step::Run("build"),
+            Step::Run("build -v"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn buck_reports_a_failed_build_script_as_the_job_queue_does() {
+    require_buck!();
+    let script = format!(
+        r#"fn main() {{
+            // {}
+            println!("cargo::warning=foo");
+            eprintln!("on stderr");
+            println!("on stdout");
+            panic!("bad");
+        }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.5.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    same_as_job_queue(&p, &[Step::Edit("build.rs", &script), Step::Run("check")]);
+}
+
+#[cargo_test]
+fn buck_prints_check_with_a_build_script_as_the_job_queue_does() {
+    require_buck!();
+    let script = format!("fn main() {{ /* {} */ }}", nonce());
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.5.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Edit("build.rs", &script),
+            Step::Run("check -v"),
+            Step::Run("check"),
+        ],
+    );
+}
+
+/// A workspace whose documentation shares state across crates: `app` uses
+/// `base` directly and through `mid`, which implements `base`'s trait, so
+/// the trait's page lists an implementor from another crate.
+fn doc_workspace(name: &str, nonce: u128) -> ProjectBuilder {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["app", "base", "mid"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            &basic_manifest("base", "0.1.0").replace("2015", "2024"),
+        )
+        .file(
+            "base/src/lib.rs",
+            &format!("/// Shapes, {nonce}.\npub trait Shape {{ fn sides(&self) -> u32; }}\n"),
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file(
+            "mid/src/lib.rs",
+            "/// Three sides.\npub struct Triangle;\n\
+             impl base::Shape for Triangle { fn sides(&self) -> u32 { 3 } }\n",
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            "use base::Shape;\n/// Prints.\nfn main() { println!(\"{}\", mid::Triangle.sides()); }\n",
+        )
+}
+
+/// Every file under `target/doc`, by path, but rustdoc's lock file.
+fn doc_tree(p: &Project) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let doc = p.root().join("target/doc");
+    walkdir::WalkDir::new(&doc)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && e.file_name() != ".lock")
+        .map(|e| {
+            let path = e.path().strip_prefix(&doc).unwrap().display().to_string();
+            (path, std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+#[cargo_test]
+fn doc_prints_as_the_job_queue_does() {
+    require_buck!();
+    let p = doc_workspace("foo", 0).build();
+    let base = format!(
+        "/// {}\npub trait Shape {{ fn sides(&self) -> u32; }}\n",
+        nonce()
+    );
+    // A crate's check and its documentation run side by side.
+    same_as_job_queue_in_any_order(
+        &p,
+        &[
+            Step::Edit("base/src/lib.rs", &base),
+            Step::Run("doc"),
+            Step::Run("doc"),
+            Step::Run("doc -v"),
+            Step::Edit("mid/src/lib.rs", "/// Changed.\npub struct Triangle;\n"),
+            Step::Run("doc"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn doc_writes_the_job_queue_s_files() {
+    require_buck!();
+    let p = doc_workspace("foo", nonce()).build();
+    p.cargo("doc").env("BARGO_BACKEND", "cargo").run();
+    let job_queue = doc_tree(&p);
+    std::fs::remove_dir_all(p.root().join("target")).unwrap();
+    buck(&p, "doc").run();
+    let buck2 = doc_tree(&p);
+    let names = |tree: &std::collections::BTreeMap<String, Vec<u8>>| {
+        tree.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&job_queue), names(&buck2), "different files");
+    for (path, bytes) in &job_queue {
+        assert!(buck2[path] == *bytes, "`{path}` differs");
+    }
+}
+
+#[cargo_test]
+fn doc_hits_cache_in_second_checkout() {
+    require_buck!();
+    let n = nonce();
+    let a = doc_workspace("a", n).build();
+    buck(&a, "doc").run();
+    let b = doc_workspace("b", n).build();
+    buck(&b, "doc")
+        .with_stderr_contains("[..]Commands: [..] remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        b.root()
+            .join("target/doc/mid/struct.Triangle.html")
+            .is_file()
+    );
+}
+
+/// A nightly toolchain whose rustdoc splits and merges documentation, if
+/// one is installed.
+fn merging_nightly() -> Option<String> {
+    let list = std::process::Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    list.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| name.starts_with("nightly"))
+        .find(|name| {
+            std::process::Command::new("rustup")
+                .args(["run", name, "rustdoc", "-Zunstable-options", "--help"])
+                .output()
+                .is_ok_and(|o| {
+                    let help = String::from_utf8_lossy(&o.stdout);
+                    help.contains("--parts-out-dir") || help.contains("--write-doc-meta-dir")
+                })
+        })
+        .map(str::to_owned)
+}
+
+#[cargo_test]
+fn doc_on_nightly_merges_crates_documented_apart() {
+    require_buck!();
+    let Some(nightly) = merging_nightly() else {
+        eprintln!("skipping: no nightly toolchain whose rustdoc merges documentation");
+        return;
+    };
+    // The harness puts its own toolchain first on PATH: put this one before it.
+    let which = std::process::Command::new("rustup")
+        .args(["which", "--toolchain", &nightly, "rustdoc"])
+        .output()
+        .unwrap();
+    let rustdoc = String::from_utf8(which.stdout).unwrap();
+    let bin = Path::new(rustdoc.trim()).parent().unwrap().to_path_buf();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = doc_workspace("foo", nonce()).build();
+    buck(&p, "doc -v")
+        .env("PATH", &path)
+        .env("RUSTUP_TOOLCHAIN", &nightly)
+        .env("BARGO_DOC_MERGE", "on")
+        .with_stderr_contains("[..]Commands: [..]")
+        .run();
+    let doc = p.root().join("target/doc");
+    let crates = std::fs::read_to_string(doc.join("crates.js")).unwrap();
+    // Its format varies by rustdoc: `["app",…]`, or `[{"c":"app"},…]`.
+    for name in ["app", "base", "mid"] {
+        assert!(
+            crates.contains(&format!("\"{name}\"")),
+            "crates.js: {crates}"
+        );
+    }
+    let implementors = std::fs::read_to_string(doc.join("trait.impl/base/trait.Shape.js")).unwrap();
+    assert!(implementors.contains("Triangle"), "{implementors}");
+    let triangle = std::fs::read_to_string(doc.join("mid/struct.Triangle.html")).unwrap();
+    assert!(
+        triangle.contains(r#"href="../base/trait.Shape.html""#),
+        "the page does not link to the trait in another crate"
+    );
+    assert!(doc.join("search.index").is_dir());
+    // Documented apart and merged, not chained.
+    let parts = walkdir::WalkDir::new(p.root().join("target/bargo"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|e| e.file_type().is_dir() && e.file_name() == "parts");
+    assert!(parts, "no crate wrote cross-crate information to merge");
+}
+
+/// `app`, a workspace of its own, using `lib` from a checkout beside it.
+fn with_sister(nonce: u128) -> Project {
+    project()
+        .at("lib")
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file("src/lib.rs", &format!("pub fn n() -> u128 {{ {nonce} }}"))
+        .build();
+    project()
+        .at("app")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                lib = { path = "../lib" }
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", lib::n()); }"#)
+        .build()
+}
+
+#[cargo_test]
+fn sister_checkout_builds_as_the_job_queue_does() {
+    require_buck!();
+    let p = with_sister(nonce());
+    same_as_job_queue(
+        &p,
+        &[
+            Step::Run("build -v"),
+            Step::Run("build"),
+            // Not `-v`: the job queue says why it rebuilds, with file times.
+            Step::Edit("../lib/src/lib.rs", "pub fn n() -> u128 { 7 }"),
+            Step::Run("build"),
+        ],
+    );
+}
+
+#[cargo_test]
+fn editing_a_sister_checkout_rebuilds_it() {
+    require_buck!();
+    let n = nonce();
+    let p = with_sister(n);
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{n}\n"))
+        .run();
+    p.change_file("../lib/src/lib.rs", "pub fn n() -> u128 { 7 }");
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("7\n").run();
+}
+
+/// A sister checkout under git: what git calls clean comes from its object
+/// ids, the rest is hashed. Uncommitted edits and ignored files must count.
+#[cargo_test]
+fn editing_a_sister_git_checkout_rebuilds_it() {
+    require_buck!();
+    let n = nonce();
+    let lib = project()
+        .at("lib")
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file(".gitignore", "/target\nsetting.txt\n")
+        .file("setting.txt", "1")
+        .file(
+            "src/lib.rs",
+            &format!(
+                "pub fn n() -> String {{ format!(\"{n} {{}}\", include_str!(\"../setting.txt\")) }}"
+            ),
+        )
+        .build();
+    let repo = cargo_test_support::git::init(&lib.root());
+    cargo_test_support::git::add(&repo);
+    cargo_test_support::git::commit(&repo);
+    let p = project()
+        .at("app")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                lib = { path = "../lib" }
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", lib::n()); }"#)
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{n} 1\n"))
+        .run();
+
+    // Uncommitted.
+    lib.change_file(
+        "src/lib.rs",
+        "pub fn n() -> String { format!(\"edited {}\", include_str!(\"../setting.txt\")) }",
+    );
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("edited 1\n").run();
+
+    // Ignored by git, read by the crate.
+    lib.change_file("setting.txt", "2");
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
+}
+
+/// `cargo fix` on buck2 too, not on the job queue beside it, which would
+/// keep a second copy of every artifact. Its rustc proxies report to cargo
+/// over TCP, and edit the sources.
+#[cargo_test]
+fn fix_runs_on_buck2() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", "pub fn f() -> u8 { let mut x = 1; x }")
+        .build();
+    buck(&p, "fix --allow-no-vcs --lib")
+        .with_stderr_contains("[FIXED] src/lib.rs (1 fix)")
+        .run();
+    assert_eq!(
+        p.read_file("src/lib.rs"),
+        "pub fn f() -> u8 { let x = 1; x }"
+    );
+    assert!(
+        p.root().join("target/bargo/buck-out").is_dir(),
+        "buck2 did not build it"
+    );
+    // Incremental state is the job queue's: actions do without it.
+    let incremental = std::fs::read_dir(p.root().join("target/debug/incremental"));
+    assert!(
+        incremental.is_ok_and(|mut dir| dir.next().is_none()),
+        "the job queue built it"
+    );
+}
+
+/// A cache on this machine is limited by each connection's throughput, not
+/// by the network: many connections, each carrying fewer requests.
+#[cargo_test]
+fn a_local_cache_gets_many_narrow_connections() {
+    require_buck!();
+    let p = workspace("foo", "16").build();
+    buck(&p, "build").run();
+    let config = p.read_file("target/bargo/.buckconfig");
+    assert!(config.contains("max_connections = 400\n"), "{config}");
+    assert!(
+        config.contains("max_concurrency_per_connection = 25\n"),
+        "{config}"
+    );
+}

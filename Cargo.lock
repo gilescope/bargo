@@ -413,6 +413,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "rustc-stable-hash",
  "rustfix",
+ "rustix",
  "same-file",
  "semver",
  "serde",

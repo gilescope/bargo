@@ -310,13 +310,13 @@ impl std::fmt::Display for JobId {
 }
 
 /// Handler for deduplicating diagnostics.
-struct DiagDedupe<'gctx> {
+pub(crate) struct DiagDedupe<'gctx> {
     seen: RefCell<HashSet<u64>>,
     gctx: &'gctx GlobalContext,
 }
 
 impl<'gctx> DiagDedupe<'gctx> {
-    fn new(gctx: &'gctx GlobalContext) -> Self {
+    pub(crate) fn new(gctx: &'gctx GlobalContext) -> Self {
         DiagDedupe {
             seen: RefCell::new(HashSet::default()),
             gctx,
@@ -327,7 +327,7 @@ impl<'gctx> DiagDedupe<'gctx> {
     ///
     /// Returns `true` if the message was emitted, or `false` if it was
     /// suppressed for being a duplicate.
-    fn emit_diag(&self, diag: &str) -> CargoResult<bool> {
+    pub(crate) fn emit_diag(&self, diag: &str) -> CargoResult<bool> {
         let h = util::hash_u64(diag);
         if !self.seen.borrow_mut().insert(h) {
             return Ok(false);

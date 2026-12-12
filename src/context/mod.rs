@@ -523,7 +523,8 @@ impl GlobalContext {
                 // Determines whether `path` is a cargo binary.
                 // See: https://github.com/rust-lang/cargo/issues/15099#issuecomment-2666737150
                 fn is_cargo(path: &Path) -> bool {
-                    path.file_stem() == Some(OsStr::new("cargo"))
+                    let stem = path.file_stem();
+                    stem == Some(OsStr::new("cargo")) || stem == Some(OsStr::new("bargo"))
                 }
 
                 let from_current_exe = from_current_exe();

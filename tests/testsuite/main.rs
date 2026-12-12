@@ -8,6 +8,7 @@ mod artifact_dep;
 mod artifact_dir;
 mod bad_config;
 mod bad_manifest_path;
+mod bargo_build;
 mod bench;
 mod binary_name;
 mod build;

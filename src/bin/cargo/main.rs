@@ -24,6 +24,8 @@ mod commands;
 use crate::command_prelude::*;
 
 fn main() {
+    cargo::compiler::buck::action::dispatch(); // bargo: returns unless run as a buck2 action
+
     let _guard = setup_logger();
 
     let mut gctx = match GlobalContext::default() {

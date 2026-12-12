@@ -17,5 +17,5 @@ pub fn cargo_process(arg_line: &str) -> Execs {
 
 /// Path to the cargo binary
 pub fn cargo_exe() -> PathBuf {
-    snapbox::cmd::cargo_bin!("cargo").to_path_buf()
+    snapbox::cmd::cargo_bin!("bargo").to_path_buf()
 }

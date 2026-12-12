@@ -1,0 +1,1904 @@
+//! buck2 backend: builds cargo's unit graph with buck2 instead of the job queue.
+//!
+//! cargo still decides *what* to run. Every unit's command comes from the
+//! code the job queue uses ([`prepare_rustc`](super::prepare_rustc),
+//! [`script_command`](super::custom_build::script_command)), unchanged; this
+//! module only rewrites the paths in it so that the command is the same in
+//! every checkout of a workspace, which is what lets a shared REAPI cache
+//! serve them all:
+//!
+//! - a unit's output directory becomes a buck2 artifact, under
+//!   [`action::PROJECT`],
+//! - the workspace root becomes [`action::ROOT`], resolved when the action runs.
+//!
+//! The buck2 project is in the target directory, so that a build leaves no
+//! files in the workspace but `Bargo.lock`. buck2 then tracks none of the
+//! workspace's files: a digest of each package's directory ([`tree`]) is in
+//! the command of its units instead.
+//!
+//! # Build scripts
+//!
+//! What a build script prints decides the flags of the units that use it,
+//! which cargo adds just before running them. So does bargo, in the action:
+//! each unit's command carries an [`apply::Plan`] and the scripts' output
+//! directories, and the wrapper applies their output with cargo's own
+//! functions. The whole graph is therefore known up front and a build is one
+//! buck2 invocation. It is followed by another only when a script turns out
+//! to depend on something its command did not name - a variable, or a path
+//! the [witness](seal) saw it look at - and must run again with it.
+
+pub mod action;
+mod apply;
+mod doc;
+mod lockfile;
+mod report;
+mod seal;
+mod timing;
+mod tree;
+mod upstream;
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::net::TcpStream;
+use std::net::ToSocketAddrs as _;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use anyhow::bail;
+use cargo_util::ProcessBuilder;
+use cargo_util::Sha256;
+use cargo_util::paths;
+use cargo_util_schemas::manifest::TomlDebugInfo;
+use itertools::Itertools as _;
+use serde_json::Value;
+use serde_json::json;
+
+use self::apply::Plan;
+use self::lockfile::BargoLock;
+use super::BuildContext;
+use super::BuildOutput;
+use super::CompileKind;
+use super::Unit;
+use super::build_runner::BuildRunner;
+use super::build_runner::UnitHash;
+use super::custom_build;
+use super::trim_paths;
+use crate::compiler::Compilation;
+use crate::compiler::FileFlavor;
+use crate::context::GlobalContext;
+use crate::diagnostics::GlobalDiagnosticStats;
+use crate::diagnostics::rules::unused_dependencies;
+use crate::util;
+use crate::util::cache_lock::CacheLockMode;
+use crate::util::diagnostic_server;
+use crate::util::diagnostic_server::DiagnosticPrinter;
+use crate::util::errors::AlreadyPrintedError;
+use crate::util::errors::CargoResult;
+use crate::util::interning::InternedString;
+use crate::util::machine_message;
+use crate::util::machine_message::Message as _;
+use upstream::ArtifactInfo;
+use upstream::LinkConsumer;
+use upstream::ScriptTargets;
+
+/// Why `cargo doc` goes to the job queue by default, and fails on buck2.
+const NO_DOC: &str =
+    "the buck2 backend does not build documentation with scraped examples or as JSON yet";
+
+/// Selects the backend: `buck`, or `cargo` for the original job queue.
+/// Unset, buck2 builds where it and a cache are available, and cargo's job
+/// queue builds otherwise, with a warning.
+pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
+/// Name of the generated buildfiles. Hidden, as the root one once sat among
+/// the workspace's own files: `BARGO` collided with a `bargo` directory on
+/// macOS, whose file systems ignore case.
+const BUILDFILE: &str = ".bargo.buck";
+/// Set in the command of a unit `cargo fix` runs its rustc proxy for.
+const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
+/// What `cargo fix`'s proxy reads from cargo's own environment.
+const FIX_PROXY_ENV: &[&str] = &[
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_FIX_MAX_RETRIES",
+    "__CARGO_FIX_YOLO",
+];
+/// Set to `1` to show buck2's own output: its progress, cache statistics and
+/// errors. Hidden otherwise, so that bargo prints what cargo prints.
+const SHOW_BUCK2_ENV: &str = "BARGO_SHOW_BUCK2";
+/// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
+const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
+/// How build scripts are watched. Unset, the paths a script looks at are
+/// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
+/// `Bargo.lock` does not list, and records nothing. `off` does neither.
+const SEAL_ENV: &str = "BARGO_SEAL";
+/// The library that watches what a build script looks at; empty where there
+/// is none. Built by `build.rs` from `witness.c`.
+const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness.dylib"));
+/// Part of every action's command, so of its cache key: retires what earlier
+/// versions of bargo put in the cache.
+///
+/// Bump it when a defect may have written wrong entries, or when what an
+/// action does changes without its command changing. Such entries cannot be
+/// told apart by looking, so the generation is retired: one cold build.
+///
+/// 1. Build scripts are watched by the witness. Before, a script's result was
+///    cached without the paths it looked at in its key.
+/// 2. A script's `OUT_DIR` moved under `build/`, its output drops cache
+///    directories, and text naming the checkout is saved with the
+///    placeholder. Before, a cached result could name another checkout.
+/// 3. rustc's stdout is saved with its diagnostics. Before, it was lost.
+/// 4. The wrapper's `--remap-path-prefix` flags go before cargo's, which
+///    then win, as `trim-paths` needs. Before, they went last.
+/// 5. A script's stdout is saved with its `OUT_DIR` as the placeholder.
+///    Before, `DEP_*_ROOT` could name buck2's scratch directory for the run.
+/// 6. A path spelled as a string literal (each `\` doubled, on Windows) is
+///    saved with a placeholder too. Before, it kept the scratch directory.
+const EPOCH: u32 = 6;
+/// Starts the name of the target that identifies a unit graph.
+/// Set to `on` to compile a library's dependents before its code generation
+/// ends. Off by default: see [`metadata_only`] for what it costs.
+const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// Suffix of the name of a library's metadata-only action.
+const META: &str = "-meta";
+const GENERATION: &str = "generation-";
+/// Address of the REAPI cache (bazel-remote).
+const CACHE_ENV: &str = "BARGO_CACHE_ADDRESS";
+const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
+/// [`CACHE_ENV`] value for no remote cache: buck2's local one only, so
+/// nothing is shared between checkouts or kept between buck2 daemons.
+const CACHE_OFF: &str = "off";
+/// Allows a cache on another host to be used without TLS.
+const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
+
+const GENERATED: &str = "# Generated by bargo. Do not edit.\n";
+const RULES: &str = include_str!("rules.bzl");
+const PLATFORM: &str = include_str!("platform.bzl");
+const BUILD_FILE: &str = "# Generated by bargo. Do not edit.\n\
+load(\"//.bargo:rules.bzl\", \"bargo_units\")\n\
+load(\"//.bargo:units.json\", graph = \"value\")\n\
+\n\
+bargo_units(graph)\n";
+const PLATFORM_BUILD_FILE: &str = "# Generated by bargo. Do not edit.\n\
+load(\":defs.bzl\", \"cache_platform\")\n\
+\n\
+cache_platform(\n    \
+    name = \"cache\",\n    \
+    cache = read_root_config(\"bargo\", \"cache\", \"true\") == \"true\",\n    \
+    visibility = [\"PUBLIC\"],\n\
+)\n";
+
+/// Environment a `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` reads, which
+/// cargo's own rustc inherits from the shell and an action does not. Forwarded
+/// to rustc units when a wrapper is set; a name ending in `*` is a prefix.
+/// Each value is part of the cache key, rightly: it changes what the wrapper does.
+const WRAPPER_ENV: &[&str] = &[
+    // `cargo auditable build`, which embeds the dependency list in binaries.
+    "CARGO_AUDITABLE_*",
+    "AUDITABLE_*",
+];
+
+/// More [`WRAPPER_ENV`] names, comma-separated, for wrappers bargo does not know.
+const WRAPPER_ENV_ENV: &str = "BARGO_WRAPPER_ENV";
+
+/// Environment forwarded from the invoking shell into every action.
+///
+/// Each value is part of the action's cache key, so this stays a short list of
+/// what a compiler and linker need rather than the whole environment.
+const FORWARDED_ENV: &[&str] = &[
+    "CARGO_HOME",
+    "DEVELOPER_DIR",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LIBRARY_PATH",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "PATH",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SDKROOT",
+    "USER",
+];
+
+/// Whether this invocation builds with buck2.
+pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
+    let gctx = bcx.gctx;
+    if action::runner().is_none() {
+        // cargo used as a library: no bargo binary to run buck2's actions.
+        return Ok(false);
+    }
+    let asked = match gctx.get_env(BACKEND_ENV) {
+        Ok("cargo") => return Ok(false),
+        Ok("buck") => true,
+        Err(_) => false,
+        Ok(other) => bail!("{BACKEND_ENV} is `{other}`; expected `buck` or `cargo`"),
+    };
+    let missing = match available(gctx) {
+        Ok(()) => return Ok(true),
+        Err(missing) if asked => return Err(missing),
+        Err(missing) => missing,
+    };
+    // The default: a drop-in for cargo keeps building where buck2 is not set up.
+    let why = missing.to_string();
+    let why = why.lines().next().unwrap_or_default();
+    gctx.shell().warn(format!(
+        "{why}; building with cargo's job queue\n\
+         note: set {BACKEND_ENV}=cargo to build that way without this warning"
+    ))?;
+    Ok(false)
+}
+
+/// Whether what the buck2 backend needs is here: `buck2`, and a cache.
+fn available(gctx: &GlobalContext) -> CargoResult<()> {
+    if paths::resolve_executable(Path::new("buck2")).is_err() {
+        bail!(
+            "`buck2` is not on PATH\n\
+             help: install buck2, or set {BACKEND_ENV}=cargo to build with cargo's job queue"
+        );
+    }
+    check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
+    Ok(())
+}
+
+/// Like [`BuildRunner::compile`], but the units are built by buck2.
+///
+/// The root units' outputs are put where the rest of cargo expects them.
+#[tracing::instrument(skip_all)]
+pub(crate) fn compile<'gctx>(
+    mut runner: BuildRunner<'_, 'gctx>,
+) -> CargoResult<Compilation<'gctx>> {
+    let gctx = runner.bcx.gctx;
+    let _lock = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
+    runner.lto = super::lto::generate(runner.bcx)?;
+    runner.prepare_units()?;
+    runner.prepare()?;
+    custom_build::build_map(&mut runner)?;
+    runner.check_collisions()?;
+    runner.compute_metadata_for_doc_units();
+    if runner.bcx.build_config.intent.is_doc() {
+        // As the job queue does: documentation from another rustdoc goes.
+        super::RustdocFingerprint::check_rustdoc_fingerprint(&runner)?;
+    }
+    // `cargo fix`'s rustc proxies report to this server, and wait on it:
+    // unstarted, forever. The job queue starts it too.
+    let (fixes, fixed) = std::sync::mpsc::channel();
+    let server = runner.bcx.build_config.rustfix_diagnostic_server.take();
+    let _server = server
+        .map(|server| server.start(move |msg| drop(fixes.send(msg))))
+        .transpose()?;
+    let built = build(&runner, &fixed);
+    // What a failed build's proxies reported.
+    print_fixes(&runner, &fixed)?;
+    let built = built.and_then(|unused| {
+        // As the job queue does, once every unit is built.
+        for (unit, names) in unused {
+            runner
+                .unused_dep_state
+                .record_unused_externs_for_unit(&unit, names);
+        }
+        let mut stats = GlobalDiagnosticStats::new();
+        unused_dependencies::lint_build_results(&runner, &mut stats)?;
+        runner.compilation.lint_warning_count += stats.lint_warning_count();
+        if 0 < stats.error_count() {
+            // Already printed.
+            return Err(AlreadyPrintedError::new(anyhow::format_err!("1 job failed")).into());
+        }
+        finished(&runner);
+        Ok(())
+    });
+    if runner.bcx.build_config.emit_json() {
+        let success = built.is_ok();
+        let msg = machine_message::BuildFinished { success }.to_json_string();
+        writeln!(gctx.shell().out(), "{msg}")?;
+    }
+    built?;
+    runner.finish(false)
+}
+
+/// Returns each unit's unused dependencies.
+fn build(
+    runner: &BuildRunner<'_, '_>,
+    fixed: &Receiver<diagnostic_server::Message>,
+) -> CargoResult<Vec<(Unit, BTreeSet<InternedString>)>> {
+    let gctx = runner.bcx.gctx;
+    let root = runner.bcx.ws.root();
+    let project = project_dir(runner);
+    let project = project.as_path();
+    let roots = action::Roots {
+        project: utf8(project)?.to_owned(),
+        workspace: utf8(root)?.to_owned(),
+    };
+    let units = named_units(runner)?;
+    let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
+    let mut lock = BargoLock::load(&runner.bcx.ws)?;
+
+    // Scripts replaced by a `links` override never run: their output is already known.
+    let overridden: BTreeSet<&str> = units
+        .iter()
+        .filter(|(_, unit)| unit.mode.is_run_custom_build() && script_known(runner, unit))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    // Every unit buck2 builds: all of them, in one invocation.
+    let all: BTreeSet<&str> = units
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !overridden.contains(name))
+        .collect();
+    let docs = doc::Plan::new(runner, &units, &all)?;
+    // Merge actions are no unit of cargo's: requested, but not reported on.
+    let merges: Vec<String> = match docs.mode {
+        doc::Mode::Merged(_) => docs.finals().into_values().collect(),
+        doc::Mode::Chained => Vec::new(),
+    };
+    let targets: Vec<&str> = all
+        .iter()
+        .copied()
+        .chain(merges.iter().map(String::as_str))
+        .collect();
+    // Units whose outputs are copied to cargo's paths: the roots, and every
+    // library a doctest links, as rustdoc runs after the build with
+    // `--extern` and `-L dependency=` naming those paths.
+    let doctest_deps = doctest_libraries(runner);
+    let json = runner.bcx.build_config.emit_json();
+    let mut uplifted: BTreeSet<&str> = BTreeSet::new();
+    for name in all.iter().copied() {
+        let unit = units[name];
+        // cargo copies a binary or dylib into the target directory whatever
+        // asked for it, such as an integration test that runs the binary.
+        let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
+        let root = runner.bcx.roots.contains(unit);
+        // JSON readers load proc-macros from the files they are told of,
+        // as rust-analyzer does.
+        let loaded = json && unit.target.proc_macro();
+        let doctest = doctest_deps.contains(&unit);
+        // Documentation goes to cargo's paths by `doc::uplift`.
+        let doc = unit.mode.is_doc();
+        if !unit.mode.is_run_custom_build() && !doc && (root || copied || loaded || doctest) {
+            uplifted.insert(name);
+        }
+    }
+    // Output directories of the uplifted units, which with the scripts are
+    // all that is fetched in full.
+    let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    // Scripts already run a second time with newly learned variables.
+    let mut rerun = BTreeSet::new();
+    let recorder = timing::Recorder::start(runner, project)?;
+    // Units that were fresh: up to date before this build.
+    let reported;
+    loop {
+        let graph = export(runner, &units, &all, &overridden, &lock, &docs)?;
+        write_project(runner, project, cache.as_ref(), &graph)?;
+        if let Some(recorder) = &recorder {
+            recorder.ready()?;
+        }
+        let failed = project.join(action::FAILED);
+        if failed.exists() {
+            paths::remove_dir_all(&failed)?;
+        }
+        // Only scripts and uplifted units are fetched in full. For the rest
+        // the saved stderr is enough, so on a cache hit their libraries stay
+        // in the cache unless an action that runs here needs them.
+        let full = |name: &str| {
+            units
+                .get(name)
+                .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
+                || uplifted.contains(name)
+        };
+        let generation = graph["generation"].as_str().unwrap_or_default();
+        // The units that failed, by name.
+        let mut failures = BTreeMap::new();
+        let outputs = match run_buck2(runner, project, generation, &targets, full)? {
+            Round::Built(outputs) => outputs,
+            Round::Failed(outputs) => {
+                failures = report::failures(project)?;
+                outputs
+            }
+            Round::Denied(denied) => {
+                learn_reads(gctx, &units, &mut lock, denied)?;
+                // Again, with the new paths in the scripts' cache keys.
+                continue;
+            }
+        };
+        let ran = report::what_ran(project, &gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default())?;
+        let out_of = |name: &str| {
+            let output = outputs.get(name);
+            output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
+        };
+
+        // What every script printed, as cargo parses it.
+        let mut scripts = Vec::new();
+        let mut again = false;
+        for name in all
+            .iter()
+            .copied()
+            .filter(|name| units[*name].mode.is_run_custom_build())
+        {
+            let unit = units[name];
+            if !failures.is_empty() && outputs.get(name).is_none_or(|o| o.out.is_none()) {
+                // Failed, or never ran because something it needs failed.
+                continue;
+            }
+            let out = out_of(name)?.out.as_ref();
+            let out = out.with_context(|| format!("buck2 reported no output for unit `{name}`"))?;
+            // Paths in `OUT_DIR` go to cargo's copy of it, any other path to
+            // this checkout.
+            let out_dir = runner.files().out_dir(unit);
+            let stdout = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
+            let stdout = action::load_stdout(&stdout, &out_dir, &roots)?;
+            let parsed = parse_script_output(runner, unit, &stdout, &out_dir)?;
+            // A variable the script reads but was not given changes its result:
+            // run it again now that the variable is part of its command.
+            let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
+            if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+                again = true;
+            }
+            scripts.push((name, unit, project.join(out), parsed));
+        }
+        if again && failures.is_empty() {
+            continue;
+        }
+
+        for name in all.iter().copied().filter(|_| failures.is_empty()) {
+            if uplifted.contains(name) {
+                let out = out_of(name)?.out.as_ref();
+                let out = out.with_context(|| format!("buck2 reported no output for `{name}`"))?;
+                root_outputs.insert(name, project.join(out));
+            }
+        }
+        for (_, unit, out, parsed) in scripts {
+            if json {
+                let out_dir = runner.files().out_dir(unit);
+                let package_id = unit.pkg.package_id();
+                let msg = upstream::build_output_message(&parsed, &out_dir, package_id);
+                writeln!(gctx.shell().out(), "{msg}")?;
+            }
+            record_script_output(runner, unit, parsed);
+            link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
+        }
+        if let Some((name, failure)) = failures.iter().find(|(n, _)| !units.contains_key(*n)) {
+            // A merge action, which no unit of cargo's stands for.
+            gctx.shell().err().write_all(&failure.stderr)?;
+            bail!("could not merge the documentation (`{name}`)");
+        }
+        if failures.is_empty() && !docs.order.is_empty() {
+            let out_of = |name: &str| -> CargoResult<String> {
+                let out = out_of(name)?.out.clone();
+                out.with_context(|| format!("buck2 reported no output for `{name}`"))
+            };
+            doc::uplift(runner, &units, &docs, project, &out_of)?;
+        }
+        reported = report::report(
+            runner,
+            project,
+            &report::Built {
+                units: &units,
+                all: &all,
+                outputs: &outputs,
+                ran: &ran,
+                failed: &failures,
+            },
+        )?;
+        break;
+    }
+
+    lock.save(gctx, &buck2_version())?;
+    for (name, out) in &root_outputs {
+        uplift(runner, units[*name], out)?;
+    }
+    if json {
+        for (name, unit) in units.iter().filter(|(_, u)| !u.mode.is_run_custom_build()) {
+            // As the job queue does: the files that are there, at the paths
+            // they were copied to.
+            let outputs = runner.outputs(unit)?;
+            let there = outputs.iter().filter(|o| o.path.exists());
+            let files = there.map(|o| o.hardlink.as_ref().unwrap_or(&o.path).clone());
+            let fresh = reported.fresh.contains(name);
+            let msg = ArtifactInfo::new(runner, unit)?.message(files.collect(), fresh);
+            writeln!(gctx.shell().out(), "{msg}")?;
+        }
+    }
+    if let Some(recorder) = recorder {
+        recorder.finish(runner, &units)?;
+    }
+    print_fixes(runner, fixed)?;
+    Ok(reported.unused)
+}
+
+/// Prints what `cargo fix`'s proxies reported, as the job queue does.
+fn print_fixes(
+    runner: &BuildRunner<'_, '_>,
+    fixed: &Receiver<diagnostic_server::Message>,
+) -> CargoResult<()> {
+    let wrapper = &runner.bcx.rustc().workspace_wrapper;
+    let mut printer = DiagnosticPrinter::new(runner.bcx.gctx, wrapper);
+    for msg in fixed.try_iter() {
+        printer.print(&msg)?;
+    }
+    Ok(())
+}
+
+/// Records the paths build scripts looked at that were not listed for them.
+fn learn_reads(
+    gctx: &GlobalContext,
+    units: &BTreeMap<String, &Unit>,
+    lock: &mut BargoLock,
+    denied: BTreeMap<String, BTreeSet<String>>,
+) -> CargoResult<()> {
+    let again = denied.iter().map(|(name, paths)| {
+        let paths = paths.iter().join("`, `");
+        format!("\n  {name}: `{paths}`")
+    });
+    let again = again.collect::<String>();
+    let mut learned = false;
+    for (name, paths) in denied {
+        let unit = units
+            .get(&name)
+            .with_context(|| format!("paths reported for unknown unit `{name}`"))?;
+        let id = unit.pkg.package_id();
+        for path in lock.learn_reads(id, paths) {
+            let reads = format!("build script of `{}` reads `{path}`", id.name());
+            // Only what `Bargo.lock` would hold: another machine has other
+            // paths, and the flag is not about those.
+            if let Some(flag) = lock
+                .locked_flag(gctx)
+                .filter(|_| Path::new(&path).is_relative())
+            {
+                bail!(
+                    "{reads}, which `Bargo.lock` does not allow\n\
+                     note: {flag} was passed, so the path cannot be added\n\
+                     help: build without {flag} to record it, then review `Bargo.lock`"
+                );
+            }
+            gctx.shell().status("Learned", reads)?;
+            learned = true;
+        }
+    }
+    if !learned {
+        bail!(
+            "build scripts still report paths that `Bargo.lock` already \
+             lists for them:{again}\n\
+             help: set {SEAL_ENV}=off to build without watching them"
+        );
+    }
+    Ok(())
+}
+
+/// Runs `buck2 build` for `targets` and returns each one's output directory,
+/// relative to buck2's project, `root`.
+fn run_buck2(
+    runner: &BuildRunner<'_, '_>,
+    root: &Path,
+    generation: &str,
+    targets: &[&str],
+    full: impl Fn(&str) -> bool,
+) -> CargoResult<Round> {
+    let gctx = runner.bcx.gctx;
+    let report = root.join(".bargo/report.json");
+    // One per line in an argfile: thousands of targets overflow Windows'
+    // 32 KiB command line (os error 206).
+    let mut wanted = vec![format!("root//:{GENERATION}{generation}")];
+    wanted.extend(targets.iter().map(|name| format!("root//:{name}[stderr]")));
+    wanted.extend(
+        targets
+            .iter()
+            .filter(|name| full(name))
+            .map(|name| format!("root//:{name}")),
+    );
+    let argfile = root.join(".bargo/targets.args");
+    paths::write(&argfile, wanted.join("\n") + "\n")?;
+    let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
+    let mut buck2 = Command::new("buck2");
+    buck2
+        .args(buck2_args.split_whitespace())
+        // All the scripts that are denied something report it in one go.
+        .args(["build", "--console", "simple", "--keep-going"])
+        .arg("--build-report")
+        .arg(&report)
+        .arg("--event-log")
+        .arg(report::EVENT_LOG)
+        .arg(format!("--num-threads={}", runner.bcx.jobs()))
+        .arg("@.bargo/targets.args")
+        .current_dir(root);
+    // A running daemon learns of the graph bargo just wrote from the file
+    // system's change notifications, which can arrive after the build
+    // starts. It then has the previous graph, without this generation.
+    // buck2 names one missing target, not necessarily the generation's.
+    let stale = "Unknown target `";
+    // The Linux file watcher fails the next build when a symbolic link loop
+    // turns up under the project, ignored parts included (cargo's testsuite
+    // makes one in `target/`), and is fine again after.
+    let looped = [
+        "symbolic link loop about",
+        "Too many levels of symbolic links",
+    ];
+    let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
+    let mut tries = 0;
+    let output = loop {
+        // buck2 appends to an event log; `what-ran` reads only one build's.
+        let events = root.join(report::EVENT_LOG);
+        if events.exists() {
+            paths::remove_file(&events)?;
+        }
+        let output = buck2
+            .output()
+            .context("failed to run `buck2`; is it installed and on PATH?")?;
+        tries += 1;
+        let text = String::from_utf8_lossy(&output.stderr);
+        let watcher = tries == 1 && looped.iter().any(|l| text.contains(l));
+        if tries == 50 || !(text.contains(stale) || watcher) {
+            break output;
+        }
+        if tries == 20 {
+            // Still the old graph after 2 s: the daemon's watcher has lost
+            // events (seen in CI after a test run's churn under `target/`).
+            // A new daemon reads the files afresh.
+            let _ = Command::new("buck2")
+                .args(buck2_args.split_whitespace())
+                .arg("kill")
+                .current_dir(root)
+                .output();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let show = gctx.get_env(SHOW_BUCK2_ENV).is_ok_and(|v| v == "1");
+    if show {
+        gctx.shell().err().write_all(stderr.as_bytes())?;
+    } else {
+        warn_cache_uploads(gctx, &stderr)?;
+    }
+    if !output.status.success() {
+        let mut denied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for line in stderr.lines() {
+            let fields = line.split_once(seal::UNLISTED).map(|(_, rest)| rest);
+            let fields = fields.and_then(|rest| rest.strip_prefix('\t'));
+            if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
+                // In the workspace: recorded relative to its root.
+                let inside = path.strip_prefix(action::ROOT);
+                let path = inside.map_or(path, |p| p.trim_start_matches('/'));
+                denied
+                    .entry(unit.to_owned())
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+        }
+        if !denied.is_empty() {
+            return Ok(Round::Denied(denied));
+        }
+        if root.join(action::FAILED).is_dir() {
+            // Units failed: reported as cargo reports them.
+            return Ok(Round::Failed(read_report(&report).unwrap_or_default()));
+        }
+        if !show {
+            gctx.shell().err().write_all(stderr.as_bytes())?;
+        }
+        bail!(
+            "buck2 failed, and no unit did: its output is above\n\
+             note: bargo ran `buck2 {} build ...` in `{}`\n\
+             help: `buck2 log what-failed {}` there shows the failed step",
+            buck2_args.trim(),
+            root.display(),
+            report::EVENT_LOG,
+        );
+    }
+    Ok(Round::Built(read_report(&report)?))
+}
+
+/// Warns, once, when buck2 could not store results in the cache: the build
+/// still succeeds, so without this a broken cache only shows as slow builds.
+fn warn_cache_uploads(gctx: &GlobalContext, stderr: &str) -> CargoResult<()> {
+    let Some((failed, reason)) = failed_uploads(stderr) else {
+        return Ok(());
+    };
+    let address = gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE);
+    gctx.shell().warn(format!(
+        "{failed} result(s) could not be stored in the cache at {address}: {reason}\n\
+         note: the build is fine, but other checkouts will not reuse these results\n\
+         help: check the cache server's log; set {SHOW_BUCK2_ENV}=1 to see buck2's output"
+    ))
+}
+
+/// How many cache uploads buck2 reports failing, and why the first did.
+fn failed_uploads(stderr: &str) -> Option<(usize, &str)> {
+    let mut failures = stderr.lines().filter(|l| l.contains("Cache upload for"));
+    let first = failures.next()?;
+    let reason = first.split_once(" failed: ").map_or(first, |(_, why)| why);
+    Some((1 + failures.count(), reason))
+}
+
+/// The build's jobserver, for as long as buck2 runs: see [`action::JOBSERVER`].
+struct Jobserver {
+    path: PathBuf,
+    /// Holds the pipe open: a pipe no process has open loses its contents.
+    _pipe: std::fs::File,
+}
+
+impl Jobserver {
+    /// A jobserver with `jobs` tokens, or none where named pipes are not to hand.
+    fn new(project: &Path, jobs: u32) -> CargoResult<Option<Jobserver>> {
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+        let path = project.join(action::JOBSERVER);
+        // Left by a build that was killed, with however many tokens it had.
+        let _ = std::fs::remove_file(&path);
+        let made = Command::new("mkfifo").arg(&path).status();
+        if !made.is_ok_and(|status| status.success()) {
+            return Ok(None);
+        }
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
+        let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1).max(1)];
+        std::io::Write::write_all(&mut pipe, &tokens)?;
+        Ok(Some(Jobserver { path, _pipe: pipe }))
+    }
+}
+
+impl Drop for Jobserver {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// How a round of building ended, if it did not fail outright.
+enum Round {
+    /// Some units failed; the outputs of those that built.
+    Failed(BTreeMap<String, Outputs>),
+    /// Each unit's outputs.
+    Built(BTreeMap<String, Outputs>),
+    /// Build scripts, by unit name, and the paths they looked at that are
+    /// not listed for them.
+    Denied(BTreeMap<String, BTreeSet<String>>),
+}
+
+/// What is at `path`, for a build script's cache key.
+fn identity(path: &Path) -> CargoResult<String> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok("absent".to_owned());
+    };
+    let mut hash = Sha256::new();
+    if metadata.is_dir() {
+        // Reading a directory gives its entries' names, not their contents.
+        let entries = std::fs::read_dir(path)
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+        let names: BTreeSet<_> = entries.filter_map(|e| Some(e.ok()?.file_name())).collect();
+        for name in names {
+            hash.update(name.as_encoded_bytes()).update(b"\0");
+        }
+        return Ok(format!("dir-{}", hash.finish_hex()));
+    }
+    hash.update_path(path)?;
+    Ok(hash.finish_hex())
+}
+
+/// The commit checked out in the repository at `root`, which is what a
+/// script that read the repository learned. A clone of the same commit reads
+/// other files, packed otherwise. Uncommitted changes are not seen, as in
+/// the version stamps such scripts make.
+fn git_head(root: &Path) -> String {
+    static HEAD: OnceLock<String> = OnceLock::new();
+    HEAD.get_or_init(|| {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                format!("commit-{}", String::from_utf8_lossy(&out.stdout).trim())
+            }
+            _ => "absent".to_owned(),
+        }
+    })
+    .clone()
+}
+
+fn buck2_version() -> String {
+    let output = Command::new("buck2").arg("--version").output();
+    let version = output.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    version.unwrap_or_default()
+}
+
+/// Parses what `unit`'s build script printed, as it was saved to `stdout`.
+///
+/// `generated_out_dir` is the `OUT_DIR` the script saw; paths under it are
+/// reported relative to the unit's own `OUT_DIR` instead.
+fn parse_script_output(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    stdout: &[u8],
+    generated_out_dir: &Path,
+) -> CargoResult<BuildOutput> {
+    BuildOutput::parse(
+        stdout,
+        unit.pkg.library().map(|t| t.crate_name()),
+        &unit.pkg.to_string(),
+        generated_out_dir,
+        &runner.files().out_dir(unit),
+        runner.bcx.gctx.nightly_features_allowed,
+        unit.pkg.targets(),
+        &unit.pkg.rust_version().cloned(),
+    )
+}
+
+/// Makes a build script's parsed output available to the units that use it.
+fn record_script_output(runner: &BuildRunner<'_, '_>, unit: &Unit, output: BuildOutput) {
+    let metadata = runner.get_run_build_script_metadata(unit);
+    let mut outputs = runner.build_script_outputs.lock().unwrap();
+    outputs.insert(unit.pkg.package_id(), metadata, output);
+}
+
+/// Whether `unit`, a build script run, already has its output.
+fn script_known(runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    let hash = runner.get_run_build_script_metadata(unit);
+    runner
+        .build_script_outputs
+        .lock()
+        .unwrap()
+        .get(hash)
+        .is_some()
+}
+
+/// The libraries that doctests link, directly or through other libraries.
+fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
+    let mut found: Vec<&Unit> = Vec::new();
+    let mut todo: Vec<&Unit> = runner
+        .bcx
+        .roots
+        .iter()
+        .filter(|root| root.mode.is_doc_test())
+        .collect();
+    while let Some(unit) = todo.pop() {
+        for dep in runner.unit_deps(unit) {
+            let dep = &dep.unit;
+            if dep.target.is_lib() && !dep.mode.is_run_custom_build() && !found.contains(&dep) {
+                found.push(dep);
+                todo.push(dep);
+            }
+        }
+    }
+    found
+}
+
+/// Every unit to build, under a name that is the same in every checkout.
+fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<String, &'a Unit>> {
+    let mut units = BTreeMap::new();
+    // Sorted, so that which unsupported package is reported does not vary by run.
+    let graph = runner.bcx.unit_graph.keys();
+    for unit in graph.sorted_by_key(|u| (u.pkg.package_id(), u.target.name(), u.mode)) {
+        let mode = unit.mode;
+        if let Some(deps) = unit.pkg.manifest().metabuild()
+            && mode.is_run_custom_build()
+        {
+            // The script cargo generates, into the build directory. What is
+            // in it follows from the manifest and the dependencies' names,
+            // which the command and the package's digest already hold.
+            let deps_of_run = runner.unit_deps(unit).iter();
+            let script = deps_of_run
+                .map(|dep| &dep.unit)
+                .find(|dep| !dep.mode.is_run_custom_build() && dep.target.is_custom_build());
+            // None if a `links` override replaces the script: it never builds.
+            if let Some(script) = script {
+                custom_build::prepare_metabuild(runner, script, deps)?;
+            }
+        }
+        // Nothing to build: cargo only records a doctest unit, for
+        // `cargo test` to run rustdoc on once the build is done.
+        if mode.is_doc_test() {
+            continue;
+        }
+        let json = runner.bcx.build_config.intent.wants_doc_json_output();
+        if mode.is_doc_scrape() || (mode.is_doc() && json) {
+            bail!("{NO_DOC}\nhelp: build with {BACKEND_ENV}=cargo");
+        }
+        let id = runner.files().metadata(unit).unit_id();
+        let name: String = format!("{}-{}-{id}", unit.pkg.name(), unit.target.name())
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        units.insert(name, unit);
+    }
+    Ok(units)
+}
+
+/// Describes the `known` units for `rules.bzl`.
+fn export(
+    runner: &BuildRunner<'_, '_>,
+    units: &BTreeMap<String, &Unit>,
+    known: &BTreeSet<&str>,
+    overridden: &BTreeSet<&str>,
+    lock: &BargoLock,
+    docs: &doc::Plan<'_>,
+) -> CargoResult<Value> {
+    let gctx = runner.bcx.gctx;
+    let root = utf8(runner.bcx.ws.root())?;
+    let target_dir = runner.bcx.ws.target_dir();
+    let target_dir = utf8(target_dir.as_path_unlocked())?;
+    // On Windows the search path is PATH, which tools are found on too:
+    // rustup puts the toolchain's `dlltool` there. Its entries stay.
+    let mut inherited: BTreeSet<PathBuf> = gctx
+        .get_env_os(paths::dylib_path_envvar())
+        .filter(|_| paths::dylib_path_envvar() != "PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        // What cargo adds when nothing is inherited: see `Compilation::fill_env`.
+        let home = gctx
+            .get_env_os("HOME")
+            .map(|h| PathBuf::from(h).join("lib"));
+        inherited.extend(
+            home.into_iter()
+                .chain(["/usr/local/lib".into(), "/usr/lib".into()]),
+        );
+    }
+    // `[env]` names: cargo sets each unless the shell already has it, so it
+    // reaches rustc either way, explicitly or inherited.
+    let env_table: BTreeSet<String> = gctx
+        .get::<crate::context::EnvConfig>(["env"])?
+        .into_keys()
+        .collect();
+    let mut out_dirs = Vec::new();
+    for (name, unit) in units {
+        if overridden.contains(name.as_str()) {
+            continue;
+        }
+        // A script's `OUT_DIR` sits inside its unit's output, beside what it printed.
+        let script = unit.mode.is_run_custom_build();
+        out_dirs.push(OutDir {
+            path: utf8(&runner.files().out_dir(unit))?.to_owned(),
+            unit: name,
+            inside: script.then_some(action::SCRIPT_OUT_DIR),
+        });
+    }
+    // Longest first, so a directory nested in another is matched before it.
+    out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
+    let prefix = common_prefix(out_dirs.iter().map(|dir| dir.path.as_str()));
+
+    // The toolchain in use, if it is one of rustup's.
+    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
+    let rustup = sysroot
+        .parent()
+        .is_some_and(|dir| dir.ends_with("toolchains"));
+    let toolchain = sysroot.file_name().filter(|_| rustup);
+    let toolchain = toolchain.and_then(|name| name.to_str());
+
+    // The build scripts buck2 runs, by the hash cargo knows their output by.
+    let by_hash: BTreeMap<UnitHash, (&str, &Unit)> = units
+        .iter()
+        .filter(|(name, unit)| {
+            unit.mode.is_run_custom_build() && !overridden.contains(name.as_str())
+        })
+        .map(|(name, unit)| {
+            (
+                runner.get_run_build_script_metadata(unit),
+                (name.as_str(), *unit),
+            )
+        })
+        .collect();
+
+    // Libraries some dependents need only the metadata of, by the name of the
+    // action that emits it alone. Those dependents need not wait for code
+    // generation: cargo's pipelining, as two actions.
+    let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
+    let metas: BTreeMap<&str, String> = known
+        .iter()
+        .filter(|name| pipeline && runner.rmeta_required(units[**name]))
+        .map(|name| (*name, format!("{name}{META}")))
+        .collect();
+
+    let rustc = runner.bcx.rustc();
+    let wrapped = rustc.wrapper.is_some() || rustc.workspace_wrapper.is_some();
+    let extra = gctx.get_env(WRAPPER_ENV_ENV).unwrap_or_default();
+    let wrapper_reads = |key: &str| {
+        let names = WRAPPER_ENV
+            .iter()
+            .copied()
+            .chain(extra.split(',').map(str::trim));
+        names
+            .filter(|name| !name.is_empty())
+            .any(|name| match name.strip_suffix('*') {
+                Some(prefix) => key.starts_with(prefix),
+                None => key == name,
+            })
+    };
+
+    // What every action gets: forwarded from the shell, and the toolchain.
+    let mut base_env = BTreeMap::new();
+    for key in FORWARDED_ENV {
+        if let Ok(value) = gctx.get_env(key) {
+            base_env.insert((*key).to_owned(), json!([value]));
+        }
+    }
+    // Named, rustup does not go looking for a `rust-toolchain` file in
+    // every directory above the one a tool runs in.
+    if let Some(toolchain) = toolchain {
+        base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
+    }
+
+    // Digests of the packages' directories: the workspace is listed once.
+    let mut trees = tree::Trees::default();
+    trees.identity(runner.bcx.ws.root())?;
+    let mut exported = Vec::new();
+    for name in known {
+        let unit = units[*name];
+        let script = unit.mode.is_run_custom_build();
+        let (cmd, plan, plan_scripts) = command(runner, unit, &by_hash)?;
+        let mut paths = Rewriter {
+            root,
+            out_dirs: &out_dirs,
+            prefix,
+            own: name,
+            metas: &metas,
+            deps: Vec::new(),
+        };
+
+        let doc = unit.mode.is_doc();
+        let mut args = Vec::new();
+        let mut cmd_args = cmd.get_args().map(|a| a.to_str());
+        while let Some(arg) = cmd_args.next() {
+            let arg = arg.context("argument is not UTF-8")?;
+            if arg == "-o" && doc {
+                // cargo's documentation directory, which every crate shares:
+                // this unit writes its own, for `doc::uplift` to put there.
+                cmd_args.next();
+                args.extend([json!(["-o"]), json!([-1, format!("/{}", action::DOC_HTML)])]);
+                continue;
+            }
+            if arg == "-C" && !script {
+                let value = cmd_args.next().flatten().context("`-C` without a value")?;
+                // Incremental state is per checkout and would defeat the shared cache.
+                if !value.starts_with("incremental=") {
+                    args.extend([json!(["-C"]), paths.rewrite(value)]);
+                }
+                continue;
+            }
+            // Follows the terminal, and only changes how diagnostics are wrapped.
+            if arg.starts_with("--diagnostic-width=") && !script {
+                continue;
+            }
+            // A script runs in its package's directory, not the workspace root.
+            args.push(paths.rewrite(arg));
+        }
+
+        let mut env = base_env.clone();
+        for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
+            if let Ok(value) = gctx.get_env(key) {
+                env.insert(key.to_owned(), json!([value]));
+            }
+        }
+        // `cargo fix`'s rustc proxy reads these from the environment cargo
+        // runs in, which an action does not inherit.
+        let fix_proxy = cmd.get_envs().contains_key(FIX_PROXY_MARK);
+        for key in FIX_PROXY_ENV.iter().filter(|_| fix_proxy) {
+            if let Ok(value) = gctx.get_env(key) {
+                env.insert((*key).to_owned(), json!([value]));
+            }
+        }
+        if !script && wrapped {
+            for (key, value) in gctx.env().filter(|(key, _)| wrapper_reads(key)) {
+                env.insert(key.to_owned(), json!([value]));
+            }
+        }
+        for (key, value) in cmd.get_envs() {
+            let Some(value) = value else {
+                env.remove(key);
+                continue;
+            };
+            let value = value
+                .to_str()
+                .with_context(|| format!("`{key}` is not UTF-8"))?;
+            let value = if key == "CARGO" {
+                // Where bargo is installed differs between machines.
+                json!([format!("{}/{WRAPPER}", action::PROJECT)])
+            } else if key == paths::dylib_path_envvar() {
+                // Build-directory entries would name cargo's layout, which is
+                // not built. Inherited entries are the caller's, as a program
+                // calling `cargo run` passes its own on, and on macOS cargo
+                // adds dyld's defaults only when nothing was inherited: cargo
+                // fingerprints none of them, and rustc needs none.
+                let mut kept: Vec<PathBuf> = std::env::split_paths(value)
+                    .filter(|p| !p.starts_with(target_dir) && !inherited.contains(p))
+                    .collect();
+                if kept.is_empty() {
+                    // Never empty: a crate may read it with `env!`, and cargo's has entries.
+                    let info = runner.bcx.target_data.info(unit.kind);
+                    kept.push(info.sysroot_target_libdir.clone());
+                }
+                paths.rewrite(utf8(Path::new(&std::env::join_paths(kept)?))?)
+            } else {
+                // `OUT_DIR` is read by `include!`, which resolves a relative
+                // path against the source file rather than the working directory.
+                paths.rewrite(value)
+            };
+            env.insert(key.clone(), value);
+        }
+        // An action inherits nothing, and its key must not depend on which way
+        // an `[env]` value came: a program calling `cargo run` passes it on.
+        for key in &env_table {
+            if !env.contains_key(key)
+                && let Ok(value) = gctx.get_env(key)
+            {
+                env.insert(key.clone(), paths.rewrite(value));
+            }
+        }
+
+        if doc {
+            args.extend(docs.mode.crate_args());
+        }
+        // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
+        // reads is in `buck-out`, so it is mapped to the same place.
+        let out_dir = cmd.get_env("OUT_DIR").filter(|_| !script);
+        let out_dir = out_dir.as_deref().and_then(|dir| dir.to_str());
+        if let Some(to) = out_dir.and_then(|dir| cargo_remapped(&cmd, dir)) {
+            let dir = out_dir.expect("remapped only if set");
+            args.push(paths.rewrite(&format!("--remap-path-prefix={dir}={to}")));
+        }
+        let seed = docs
+            .previous(name, unit.kind)
+            .filter(|_| doc && docs.mode == doc::Mode::Chained)
+            .map(|previous| json!([paths.reference(previous), format!("/{}", action::DOC_HTML)]));
+
+        let script_outputs: Vec<Value> = plan_scripts
+            .iter()
+            .map(|name| json!([paths.reference(name)]))
+            .collect();
+
+        let program = Path::new(cmd.get_program());
+        let program = if script {
+            paths.rewrite(utf8(program)?)
+        } else {
+            json!([utf8(&paths::resolve_executable(program)?)?])
+        };
+        // Where cargo runs it: a build script in its package, rustc where
+        // the source paths it is given are relative to (`-Zroot-dir`).
+        let cwd = cmd.get_cwd().map(utf8).transpose()?;
+        let cwd = cwd.map(|cwd| paths.rewrite(cwd));
+        if script && cwd.is_none() {
+            bail!("build script `{name}` has no working directory");
+        }
+        let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
+        let sealed = script && cfg!(target_os = "macos") && seal != "off";
+        let mut reads = Vec::new();
+        if unit.pkg.package_id().source_id().is_path() {
+            // Anything else is downloaded, named by its version or commit.
+            let dir = unit.pkg.root();
+            let at = trees.identity(dir)?;
+            let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
+                Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
+                Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
+                Err(_) => utf8(dir)?.to_owned(),
+            };
+            reads.push(format!("{dir}={at}"));
+        }
+        for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            let name = Path::new(path).file_name().and_then(|name| name.to_str());
+            // Recorded before they were given.
+            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name)) {
+                continue;
+            }
+            let at = if path == lockfile::GIT_DIR {
+                git_head(runner.bcx.ws.root())
+            } else {
+                identity(&runner.bcx.ws.root().join(path))?
+            };
+            let path = if Path::new(path).is_absolute() {
+                path.to_owned()
+            } else {
+                format!("{}/{path}", action::ROOT)
+            };
+            reads.push(format!("{path}={at}"));
+        }
+        let full = json!({
+            "name": name,
+            "seal": sealed.then_some(name),
+            "strict": sealed && seal == "strict",
+            "reads": reads,
+            "script": script,
+            "program": program,
+            "cwd": cwd,
+            "args": args,
+            "env": env,
+            "deps": paths.deps,
+            "apply": (!plan.is_empty()).then(|| serde_json::to_string(&plan)).transpose()?,
+            "script_outputs": script_outputs,
+            "doc": doc,
+            "pages": doc.then(|| unit.target.crate_name()),
+            "seed": seed,
+            "linked": docs.linked.get(*name),
+        });
+        let mut full = full;
+        if let Some(meta) = metas.get(name) {
+            // In the crate hash: both actions need it, or dependents compiled
+            // against the metadata would not link with the library.
+            full["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
+            exported.push(metadata_only(&full, meta)?);
+        }
+        exported.push(full);
+    }
+    exported.extend(docs.merge_units(runner, units, &base_env)?);
+    let mut graph = json!({
+        "bargo": WRAPPER,
+        "epoch": EPOCH.to_string(),
+        "units": exported,
+    });
+    let generation = Sha256::new()
+        .update(graph.to_string().as_bytes())
+        .finish_hex();
+    graph["generation"] = json!(generation[..16]);
+    Ok(graph)
+}
+
+/// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
+/// any applies: as rustc does, the last whose prefix matches.
+fn cargo_remapped(cmd: &ProcessBuilder, path: &str) -> Option<String> {
+    let mut args = cmd.get_args().filter_map(|a| a.to_str());
+    let mut remapped = None;
+    while let Some(arg) = args.next() {
+        let mapping = match arg.strip_prefix("--remap-path-prefix") {
+            Some("") => args.next(),
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        let Some((from, to)) = mapping.and_then(|m| m.rsplit_once('=')) else {
+            continue;
+        };
+        if let Some(rest) = path.strip_prefix(from)
+            && at_path_end(rest)
+        {
+            remapped = Some(format!("{to}{rest}"));
+        }
+    }
+    remapped
+}
+
+/// The twin of a library's action that generates no code, named `name`.
+///
+/// Its `.rmeta` is what dependents compile against. `--emit=metadata` alone
+/// would leave out the MIR that generic and inline items need downstream, so
+/// it emits everything cargo's command does and skips code generation with
+/// `-Zno-codegen`, as buck2's own Rust rules do. That flag is unstable, hence
+/// `RUSTC_BOOTSTRAP`, which the full action must share: it changes the crate
+/// hash, and dependents compiled against this metadata link with that library.
+///
+/// The cost: such a library may use `#![feature]` on a stable toolchain,
+/// which cargo would refuse. Hence opt-in, with `BARGO_PIPELINE=on`.
+fn metadata_only(full: &Value, name: &str) -> CargoResult<Value> {
+    let mut meta = full.clone();
+    meta["name"] = json!(name);
+    let args = meta["args"].as_array_mut().context("unit without args")?;
+    args.push(json!(["-Zno-codegen"]));
+    meta["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
+    Ok(meta)
+}
+
+/// The command cargo would run for `unit`, and the [`Plan`] for adding what
+/// its build scripts print when the action runs, with the names of those
+/// scripts' units in the plan's order.
+///
+/// `by_hash` holds the scripts that buck2 runs. The output of any other - one
+/// replaced by a `links` override - is already known, and is added here.
+fn command<'a>(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    by_hash: &BTreeMap<UnitHash, (&'a str, &Unit)>,
+) -> CargoResult<(ProcessBuilder, Plan, Vec<&'a str>)> {
+    let gctx = runner.bcx.gctx;
+    let mut plan = Plan::default();
+    let mut names: Vec<&'a str> = Vec::new();
+    // The index in `plan.scripts` of the script whose unit is `name`.
+    let mut at = |plan: &mut Plan, name: &'a str, script: &Unit| {
+        names.iter().position(|n| *n == name).unwrap_or_else(|| {
+            names.push(name);
+            plan.scripts.push(apply::Script {
+                library_name: script.pkg.library().map(|t| t.crate_name()),
+                // Not the package id, which names the checkout for a path dependency.
+                package: format!("{} v{}", script.pkg.name(), script.pkg.version()),
+                nightly_features_allowed: gctx.nightly_features_allowed,
+                msrv: script.pkg.rust_version().map(ToString::to_string),
+                targets: ScriptTargets::from(script.pkg.targets()),
+            });
+            plan.scripts.len() - 1
+        })
+    };
+    let missing = |hash| format!("no build script output for {hash}");
+
+    if unit.mode.is_run_custom_build() {
+        let mut deps = runner.unit_deps(unit).iter();
+        let script = deps
+            .find(|d| !d.unit.mode.is_run_custom_build() && d.unit.target.is_custom_build())
+            .context("running a script not depending on an actual script")?;
+        let script_dir = runner.files().build_script_dir(&script.unit);
+        let out_dir = runner.files().out_dir(unit);
+        let mut cmd = custom_build::script_command(runner, unit, &script_dir, &out_dir)?;
+        let outputs = runner.build_script_outputs.lock().unwrap();
+        let mut known = Vec::new();
+        for dep in runner.unit_deps(unit) {
+            if !dep.unit.mode.is_run_custom_build() {
+                continue;
+            }
+            let hash = runner.get_run_build_script_metadata(&dep.unit);
+            let links = dep.unit.pkg.manifest().links().map(str::to_owned);
+            let name = dep.dep_name.unwrap_or(dep.unit.pkg.name()).to_string();
+            match by_hash.get(&hash) {
+                Some((script, script_unit)) => {
+                    let at = at(&mut plan, script, script_unit);
+                    plan.dep_metadata.push((at, links, name));
+                }
+                None => known.push((
+                    outputs.get(hash).with_context(|| missing(hash))?,
+                    links,
+                    name,
+                )),
+            }
+        }
+        let known = known.iter();
+        let known = known.map(|(output, links, name)| (*output, links.as_deref(), name.as_str()));
+        let any = gctx.cli_unstable().any_build_script_metadata;
+        upstream::apply_dep_metadata_env(&mut cmd, known, any);
+        plan.any_build_script_metadata = any;
+        return Ok((cmd, plan, names));
+    }
+
+    let doc = unit.mode.is_doc();
+    let mut cmd = if doc {
+        super::prepare_rustdoc(runner, unit)?
+    } else {
+        super::prepare_rustc(runner, unit)?
+    };
+    let outputs = runner.build_script_outputs.lock().unwrap();
+    // rustdoc links nothing: the job queue gives it its scripts' cfgs alone.
+    if let Some(scripts) = runner.build_scripts.get(unit).filter(|_| !doc) {
+        // A binary in a package that also has a library leaves `-l` to the library.
+        let pass_l_flag = unit.target.is_lib() || !unit.pkg.targets().iter().any(|t| t.is_lib());
+        let consumer = LinkConsumer::new(&unit.target, unit.mode);
+        let id = unit.pkg.package_id();
+        let mut known = Vec::new();
+        for (pkg, hash) in &scripts.to_link {
+            match by_hash.get(hash) {
+                Some((script, script_unit)) => {
+                    let at = at(&mut plan, script, script_unit);
+                    plan.to_link.push((at, *pkg == id));
+                }
+                None => known.push((
+                    outputs.get(*hash).with_context(|| missing(*hash))?,
+                    *pkg == id,
+                )),
+            }
+        }
+        upstream::apply_native_deps(&mut cmd, &known, pass_l_flag, &consumer);
+        plan.pass_l_flag = pass_l_flag;
+        plan.consumer = Some(consumer);
+
+        if let Some(host) = runner.files().host_dest() {
+            let mut known = Vec::new();
+            for (_, hash) in &scripts.plugins {
+                match by_hash.get(hash) {
+                    Some((script, script_unit)) => {
+                        let at = at(&mut plan, script, script_unit);
+                        plan.plugins.push(at);
+                    }
+                    None => known.push(outputs.get(*hash).with_context(|| missing(*hash))?),
+                }
+            }
+            upstream::apply_plugin_deps(&mut cmd, known.into_iter(), host)?;
+        }
+    }
+    let mut known = Vec::new();
+    for hash in runner.find_build_script_metadatas(unit).unwrap_or_default() {
+        match by_hash.get(&hash) {
+            Some((script, script_unit)) => {
+                let at = at(&mut plan, script, script_unit);
+                plan.custom.push(at);
+            }
+            None => known.extend(outputs.get(hash)),
+        }
+    }
+    upstream::apply_custom_flags(&mut cmd, known.into_iter());
+    Ok((cmd, plan, names))
+}
+
+/// Points cargo's `OUT_DIR` for a script at the directory buck2 built, so the
+/// path cargo hands to tests and `cargo run` exists.
+fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> CargoResult<()> {
+    let nominal = runner.files().out_dir(unit);
+    if nominal.is_symlink() {
+        paths::remove_file(&nominal)?;
+    } else if nominal.exists() {
+        paths::remove_dir_all(&nominal)?;
+    }
+    if let Some(parent) = nominal.parent() {
+        paths::create_dir_all(parent)?;
+    }
+    symlink_dir(built, &nominal).with_context(|| {
+        format!(
+            "failed to link `{}` to `{}`",
+            nominal.display(),
+            built.display()
+        )
+    })
+}
+
+/// Where actions find bargo, relative to buck2's project: a link to the
+/// running bargo. Its path is in every action's key, so it is the same
+/// wherever bargo is installed; what bargo's actions do is keyed by
+/// [`EPOCH`].
+const WRAPPER: &str = ".bargo/bin/bargo";
+
+/// Points [`WRAPPER`] at `exe`, replacing it in one step: another bargo may
+/// be building in this checkout.
+fn link_wrapper(root: &Path, exe: &Path) -> CargoResult<()> {
+    let link = root.join(WRAPPER);
+    if std::fs::read_link(&link).is_ok_and(|to| to == exe) {
+        return Ok(());
+    }
+    let dir = link.parent().expect("WRAPPER is in a directory");
+    paths::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".bargo.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    symlink_file(exe, &tmp)
+        .and_then(|()| std::fs::rename(&tmp, &link))
+        .with_context(|| format!("failed to link `{}` to `{}`", link.display(), exe.display()))
+}
+
+#[cfg(unix)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(original, link)
+}
+
+#[cfg(unix)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(windows)]
+fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(original, link)
+}
+
+/// A unit's output directory as cargo lays it out.
+struct OutDir<'a> {
+    path: String,
+    /// Name of the unit, whose buck2 output directory stands in for `path`.
+    unit: &'a str,
+    /// Set if `path` is a subdirectory of the unit's buck2 output.
+    inside: Option<&'static str>,
+}
+
+/// Turns the absolute paths in one unit's command into parts for `rules.bzl`.
+struct Rewriter<'a> {
+    root: &'a str,
+    /// Every unit's output directory, longest first.
+    out_dirs: &'a [OutDir<'a>],
+    /// What every path in `out_dirs` starts with: only where this occurs can
+    /// one of them match, which keeps the scan from trying each at each byte.
+    prefix: &'a str,
+    /// Name of the unit being rewritten.
+    own: &'a str,
+    /// Libraries with a metadata-only action, and its name.
+    metas: &'a BTreeMap<&'a str, String>,
+    /// Units whose output directory the command names, in order of first use.
+    deps: Vec<&'a str>,
+}
+
+impl<'a> Rewriter<'a> {
+    /// Splits `s` into literal text and references to output directories.
+    ///
+    /// rules.bzl makes those absolute, under [`action::PROJECT`].
+    fn rewrite(&mut self, s: &str) -> Value {
+        let mut parts = Vec::new();
+        let mut literal = String::new();
+        let mut rest = s;
+        'scan: while !rest.is_empty() {
+            let Some(at) = rest.find(self.prefix).filter(|_| !self.prefix.is_empty()) else {
+                literal.push_str(rest);
+                break;
+            };
+            literal.push_str(&rest[..at]);
+            rest = &rest[at..];
+            for dir in self.out_dirs {
+                if let Some(after) = rest.strip_prefix(dir.path.as_str())
+                    && at_path_end(after)
+                {
+                    literal = self.relative(&literal);
+                    if !literal.is_empty() {
+                        parts.push(json!(literal));
+                    }
+                    // A `.rmeta` comes from the metadata-only action, if
+                    // the library has one; anything else from the full one.
+                    let file = after.strip_prefix(std::path::is_separator).and_then(|f| {
+                        f.split(|c| matches!(c, ',' | ':') || std::path::is_separator(c))
+                            .next()
+                    });
+                    let meta = file.filter(|f| f.ends_with(".rmeta") && dir.inside.is_none());
+                    let meta = meta.and_then(|_| self.metas.get(dir.unit));
+                    let unit = meta.map_or(dir.unit, String::as_str);
+                    parts.push(json!(self.reference(unit)));
+                    literal = dir.inside.map(|sub| format!("/{sub}")).unwrap_or_default();
+                    rest = after;
+                    continue 'scan;
+                }
+            }
+            let next = rest.chars().next().unwrap();
+            literal.push(next);
+            rest = &rest[next.len_utf8()..];
+        }
+        if !literal.is_empty() || parts.is_empty() {
+            parts.push(json!(self.relative(&literal)));
+        }
+        Value::Array(parts)
+    }
+
+    /// -1 for the unit's own output directory, else an index into `deps`.
+    fn reference(&mut self, name: &'a str) -> i64 {
+        if name == self.own {
+            return -1;
+        }
+        let index = self
+            .deps
+            .iter()
+            .position(|d| *d == name)
+            .unwrap_or_else(|| {
+                self.deps.push(name);
+                self.deps.len() - 1
+            });
+        i64::try_from(index).expect("dependency count fits in i64")
+    }
+
+    /// Replaces the workspace root in literal text with [`action::ROOT`].
+    fn relative(&self, literal: &str) -> String {
+        let mut out = String::new();
+        let mut rest = literal;
+        while let Some(at) = rest.find(self.root) {
+            let after = &rest[at + self.root.len()..];
+            out.push_str(&rest[..at]);
+            out.push_str(if at_path_end(after) {
+                action::ROOT
+            } else {
+                self.root
+            });
+            rest = after;
+        }
+        out + rest
+    }
+}
+
+/// The longest string every one of `paths` starts with.
+fn common_prefix<'a>(mut paths: impl Iterator<Item = &'a str>) -> &'a str {
+    let Some(mut prefix) = paths.next() else {
+        return "";
+    };
+    for path in paths {
+        let same = prefix
+            .bytes()
+            .zip(path.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // Both are valid UTF-8 and equal up to `same`, but a multi-byte
+        // character may differ part-way through: back up to its start.
+        let same = (0..=same)
+            .rev()
+            .find(|i| prefix.is_char_boundary(*i))
+            .unwrap_or(0);
+        prefix = &prefix[..same];
+    }
+    prefix
+}
+
+/// Whether a matched directory ends here rather than being a prefix of a longer name.
+/// A separator is `/`, and on Windows `\\` too, as cargo's paths use there;
+/// `:` and `=` end a path in `-L dependency=PATH:...` and `--remap-path-prefix`.
+fn at_path_end(after: &str) -> bool {
+    after.is_empty() || after.starts_with(|c| c == ':' || c == '=' || std::path::is_separator(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at_path_end;
+    use super::failed_uploads;
+
+    #[test]
+    fn failed_cache_uploads_are_counted_with_the_first_reason() {
+        let stderr = "[..] Build ID: x\n\
+            2026-12-11T07:23:27Z  WARN buck2_execute::execute::cache_uploader: \
+            Cache upload for `5de7:142` failed: Upload for permission check: rpc status code: 13\n\
+            2026-12-11T07:23:28Z  WARN buck2_execute::execute::cache_uploader: \
+            Cache upload for `9ab1:142` failed: other\n\
+            BUILD SUCCEEDED\n";
+        assert_eq!(
+            failed_uploads(stderr),
+            Some((2, "Upload for permission check: rpc status code: 13"))
+        );
+        assert_eq!(failed_uploads("BUILD SUCCEEDED\n"), None);
+    }
+
+    #[test]
+    fn a_directory_ends_at_a_separator() {
+        assert!(at_path_end(""));
+        assert!(at_path_end("/libfoo.rmeta"));
+        assert!(at_path_end(":rest"));
+        // `--remap-path-prefix=FROM=TO`
+        assert!(at_path_end("=/cargo/build-dir"));
+        assert!(!at_path_end("-other/libfoo.rmeta"));
+        // Windows: cargo's paths there use `\\`.
+        assert_eq!(at_path_end("\\libfoo.rmeta"), cfg!(windows));
+    }
+}
+
+/// Where the cache is and how to reach it.
+struct Cache<'a> {
+    address: &'a str,
+    tls: bool,
+    /// On this machine, where what limits it is each connection's
+    /// throughput, not the network.
+    local: bool,
+}
+
+/// Checks the cache address: fails early, and helpfully, if nothing is
+/// listening there, and refuses to send a build over the network in the clear.
+///
+/// What comes back from the cache is linked into the build, so an
+/// unauthenticated cache on another host is as good as running its code.
+fn check_cache<'a>(gctx: &GlobalContext, address: &'a str) -> CargoResult<Option<Cache<'a>>> {
+    if address == CACHE_OFF {
+        return Ok(None);
+    }
+    let Some((scheme, host)) = address.split_once("://") else {
+        bail!("{CACHE_ENV} is `{address}`; expected `grpc://host:port` or `grpcs://host:port`");
+    };
+    let tls = match scheme {
+        "grpcs" => true,
+        "grpc" => false,
+        _ => bail!("{CACHE_ENV} is `{address}`; expected a `grpc://` or `grpcs://` address"),
+    };
+    let addrs: Vec<_> = host
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let local = !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback());
+    if !tls && !local && gctx.get_env(CACHE_INSECURE_ENV).is_err() {
+        bail!(
+            "refusing to use the build cache at `{address}` without TLS\n\
+             note: it is not on this machine, and what it returns is linked into the build\n\
+             help: use a `grpcs://` address, or set {CACHE_INSECURE_ENV}=1 to accept the risk"
+        );
+    }
+    let timeout = Duration::from_secs(2);
+    if !addrs
+        .iter()
+        .any(|a| TcpStream::connect_timeout(a, timeout).is_ok())
+    {
+        bail!(
+            "no build cache is listening on `{address}`\n\
+             note: the buck2 backend expects a REAPI cache such as bazel-remote\n\
+             help: start one, or point {CACHE_ENV} at it (for example {DEFAULT_CACHE})"
+        );
+    }
+    Ok(Some(Cache {
+        address,
+        tls,
+        local,
+    }))
+}
+
+/// buck2's project: in the target directory, out of the workspace's way.
+fn project_dir(runner: &BuildRunner<'_, '_>) -> PathBuf {
+    let target_dir = runner.bcx.ws.target_dir();
+    target_dir.as_path_unlocked().join("bargo")
+}
+
+/// Writes the buck2 project into `project`.
+fn write_project(
+    runner: &BuildRunner<'_, '_>,
+    project: &Path,
+    cache: Option<&Cache<'_>>,
+    graph: &Value,
+) -> CargoResult<()> {
+    let root = runner.bcx.ws.root();
+    let buckconfig = project.join(".buckconfig");
+    let config = format!(
+        "{GENERATED}\
+         [cells]\n\
+         root = .\n\
+         \n\
+         [buildfile]\n\
+         name = {BUILDFILE}\n\
+         \n\
+         [buck2]\n\
+         # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
+         # under load slows each compiler 1.4-1.75x; cargo does not lower them.\n\
+         macos_qos_class = skip_lowering\n\
+         \n\
+         [project]\n\
+         ignore = buck-out\n\
+         \n\
+         [build]\n\
+         execution_platforms = root//.bargo/platforms:cache\n\
+         \n\
+         [bargo]\n\
+         cache = {on}\n",
+        on = cache.is_some(),
+    );
+    let config = match cache {
+        None => config,
+        Some(Cache {
+            address,
+            tls,
+            local,
+        }) => {
+            // buck2's defaults are 100 connections of 100 requests each; a
+            // cache on this machine moves more over more, narrower connections.
+            let connections = if *local {
+                "max_connections = 400\n\
+                 max_concurrency_per_connection = 25\n"
+            } else {
+                ""
+            };
+            format!(
+                "{config}\n\
+                 [buck2_re_client]\n\
+                 action_cache_address = {address}\n\
+                 cas_address = {address}\n\
+                 engine_address = {address}\n\
+                 tls = {tls}\n\
+                 capabilities = false\n\
+                 {connections}"
+            )
+        }
+    };
+    let units = serde_json::to_string_pretty(graph)? + "\n";
+
+    let fresh = !buckconfig.exists();
+    paths::create_dir_all(project.join("buck-out"))?;
+    let exe = action::runner().context("no bargo binary to run buck2's actions")?;
+    link_wrapper(project, exe)?;
+    paths::create_dir_all(project.join(".bargo/platforms"))?;
+    // Unchanged files are left alone so the buck2 daemon keeps its state.
+    paths::write_if_changed(&buckconfig, config)?;
+    // buck2 takes the outermost `.buckconfig` as its root; this marker stops
+    // the search here, as the workspace may be a buck2 project of its own.
+    paths::write_if_changed(project.join(".buckroot"), "")?;
+    paths::write_if_changed(project.join(BUILDFILE), BUILD_FILE)?;
+    paths::write_if_changed(project.join(".bargo").join(BUILDFILE), GENERATED)?;
+    paths::write_if_changed(project.join(".bargo/rules.bzl"), RULES)?;
+    let platforms = project.join(".bargo/platforms");
+    paths::write_if_changed(platforms.join(BUILDFILE), PLATFORM_BUILD_FILE)?;
+    paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
+    paths::write_if_changed(project.join(".bargo/units.json"), units)?;
+    paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    if !WITNESS.is_empty() {
+        paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;
+    }
+    if fresh {
+        // `cargo clean` removed the project from under a buck2 daemon, which
+        // then refuses to build: its working directory is gone.
+        let _ = Command::new("buck2")
+            .arg("kill")
+            .current_dir(project)
+            .output();
+    }
+    Ok(())
+}
+
+/// What buck2 built for a unit, as paths relative to buck2's project.
+#[derive(Default)]
+struct Outputs {
+    /// The output directory, if it was asked for.
+    out: Option<String>,
+    /// What the tool wrote to stderr.
+    stderr: Option<String>,
+}
+
+/// Maps each unit name to its outputs, from buck2's build report.
+fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
+    let text = paths::read(report)?;
+    let report: Value = serde_json::from_str(&text)
+        .with_context(|| format!("failed to parse `{}`", report.display()))?;
+    let mut outputs = BTreeMap::new();
+    let results = report["results"]
+        .as_object()
+        .context("build report has no `results`")?;
+    for (target, result) in results {
+        let name = target.rsplit(':').next().unwrap_or(target);
+        let path = |key: &str| result["outputs"][key][0].as_str().map(str::to_owned);
+        outputs.insert(
+            name.to_owned(),
+            Outputs {
+                out: path("DEFAULT"),
+                stderr: path("stderr"),
+            },
+        );
+    }
+    Ok(outputs)
+}
+
+/// Copies a root unit's files from buck2's output to cargo's paths.
+///
+/// Copies rather than links: buck2 owns its outputs and may replace them.
+fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<()> {
+    for output in runner.outputs(unit)?.iter() {
+        if output.flavor == FileFlavor::Unremap {
+            // Describes how cargo's paths were trimmed: cargo's to write,
+            // not rustc's, as the job queue does before running rustc.
+            let mut content = Vec::new();
+            trim_paths::write_unremap_file(&mut content, runner, unit)?;
+            for dst in [Some(&output.path), output.hardlink.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                paths::create_dir_all(dst.parent().expect("an output is in a directory"))?;
+                paths::write_atomic(dst, &content)?;
+            }
+            continue;
+        }
+        let Some(file_name) = output.path.file_name() else {
+            continue;
+        };
+        let built = out.join(file_name);
+        if !built.is_file() {
+            continue;
+        }
+        for dst in [Some(&output.path), output.hardlink.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(parent) = dst.parent() {
+                paths::create_dir_all(parent)?;
+            }
+            if dst.exists() {
+                paths::remove_file(dst)?;
+            }
+            paths::copy(&built, dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints cargo's closing status line, worded as the job queue words it.
+fn finished(runner: &BuildRunner<'_, '_>) {
+    let profile = runner.bcx.profiles.base_profile();
+    let opt = if profile.opt_level.as_str() == "0" {
+        "unoptimized"
+    } else {
+        "optimized"
+    };
+    let debuginfo = match profile.debuginfo.into_inner() {
+        TomlDebugInfo::Full => " + full debuginfo",
+        TomlDebugInfo::Limited
+        | TomlDebugInfo::LineTablesOnly
+        | TomlDebugInfo::LineDirectivesOnly => " + partial debuginfo",
+        TomlDebugInfo::None => "",
+    };
+    let elapsed = util::elapsed(runner.bcx.gctx.invocation_instant().elapsed());
+    // Linked to the docs where the terminal supports it, as the job queue does.
+    let link =
+        runner.bcx.gctx.shell().err_hyperlink(
+            "https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles",
+        );
+    let message = format!(
+        "{link}`{}` profile [{opt}{debuginfo}]{link:#} target(s) in {elapsed}",
+        runner.bcx.build_config.requested_profile
+    );
+    // It doesn't really matter if this fails.
+    let _ = runner.bcx.gctx.shell().status("Finished", message);
+}
+
+fn utf8(path: &Path) -> CargoResult<&str> {
+    path.to_str()
+        .with_context(|| format!("path `{}` is not UTF-8", path.display()))
+}
