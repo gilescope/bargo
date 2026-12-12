@@ -537,6 +537,49 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     p.process(p.bin("nosy")).with_stdout_data(second).run();
 }
 
+/// A script running cargo, as Substrate's `wasm-builder` does, looks for
+/// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
+/// project directory among them. Learned, that path must then be allowed.
+#[cargo_test]
+fn build_script_looking_into_bargo_s_project_is_learned_and_allowed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // A member, as the runtime is: its directory is the script's to read,
+    // and `target/` is not in it.
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"nested\"]\n")
+        .file("nested/Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "nested/build.rs",
+            r#"
+                fn main() {
+                    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                    let found = out
+                        .ancestors()
+                        .filter(|dir| std::fs::File::open(dir.join(".cargo/config.toml")).is_ok())
+                        .count();
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "nested/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    // As many as cargo's job queue finds: none in bargo's project, the
+    // same above the workspace.
+    let ours = p.process(p.bin("nested")).exec_with_output().unwrap();
+    buck(&p, "build").env("BARGO_BACKEND", "cargo").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data(String::from_utf8(ours.stdout).unwrap())
+        .run();
+}
+
 #[cargo_test]
 fn build_script_read_outside_the_workspace_is_learned() {
     if let Some(reason) = seal_skip_reason() {

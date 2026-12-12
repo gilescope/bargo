@@ -1200,12 +1200,19 @@ fn export(
             if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name)) {
                 continue;
             }
+            // In bargo's own project, as when a script runs cargo, which looks
+            // for its configuration in every directory above where it runs.
+            let in_project = path
+                .strip_prefix(action::PROJECT)
+                .map(|rest| rest.trim_start_matches('/'));
             let at = if path == lockfile::GIT_DIR {
                 git_head(runner.bcx.ws.root())
+            } else if let Some(rest) = in_project {
+                identity(&project_dir(runner).join(rest))?
             } else {
                 identity(&runner.bcx.ws.root().join(path))?
             };
-            let path = if Path::new(path).is_absolute() {
+            let path = if Path::new(path).is_absolute() || in_project.is_some() {
                 path.to_owned()
             } else {
                 format!("{}/{path}", action::ROOT)
