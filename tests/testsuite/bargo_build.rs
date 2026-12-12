@@ -679,6 +679,48 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     p.process(p.bin("nosy")).with_stdout_data(second).run();
 }
 
+/// A checkout with no `Bargo.lock` starts from what another checkout on
+/// this machine learned, so its scripts are keyed as there at once and come
+/// from the cache, instead of running to be learned again.
+#[cargo_test]
+fn a_new_checkout_starts_from_what_another_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let checkout = |name: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+            .file("shared.txt", &shared)
+            .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+            .file(
+                "peeks/build.rs",
+                r#"
+                    fn main() {
+                        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                        let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                        println!("cargo::rustc-env=SHARED={}", text.trim());
+                    }
+                "#,
+            )
+            .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+            .build()
+    };
+    let a = checkout("a");
+    buck(&a, "build")
+        .with_stderr_contains("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .run();
+
+    let b = checkout("b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(shared).run();
+}
+
 /// A script running cargo, as Substrate's `wasm-builder` does, looks for
 /// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
 /// project directory among them. Learned, that path must then be allowed.

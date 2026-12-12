@@ -333,6 +333,7 @@ fn build(
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
     let mut lock = BargoLock::load(&runner.bcx.ws)?;
+    lock.seed(units.values().map(|unit| unit.pkg.package_id()));
 
     // Scripts replaced by a `links` override never run: their output is already known.
     let overridden: BTreeSet<&str> = units
