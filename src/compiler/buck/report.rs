@@ -30,8 +30,8 @@ use crate::compiler::custom_build::NEW_CARGO_WARNING_SYNTAX;
 use crate::compiler::custom_build::OLD_CARGO_WARNING_SYNTAX;
 use crate::compiler::custom_build::Severity;
 use crate::compiler::job_queue::DiagDedupe;
+use crate::compiler::job_queue::FixableWarnings;
 use crate::compiler::job_queue::WarningCount;
-use crate::compiler::job_queue::warning_count_message;
 use crate::compiler::unit::Unit;
 use crate::context::WarningHandling;
 
@@ -558,9 +558,9 @@ fn replay(
         let rendered = rendered.strip_suffix('\n').unwrap_or(&rendered);
         let emitted = dedupe.emit_diag(rendered)?;
         match diag.level.as_str() {
-            "warning" => seen.count.bump(lint && unit.is_local(), emitted, fixable),
+            "warning" => bump(&mut seen.count, lint && unit.is_local(), emitted, fixable),
             "error" => {
-                seen.count.disallow_fixable();
+                seen.count.fixable = FixableWarnings::NotAllowed;
                 seen.count.supplanted_by_errors = true;
             }
             _ => {}
@@ -720,4 +720,92 @@ fn save_digests(path: &Path, digests: &BTreeMap<String, String>) -> CargoResult<
         .map(|(name, digest)| format!("{name}\t{digest}\n"))
         .collect();
     paths::write(path, text)
+}
+
+/// Counts one warning; `local_lint` if it is a lint in a local package.
+///
+/// `DrainState::bump_warning_count`'s, copied rather than shared so that
+/// `job_queue` stays as upstream wrote it and merges cleanly; the
+/// `*_as_the_job_queue_does` tests keep the two in step.
+fn bump(count: &mut WarningCount, local_lint: bool, emitted: bool, fixable: bool) {
+    count.total += 1;
+    if local_lint {
+        count.lints += 1;
+    }
+    if !emitted {
+        count.duplicates += 1;
+    } else if fixable {
+        count.fixable = match count.fixable {
+            FixableWarnings::NotAllowed => FixableWarnings::NotAllowed,
+            FixableWarnings::Zero => FixableWarnings::Positive(1),
+            FixableWarnings::Positive(n) => FixableWarnings::Positive(n + 1),
+        };
+    }
+}
+
+/// The line summing up a unit's warnings, such as "`foo` (lib) generated 1
+/// warning". `DrainState::report_warning_count`'s, copied as [`bump`] is.
+fn warning_count_message(
+    unit: &Unit,
+    count: &WarningCount,
+    rustc_workspace_wrapper: &Option<std::path::PathBuf>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut message =
+        super::super::descriptive_pkg_name(&unit.pkg.name(), &unit.target, &unit.mode);
+    message.push_str(" generated ");
+    match count.total {
+        1 => message.push_str("1 warning"),
+        n => {
+            let _ = write!(message, "{n} warnings");
+        }
+    };
+    match count.duplicates {
+        0 => {}
+        1 => message.push_str(" (1 duplicate)"),
+        n => {
+            let _ = write!(message, " ({n} duplicates)");
+        }
+    }
+    // `cargo fix` only for a local unit with fixable warnings and no errors,
+    // and it has no option for build scripts or rustdoc.
+    let FixableWarnings::Positive(fixable) = count.fixable else {
+        return message;
+    };
+    if !unit.is_local()
+        || unit.target.is_custom_build()
+        || unit.mode.is_doc()
+        || unit.mode.is_doc_scrape()
+    {
+        return message;
+    }
+    let clippy = std::ffi::OsStr::new("clippy-driver");
+    let is_clippy = rustc_workspace_wrapper.as_ref().and_then(|x| x.file_stem()) == Some(clippy);
+    let command = if is_clippy {
+        "cargo clippy --fix"
+    } else {
+        "cargo fix"
+    };
+    let mut args = format!("{} -p {}", unit.target.description_named(), unit.pkg.name());
+    if unit.mode.is_rustc_test() && !(unit.target.is_test() || unit.target.is_bench()) {
+        args.push_str(" --tests");
+    }
+    let plural = if fixable > 1 { "s" } else { "" };
+    #[expect(clippy::disallowed_methods, reason = "consistency with clippy")]
+    let cli_lints = std::env::var_os("CLIPPY_ARGS")
+        .and_then(|lints| lints.into_string().ok())
+        .filter(|_| is_clippy)
+        // Clippy takes lints through the CLI, each flag separated by "__CLIPPY_HACKERY__".
+        .map(|lints| {
+            format!(
+                " -- {}",
+                lints.replace("__CLIPPY_HACKERY__", " ").trim_ascii_end()
+            )
+        })
+        .unwrap_or_default();
+    let _ = write!(
+        message,
+        " (run `{command} --{args}{cli_lints}` to apply {fixable} suggestion{plural})"
+    );
+    message
 }
