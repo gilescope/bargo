@@ -61,6 +61,9 @@ pub(super) struct BargoLock {
     seed: Learned,
     /// The commit checked out, as `git_head` names it.
     commit: String,
+    /// Names the commit whose reads this checkout last put in
+    /// [`LEARNED_FILE`], so that it does so once, not on every build.
+    shared_marker: PathBuf,
 }
 
 /// [`LEARNED_FILE`]: entries oldest first.
@@ -110,7 +113,8 @@ struct Package {
 
 impl BargoLock {
     /// Reads `Bargo.lock` from beside `Cargo.lock`; a missing file is empty.
-    pub(super) fn load(ws: &Workspace<'_>, commit: &str) -> CargoResult<Self> {
+    /// `project` is bargo's directory for the checkout's buck2 project.
+    pub(super) fn load(ws: &Workspace<'_>, commit: &str, project: &Path) -> CargoResult<Self> {
         let path = ws.lock_root().as_path_unlocked().join(FILE_NAME);
         let existed = path.exists();
         let loaded = read(&path)?;
@@ -132,6 +136,7 @@ impl BargoLock {
             machine_new: Contents::default(),
             seed,
             commit: commit.to_owned(),
+            shared_marker: project.join(".bargo/learned-commit"),
         })
     }
 
@@ -211,7 +216,14 @@ impl BargoLock {
     /// Writes the lockfile if this build learned anything.
     pub(super) fn save(mut self, gctx: &GlobalContext, buck2_version: &str) -> CargoResult<()> {
         self.save_machine(gctx)?;
+        // This commit's reads may be the machine's first even if nothing is
+        // new: a Bargo.lock older than the record never added them.
+        let shared = std::fs::read_to_string(&self.shared_marker).ok();
+        let first = shared.as_deref() != Some(self.commit.as_str());
         if self.current == self.loaded {
+            if first {
+                self.save_learned(gctx, true)?;
+            }
             return Ok(());
         }
         if let Some(flag) = gctx.locked_flag().filter(|_| !self.existed) {
@@ -240,7 +252,7 @@ impl BargoLock {
             .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
         let text = toml::to_string(&self.current).context("failed to serialize Bargo.lock")?;
         paths::write(&self.path, format!("{HEADER}{text}"))?;
-        self.save_learned(gctx)
+        self.save_learned(gctx, first)
     }
 }
 
@@ -284,12 +296,13 @@ impl BargoLock {
 impl BargoLock {
     /// Puts what this checkout learned in [`LEARNED_FILE`] under its commit,
     /// replacing what was there: a union would only grow.
-    fn save_learned(&self, gctx: &GlobalContext) -> CargoResult<()> {
+    /// `all`: every package, not only those whose entry changed.
+    fn save_learned(&self, gctx: &GlobalContext, all: bool) -> CargoResult<()> {
         let changed: Vec<&Package> = self
             .current
             .packages
             .iter()
-            .filter(|p| !self.loaded.packages.contains(p))
+            .filter(|p| all || !self.loaded.packages.contains(p))
             .collect();
         if changed.is_empty() {
             return Ok(());
@@ -322,7 +335,8 @@ impl BargoLock {
         file.set_len(0)?;
         file.rewind()?;
         file.write_all(format!("{LEARNED_HEADER}{text}").as_bytes())?;
-        Ok(())
+        paths::create_dir_all(self.shared_marker.parent().unwrap())?;
+        paths::write(&self.shared_marker, &self.commit)
     }
 }
 

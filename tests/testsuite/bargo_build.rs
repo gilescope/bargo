@@ -787,6 +787,46 @@ fn a_new_checkout_starts_from_what_was_learned_at_its_commit() {
     b.process(b.bin("peeks")).with_stdout_data(one).run();
 }
 
+/// A checkout that learned nothing new still shares what it knows for its
+/// commit, as one whose `Bargo.lock` predates the machine's record does.
+#[cargo_test]
+fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+        .file("shared.txt", &shared)
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                    let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                    println!("cargo::rustc-env=SHARED={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+    // As if `a` were built by a bargo that kept no record: it learns nothing
+    // new from here on, its Bargo.lock knowing it all.
+    let learned = paths::home().join(".cargo/bargo-learned.toml");
+    std::fs::remove_file(&learned).unwrap();
+    std::fs::remove_dir_all(a.root().join("target")).unwrap();
+    buck(&a, "build").run();
+    let text = std::fs::read_to_string(&learned).unwrap_or_default();
+    assert!(text.contains("shared.txt"), "not shared: {text:?}");
+}
+
 /// A script running cargo, as Substrate's `wasm-builder` does, looks for
 /// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
 /// project directory among them. Learned, that path must then be allowed.
