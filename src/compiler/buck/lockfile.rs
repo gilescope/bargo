@@ -32,11 +32,13 @@ use crate::workspace::Workspace;
 const FILE_NAME: &str = "Bargo.lock";
 /// Paths outside any workspace that build scripts on this machine look at.
 const MACHINE_FILE: &str = "bargo-observed.toml";
-/// What scripts were last learned to read in any checkout on this machine:
+/// What scripts were learned to read in checkouts on this machine, by commit:
 /// where a checkout with no `Bargo.lock` starts from, so that its scripts are
 /// keyed as in a sibling checkout at once, not run again to be learned.
 const LEARNED_FILE: &str = "bargo-learned.toml";
-const LEARNED_HEADER: &str = "# What build scripts were last learned to read, by package.\n\
+/// Commits kept for each package in [`LEARNED_FILE`], the oldest dropped first.
+const LEARNED_PER_PACKAGE: usize = 16;
+const LEARNED_HEADER: &str = "# What build scripts were learned to read, by package and commit.\n\
                               # Starts a checkout with no Bargo.lock. Written by bargo; safe to delete.\n";
 const MACHINE_HEADER: &str = "# What build scripts on this machine look at outside their workspace.\n\
                               # Written by bargo; safe to delete.\n";
@@ -56,7 +58,25 @@ pub(super) struct BargoLock {
     /// What this build learned for [`MACHINE_FILE`].
     machine_new: Contents,
     /// [`LEARNED_FILE`], when there is no `Bargo.lock` to start from.
-    seed: Contents,
+    seed: Learned,
+    /// The commit checked out, as `git_head` names it.
+    commit: String,
+}
+
+/// [`LEARNED_FILE`]: entries oldest first.
+#[derive(Default, Serialize, Deserialize)]
+struct Learned {
+    #[serde(default)]
+    version: u32,
+    #[serde(default, rename = "entry", skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<LearnedEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LearnedEntry {
+    commit: String,
+    #[serde(flatten)]
+    package: Package,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -90,7 +110,7 @@ struct Package {
 
 impl BargoLock {
     /// Reads `Bargo.lock` from beside `Cargo.lock`; a missing file is empty.
-    pub(super) fn load(ws: &Workspace<'_>) -> CargoResult<Self> {
+    pub(super) fn load(ws: &Workspace<'_>, commit: &str) -> CargoResult<Self> {
         let path = ws.lock_root().as_path_unlocked().join(FILE_NAME);
         let existed = path.exists();
         let loaded = read(&path)?;
@@ -100,8 +120,8 @@ impl BargoLock {
         // A file another version of bargo wrote that does not parse only
         // costs a script run: it is never a reason to fail.
         let seed = match existed {
-            true => Contents::default(),
-            false => read(&home.as_path_unlocked().join(LEARNED_FILE)).unwrap_or_default(),
+            true => Learned::default(),
+            false => read_learned(&home.as_path_unlocked().join(LEARNED_FILE)),
         };
         Ok(BargoLock {
             path,
@@ -111,18 +131,23 @@ impl BargoLock {
             machine: read(&machine)?,
             machine_new: Contents::default(),
             seed,
+            commit: commit.to_owned(),
         })
     }
 
     /// Starts each of `ids` from what another checkout learned of it, when
-    /// this one has no `Bargo.lock`. A path it names that the script no longer
-    /// reads costs at most a cache miss; one it misses is learned as ever.
+    /// this one has no `Bargo.lock`: at this commit if any did, as its
+    /// siblings are keyed, else the latest. A path it names that the script
+    /// does not read costs at most a cache miss; one it misses is learned.
     pub(super) fn seed(&mut self, ids: impl IntoIterator<Item = PackageId>) {
         for id in ids {
-            let known = self.current.packages.iter().any(|p| p.is(id));
-            let seeded = self.seed.packages.iter().find(|p| p.is(id));
-            if let Some(package) = seeded.filter(|_| !known) {
-                self.current.packages.push(package.clone());
+            if self.current.packages.iter().any(|p| p.is(id)) {
+                continue;
+            }
+            let mut of_id = self.seed.entries.iter().filter(|e| e.package.is(id));
+            let here = of_id.clone().find(|e| e.commit == self.commit);
+            if let Some(entry) = here.or_else(|| of_id.next_back()) {
+                self.current.packages.push(entry.package.clone());
             }
         }
     }
@@ -257,9 +282,8 @@ impl BargoLock {
 }
 
 impl BargoLock {
-    /// Puts what this checkout learned in [`LEARNED_FILE`], each package's
-    /// entry replacing the last: the latest is likeliest what a new checkout
-    /// will read, and a union would only grow.
+    /// Puts what this checkout learned in [`LEARNED_FILE`] under its commit,
+    /// replacing what was there: a union would only grow.
     fn save_learned(&self, gctx: &GlobalContext) -> CargoResult<()> {
         let changed: Vec<&Package> = self
             .current
@@ -277,15 +301,23 @@ impl BargoLock {
         let mut file = lock.file();
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        let mut merged: Contents = toml::from_str(&text).unwrap_or_default();
+        let mut merged: Learned = toml::from_str(&text).unwrap_or_default();
         for package in changed {
-            merged.packages.retain(|p| !p.same(package));
-            merged.packages.push(package.clone());
+            let entries = &mut merged.entries;
+            entries.retain(|e| !(e.package.same(package) && e.commit == self.commit));
+            entries.push(LearnedEntry {
+                commit: self.commit.clone(),
+                package: package.clone(),
+            });
+            let kept = entries.iter().filter(|e| e.package.same(package)).count();
+            let mut excess = kept.saturating_sub(LEARNED_PER_PACKAGE);
+            entries.retain(|e| {
+                let drop = excess > 0 && e.package.same(package);
+                excess -= usize::from(drop);
+                !drop
+            });
         }
         merged.version = 1;
-        merged
-            .packages
-            .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
         let text = toml::to_string(&merged).context("failed to serialize learned reads")?;
         file.set_len(0)?;
         file.rewind()?;
@@ -313,6 +345,12 @@ fn collapse_git(reads: BTreeSet<String>) -> BTreeSet<String> {
             }
         })
         .collect()
+}
+
+/// Reads [`LEARNED_FILE`]. Unreadable, it only costs script runs: empty.
+fn read_learned(path: &Path) -> Learned {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    toml::from_str(&text).unwrap_or_default()
 }
 
 fn read(path: &Path) -> CargoResult<Contents> {

@@ -332,7 +332,7 @@ fn build(
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
-    let mut lock = BargoLock::load(&runner.bcx.ws)?;
+    let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root))?;
     lock.seed(units.values().map(|unit| unit.pkg.package_id()));
 
     // Scripts replaced by a `links` override never run: their output is already known.

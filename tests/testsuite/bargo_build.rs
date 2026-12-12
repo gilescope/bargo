@@ -19,6 +19,7 @@ use crate::prelude::*;
 use cargo_test_support::Project;
 use cargo_test_support::ProjectBuilder;
 use cargo_test_support::basic_manifest;
+use cargo_test_support::git;
 use cargo_test_support::paths;
 use cargo_test_support::project;
 #[cfg(unix)]
@@ -719,6 +720,71 @@ fn a_new_checkout_starts_from_what_another_learned() {
         .with_stderr_contains("[..]remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("peeks")).with_stdout_data(shared).run();
+}
+
+/// What a script reads changes from commit to commit: a new checkout starts
+/// from what was learned at its own commit, not from the latest learned at
+/// another, which would key it differently from its siblings.
+#[cargo_test]
+fn a_new_checkout_starts_from_what_was_learned_at_its_commit() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let one = format!("one-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+        .file("which.txt", "one.txt")
+        .file("one.txt", &one)
+        .file("two.txt", "two\n")
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
+                    let which = std::fs::read_to_string(root.join("which.txt")).unwrap();
+                    let text = std::fs::read_to_string(root.join(which.trim())).unwrap();
+                    println!("cargo::rustc-env=READ={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("READ")); }"#)
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let clone = |name: &str| {
+        let p = project().at(name).no_manifest().build();
+        let status = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(a.root())
+            .arg(p.root())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        p
+    };
+    buck(&a, "build").run();
+
+    // Another commit, whose script reads another file: learned last.
+    let c = clone("c");
+    c.change_file("which.txt", "two.txt");
+    let mut repo = git2::Repository::open(c.root()).unwrap();
+    git::add(&repo);
+    let mut config = repo.config().unwrap();
+    config.set_str("user.name", "name").unwrap();
+    config.set_str("user.email", "email@example.com").unwrap();
+    git::commit(&mut repo);
+    buck(&c, "build").run();
+
+    let b = clone("b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `peeks`[..]")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(one).run();
 }
 
 /// A script running cargo, as Substrate's `wasm-builder` does, looks for
