@@ -6,6 +6,8 @@
 
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -19,6 +21,8 @@ use cargo_test_support::ProjectBuilder;
 use cargo_test_support::basic_manifest;
 use cargo_test_support::paths;
 use cargo_test_support::project;
+#[cfg(unix)]
+use cargo_util::Sha256;
 
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 
@@ -250,6 +254,65 @@ fn a_library_s_loose_objects_are_dropped_unless_kept() {
     let kept = workspace("kept", &answer).build();
     buck(&kept, "build").env("BARGO_LIB_OBJECTS", "keep").run();
     assert!(!objects(&kept).is_empty(), "no objects with the switch off");
+}
+
+/// An output that is in the cache is linked to the cache's copy of it, so a
+/// checkout's outputs cost no more disk than the cache already does.
+#[cfg(unix)]
+#[cargo_test]
+fn an_output_the_cache_holds_is_linked_to_the_cache_s_copy() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    // A cache directory laid out as bazbuck-local's: `cas/<hh>/<sha256>`.
+    let bytes = std::fs::read(a.bin("app")).unwrap();
+    let hex = Sha256::new().update(&bytes).finish_hex();
+    let cache = paths::root().join("cache");
+    let blob = cache.join("cas").join(&hex[..2]).join(&hex);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, &bytes).unwrap();
+    let ino = std::fs::metadata(&blob).unwrap().ino();
+    let linked = |p: &Project| {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .any(|e| e.metadata().unwrap().ino() == ino)
+    };
+
+    let b = workspace("b", &answer).build();
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    assert!(linked(&b), "no output of `b` is linked to the cache's copy");
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+    // buck2 is not upset by the swap, nor by its read-only file.
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.change_file("app/src/main.rs", "fn main() { println!(\"changed\"); }");
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.process(b.bin("app")).with_stdout_data("changed\n").run();
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        bytes,
+        "the cache's copy changed"
+    );
+
+    let c = workspace("c", &answer).build();
+    buck(&c, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "off")
+        .run();
+    assert!(!linked(&c), "`c` is linked though sharing is off");
 }
 
 /// cargo copies a workspace library's rlib into `target/debug`, where

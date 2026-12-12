@@ -33,6 +33,8 @@ mod doc;
 mod lockfile;
 mod report;
 mod seal;
+#[cfg(unix)]
+mod share;
 mod timing;
 mod tree;
 mod upstream;
@@ -159,6 +161,13 @@ const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 /// [`CACHE_ENV`] value for no remote cache: buck2's local one only, so
 /// nothing is shared between checkouts or kept between buck2 daemons.
 const CACHE_OFF: &str = "off";
+/// How an output the local cache holds shares its disk with the cache's copy:
+/// `clone` (the default on macOS), `link` (a read-only hard link; the link
+/// count says how many share it) or `off` (the default elsewhere).
+const SHARE_ENV: &str = "BARGO_SHARE_CACHE";
+/// Directory of the local cache whose blobs outputs share (`cas/<hh>/<sha256>`,
+/// uncompressed, as bazbuck-local keeps them). Defaults to bazbuck-local's.
+const CACHE_DIR_ENV: &str = "BARGO_CACHE_DIR";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
 
@@ -321,6 +330,8 @@ fn build(
     };
     let units = named_units(runner)?;
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
+    #[cfg(unix)]
+    let sharing = sharing(gctx, cache.as_ref())?;
     let mut lock = BargoLock::load(&runner.bcx.ws)?;
 
     // Scripts replaced by a `links` override never run: their output is already known.
@@ -454,6 +465,13 @@ fn build(
         }
         if again && failures.is_empty() {
             continue;
+        }
+        // Before anything is copied out of buck-out, so that the copies share too.
+        #[cfg(unix)]
+        if let Some((dir, mode)) = sharing.as_ref().filter(|_| failures.is_empty()) {
+            let art = project.join("buck-out/v2/art");
+            let shared = share::share(project, &art, dir, *mode)?;
+            tracing::debug!("{shared} bytes of outputs now share the cache's");
         }
 
         for name in all.iter().copied().filter(|_| failures.is_empty()) {
@@ -1688,6 +1706,35 @@ mod tests {
         // Windows: cargo's paths there use `\\`.
         assert_eq!(at_path_end("\\libfoo.rmeta"), cfg!(windows));
     }
+}
+
+/// The local cache's directory, and how outputs share its blobs: `None` when
+/// they do not.
+#[cfg(unix)]
+fn sharing(
+    gctx: &GlobalContext,
+    cache: Option<&Cache<'_>>,
+) -> CargoResult<Option<(PathBuf, share::Mode)>> {
+    let mode = match gctx.get_env(SHARE_ENV).ok().as_deref() {
+        Some("off") => return Ok(None),
+        Some("clone") => share::Mode::Clone,
+        Some("link") => share::Mode::Link,
+        None if cfg!(target_os = "macos") => share::Mode::Clone,
+        None => return Ok(None),
+        Some(other) => {
+            bail!("{SHARE_ENV} is `{other}`; expected `clone`, `link` or `off`")
+        }
+    };
+    let dir = match gctx.get_env_os(CACHE_DIR_ENV) {
+        Some(dir) => PathBuf::from(dir),
+        // Only a cache on this machine can be bazbuck-local's.
+        None if cache.is_some_and(|c| c.local) => match home::home_dir() {
+            Some(home) => home.join(".cache/bazbuck-local"),
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    Ok(dir.join("cas").is_dir().then_some((dir, mode)))
 }
 
 /// Where the cache is and how to reach it.
