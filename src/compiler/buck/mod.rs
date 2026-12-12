@@ -119,8 +119,8 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
 /// The library that watches what a build script looks at; empty where there
-/// is none. Built by `build.rs` from `witness.c`.
-const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness.dylib"));
+/// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
+const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
 /// Part of every action's command, so of its cache key: retires what earlier
 /// versions of bargo put in the cache.
 ///
@@ -1282,7 +1282,15 @@ fn export(
             bail!("build script `{name}` has no working directory");
         }
         let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
-        let sealed = script && cfg!(target_os = "macos") && seal != "off";
+        if seal == "strict" && !cfg!(target_os = "macos") {
+            bail!(
+                "{SEAL_ENV}=strict denies with macOS's sandbox-exec, which this system lacks\n\
+                 help: unset it to watch build scripts instead, or set it to `off`"
+            );
+        }
+        // Watched where there is a witness; denied (`strict`) on macOS.
+        let can = !WITNESS.is_empty() || seal == "strict";
+        let sealed = script && can && seal != "off";
         let mut reads = Vec::new();
         if unit.pkg.package_id().source_id().is_path() {
             // Anything else is downloaded, named by its version or commit.

@@ -627,8 +627,16 @@ fn observed_file(p: &Project) -> std::path::PathBuf {
 
 /// Why the sealing tests cannot run here, if they cannot.
 fn seal_skip_reason() -> Option<String> {
+    let watched = cfg!(target_os = "macos") || cfg!(all(target_os = "linux", target_env = "gnu"));
     skip_reason().or_else(|| {
-        (!cfg!(target_os = "macos")).then(|| "build scripts are only sealed on macOS".to_string())
+        (!watched).then(|| "build scripts are only watched on macOS and glibc Linux".to_string())
+    })
+}
+
+/// `strict` denies with `sandbox-exec`, which only macOS has.
+fn strict_skip_reason() -> Option<String> {
+    seal_skip_reason().or_else(|| {
+        (!cfg!(target_os = "macos")).then(|| "`BARGO_SEAL=strict` is macOS only".to_string())
     })
 }
 
@@ -637,7 +645,7 @@ fn seal_skip_reason() -> Option<String> {
 
 #[cargo_test]
 fn sealed_build_script_cannot_read_outside_the_workspace() {
-    if let Some(reason) = seal_skip_reason() {
+    if let Some(reason) = strict_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }
@@ -655,7 +663,7 @@ fn sealed_build_script_cannot_read_outside_the_workspace() {
 
 #[cargo_test]
 fn path_in_bargo_lock_is_readable_and_keyed() {
-    if let Some(reason) = seal_skip_reason() {
+    if let Some(reason) = strict_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }

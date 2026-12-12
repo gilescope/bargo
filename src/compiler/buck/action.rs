@@ -606,7 +606,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         paths::create_dir_all(out.join(DOC_HTML).join(crate_name))?;
     }
 
-    let sealed = sealed.filter(|_| cfg!(target_os = "macos"));
+    let sealed = sealed.filter(|_| cfg!(any(target_os = "macos", target_os = "linux")));
     // What a script may look at without it being recorded: its package, its
     // output, the other units' outputs, bargo's own files, and the toolchain.
     let mut given = Vec::new();
@@ -789,6 +789,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let path = roots.unroot_str(path);
                 writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
             }
+            // buck2 may keep a failed action's output: not a nested build's
+            // target directory, whatever else.
+            drop_caches(&out)?;
             return Ok(1);
         }
     }
