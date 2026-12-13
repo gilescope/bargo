@@ -19,6 +19,12 @@
 //! own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim (`witness.c`);
 //! on Linux, not inside statically linked programs (`witness_linux.c`).
 //! `strict` is macOS only.
+//!
+//! Apart from watching, every action is [confined](confinement): on macOS
+//! with `sandbox-exec`, no network, and writes only to the build's own
+//! directories; on Linux with Landlock, as far as the kernel's goes: writes
+//! as on macOS, and TCP (Linux 6.7 on), but not UDP nor sockets that are
+//! files, such as Docker's.
 
 use std::collections::BTreeSet;
 use std::path::Component;
@@ -152,6 +158,46 @@ fn normalize(path: &str) -> Option<String> {
         }
     }
     Some(normal.to_str()?.to_owned())
+}
+
+/// A `sandbox-exec` profile that denies nothing, for [`confinement`] to add to.
+pub(super) const ALLOW_ALL: &str = "(version 1)\n(allow default)\n";
+
+/// A rule of where a confined action may write: later rules win.
+#[derive(Debug, PartialEq)]
+pub(super) enum Write {
+    Allow(String),
+    Deny(String),
+}
+
+/// `sandbox-exec` rules that confine an action, whatever a crafted
+/// repository's build script or proc macro tries: no network, the cache on
+/// this machine included, beyond `cargo fix`'s servers at `ports` on this
+/// machine, and writes only as `writes` lets: each path writable if `true`,
+/// the later of two that cover a path deciding. Appended to a profile, as
+/// later rules win.
+///
+/// Not denied: talking to other programs through the system's services,
+/// beyond asking Launch Services to open something or Apple events to script
+/// it, either of which would run it outside.
+pub(super) fn confinement(writes: &[Write], ports: &[u16]) -> String {
+    let mut rules = "(deny network*)\n(deny file-write* (subpath \"/\"))\n".to_owned();
+    for port in ports {
+        rules += &format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n");
+    }
+    // `/dev/null`, terminals and the descriptors a process is handed.
+    rules += "(allow file-write* (subpath \"/dev\"))\n";
+    for write in writes {
+        let (rule, path) = match write {
+            Write::Allow(path) => ("allow", path),
+            Write::Deny(path) => ("deny", path),
+        };
+        rules += &format!("({rule} file-write* (subpath \"{}\"))\n", quote(path));
+    }
+    rules += "(deny mach-lookup\n\
+              \x20 (global-name \"com.apple.coreservices.launchservicesd\")\n\
+              \x20 (global-name \"com.apple.coreservices.appleevents\"))\n";
+    rules
 }
 
 /// A `sandbox-exec` profile that denies every read except the system,

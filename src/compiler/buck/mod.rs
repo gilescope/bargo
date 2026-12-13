@@ -41,6 +41,7 @@ mod upstream;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs as _;
 use std::path::Path;
@@ -103,6 +104,8 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 const BUILDFILE: &str = ".bargo.buck";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
+/// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
+const FIX_SERVER_ENV: [&str; 2] = [FIX_PROXY_MARK, "__CARGO_FIX_DIAGNOSTICS_SERVER"];
 /// What `cargo fix`'s proxy reads from cargo's own environment.
 const FIX_PROXY_ENV: &[&str] = &[
     "RUSTC_WORKSPACE_WRAPPER",
@@ -118,6 +121,10 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
 /// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
+/// `off` runs actions unconfined: `seal::confinement` on macOS, Landlock
+/// (`action::landlock`) on Linux. Read from the process's environment only,
+/// never from configuration a repository could carry, `[env]` included.
+const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
 const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
@@ -684,6 +691,7 @@ fn run_buck2(
     ];
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
+    let mut retried_expired = false;
     let output = loop {
         // buck2 appends to an event log; `what-ran` reads only one build's.
         let events = root.join(report::EVENT_LOG);
@@ -696,18 +704,22 @@ fn run_buck2(
         tries += 1;
         let text = String::from_utf8_lossy(&output.stderr);
         let watcher = tries == 1 && looped.iter().any(|l| text.contains(l));
-        if tries == 50 || !(text.contains(stale) || watcher) {
+        // A new daemon asks the cache again, which no longer lists the
+        // result; the action runs.
+        let expired = !retried_expired && outlived_the_cache(&text);
+        if tries == 50 || !(text.contains(stale) || watcher || expired) {
             break output;
+        }
+        if expired {
+            retried_expired = true;
+            kill_daemon(&buck2_args, root);
+            continue;
         }
         if tries == 20 {
             // Still the old graph after 2 s: the daemon's watcher has lost
             // events (seen in CI after a test run's churn under `target/`).
             // A new daemon reads the files afresh.
-            let _ = Command::new("buck2")
-                .args(buck2_args.split_whitespace())
-                .arg("kill")
-                .current_dir(root)
-                .output();
+            kill_daemon(&buck2_args, root);
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -758,6 +770,22 @@ fn run_buck2(
         );
     }
     Ok(Round::Built(read_report(&report)?))
+}
+
+/// Whether buck2 failed for a result its daemon knew of, but the cache has
+/// since evicted: a cache capped in size drops what is least used, and the
+/// daemon, which takes a result to live hours, cannot fetch it back.
+fn outlived_the_cache(stderr: &str) -> bool {
+    stderr.contains("expired in the RE CAS")
+}
+
+/// Stops the project's buck2 daemon; the next build starts a new one.
+fn kill_daemon(buck2_args: &str, root: &Path) {
+    let _ = Command::new("buck2")
+        .args(buck2_args.split_whitespace())
+        .arg("kill")
+        .current_dir(root)
+        .output();
 }
 
 /// Warns, once, when buck2 could not store results in the cache: the build
@@ -1124,6 +1152,8 @@ fn export(
     // Digests of the packages' directories: the workspace is listed once.
     let mut trees = tree::Trees::default();
     trees.identity(runner.bcx.ws.root())?;
+    let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
+    let fix_ports = primary.map(fix_ports).unwrap_or_default();
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -1192,10 +1222,12 @@ fn export(
                 env.insert(key.to_owned(), json!([value]));
             }
         }
+        // Units `cargo fix` runs its rustc proxy for: decided here, not by
+        // the unit's environment, which a repository's `[env]` adds to.
+        let fixing = !fix_ports.is_empty() && !script && !doc && runner.is_primary_package(unit);
         // `cargo fix`'s rustc proxy reads these from the environment cargo
         // runs in, which an action does not inherit.
-        let fix_proxy = cmd.get_envs().contains_key(FIX_PROXY_MARK);
-        for key in FIX_PROXY_ENV.iter().filter(|_| fix_proxy) {
+        for key in FIX_PROXY_ENV.iter().filter(|_| fixing) {
             if let Ok(value) = gctx.get_env(key) {
                 env.insert((*key).to_owned(), json!([value]));
             }
@@ -1206,6 +1238,9 @@ fn export(
             }
         }
         for (key, value) in cmd.get_envs() {
+            if !fixing && FIX_SERVER_ENV.contains(&key.as_str()) {
+                continue;
+            }
             let Some(value) = value else {
                 env.remove(key);
                 continue;
@@ -1371,6 +1406,7 @@ fn export(
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
             "drop_objects": objects_dropped,
+            "fix_ports": if fixing { fix_ports.as_slice() } else { &[] },
             "package": package_dir,
             "seed": seed,
             "linked": docs.linked.get(*name),
@@ -1399,6 +1435,21 @@ fn export(
 
 /// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
 /// any applies: as rustc does, the last whose prefix matches.
+/// The ports on this machine of `cargo fix`'s servers, from the rustc proxy
+/// `cargo fix` itself set up: never from a unit's environment, which a
+/// repository's `[env]` adds to.
+fn fix_ports(proxy: &ProcessBuilder) -> Vec<u16> {
+    let envs = proxy.get_envs();
+    let values = FIX_SERVER_ENV
+        .iter()
+        .filter_map(|key| envs.get(*key)?.as_ref());
+    let addresses = values.filter_map(|value| value.to_str()?.parse::<SocketAddr>().ok());
+    addresses
+        .filter(|address| address.ip().is_loopback())
+        .map(|address| address.port())
+        .collect()
+}
+
 fn cargo_remapped(cmd: &ProcessBuilder, path: &str) -> Option<String> {
     let mut args = cmd.get_args().filter_map(|a| a.to_str());
     let mut remapped = None;
@@ -1767,8 +1818,37 @@ fn at_path_end(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::FIX_SERVER_ENV;
     use super::at_path_end;
     use super::failed_uploads;
+    use super::fix_ports;
+    use super::outlived_the_cache;
+    use cargo_util::ProcessBuilder;
+
+    #[test]
+    fn a_daemon_that_outlived_the_cache_s_copy_is_recognised() {
+        let stderr = "Action failed: root//:num-traits-build-script-build-6306 (rustc ...)\n\
+            Internal error (stage: materialize_inputs_failed): Your build requires \
+            materializing an artifact that has expired in the RE CAS and Buck does not \
+            have it. This likely happened because your Buck daemon has been online for \
+            a long time.\n";
+        assert!(outlived_the_cache(stderr));
+        assert!(!outlived_the_cache(
+            "Action failed: root//:x\nerror[E0308]\n"
+        ));
+    }
+
+    #[test]
+    fn fix_ports_are_the_proxy_s_on_this_machine_only() {
+        let mut proxy = ProcessBuilder::new("cargo");
+        proxy.env(FIX_SERVER_ENV[0], "127.0.0.1:4100");
+        proxy.env(FIX_SERVER_ENV[1], "192.0.2.1:4101");
+        assert_eq!(fix_ports(&proxy), [4100]);
+        proxy.env(FIX_SERVER_ENV[1], "[::1]:4102");
+        assert_eq!(fix_ports(&proxy), [4100, 4102]);
+        proxy.env(FIX_SERVER_ENV[0], "not an address");
+        assert_eq!(fix_ports(&proxy), [4102]);
+    }
 
     #[test]
     fn failed_cache_uploads_are_counted_with_the_first_reason() {
@@ -2006,6 +2086,37 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    let unconfined = project.join(action::UNCONFINED);
+    match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
+        "off" => paths::write_if_changed(&unconfined, "")?,
+        "" | "on" => {
+            if unconfined.exists() {
+                paths::remove_file(&unconfined)?;
+            }
+            let warning = match action::unconfinable() {
+                Some(action::Unconfined::Wholly(why)) => Some(format!(
+                    "actions run unconfined: {why}\n\
+                     note: a build script or proc macro can then use the network, and \
+                     write outside the build\n\
+                     help: build with {CONFINE_ENV}=off to say that is intended, and \
+                     silence this"
+                )),
+                Some(action::Unconfined::Partly(why)) => Some(format!(
+                    "actions run only partly confined: {why}\n\
+                     help: a newer kernel confines them fully"
+                )),
+                None => None,
+            };
+            if let Some(warning) = warning {
+                runner.bcx.gctx.shell().warn(warning)?;
+            }
+        }
+        other => bail!(
+            "{CONFINE_ENV}={other} is not a setting\n\
+             help: use `on`, the default, or `off` to let actions use the network \
+             and write anywhere"
+        ),
+    }
     if !WITNESS.is_empty() {
         paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;
     }

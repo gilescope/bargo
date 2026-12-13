@@ -26,6 +26,8 @@ use cargo_test_support::paths;
 use cargo_test_support::project;
 #[cfg(unix)]
 use cargo_util::Sha256;
+#[cfg(target_os = "linux")]
+use landlock::{ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _};
 
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 
@@ -729,6 +731,293 @@ fn strict_skip_reason() -> Option<String> {
     seal_skip_reason().or_else(|| {
         (!cfg!(target_os = "macos")).then(|| "`BARGO_SEAL=strict` is macOS only".to_string())
     })
+}
+
+/// Why confinement cannot be tested here, if it cannot.
+fn confine_skip_reason() -> Option<String> {
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
+    skip_reason()
+        .or_else(|| (!confinable).then(|| "confinement is macOS and Linux only".to_string()))
+        .or_else(|| landlock_gap().map(str::to_owned))
+}
+
+/// Why this Linux kernel's Landlock cannot confine all bargo asks of it:
+/// writes, truncation and TCP, as bargo probes it.
+#[cfg(target_os = "linux")]
+fn landlock_gap() -> Option<&'static str> {
+    let full = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_write(ABI::V3))
+        .and_then(|ruleset| ruleset.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
+        .and_then(|ruleset| ruleset.create());
+    full.is_err()
+        .then_some("this kernel's Landlock cannot confine writes and TCP (Linux 6.7 on)")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn landlock_gap() -> Option<&'static str> {
+    None
+}
+
+/// Whether bargo warns here that actions run unconfined, wholly or in part.
+fn unconfinable_here() -> bool {
+    !cfg!(any(target_os = "macos", target_os = "linux")) || landlock_gap().is_some()
+}
+
+/// A build script that tries the network, at a port the test listens on, and
+/// to listen itself, as one serving forged results would; and to write
+/// `targets`; its binary prints what it managed.
+fn tries_to_get_out(targets: &[&Path], listener: &std::net::TcpListener) -> Project {
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let mut got = Vec::new();
+                if std::net::TcpStream::connect(("127.0.0.1", {port})).is_ok() {{
+                    got.push("network".to_string());
+                }}
+                if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {{
+                    got.push("listen".to_string());
+                }}
+                let targets: &[&str] = &{targets:?};
+                for target in targets {{
+                    if std::fs::write(target, "planted").is_ok() {{
+                        got.push(target.to_string());
+                    }}
+                }}
+                let out = std::env::var("OUT_DIR").unwrap();
+                std::fs::write(format!("{{out}}/own.txt"), "fine").expect("its own output");
+                println!("cargo::rustc-env=GOT={{}}", got.join(","));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file("Cargo.toml", &basic_manifest("escape", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("got [{}]", env!("GOT")); }"#,
+        )
+        .build()
+}
+
+/// A crafted repository's build script, or a proc macro, runs as the user.
+/// Confined, it can neither reach the network, the cache on this machine
+/// included, nor write outside the build: not the home directory, not
+/// bargo's own files, which run every action.
+#[cargo_test]
+fn build_script_is_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = paths::root().join("outside.txt");
+    // `project()`'s root.
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!outside.exists());
+    assert!(!bargo_s.exists());
+}
+
+/// Only bargo decides that a build is `cargo fix`'s: a repository's `[env]`
+/// naming its servers opens neither their port nor the workspace.
+#[cargo_test]
+fn env_config_naming_fix_servers_opens_nothing() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let source = paths::root().join("foo/src/planted.rs");
+    let p = tries_to_get_out(&[&source], &listener);
+    p.change_file(
+        ".cargo/config.toml",
+        &format!(
+            "[env]\n\
+             __CARGO_FIX_PLZ = \"{address}\"\n\
+             __CARGO_FIX_DIAGNOSTICS_SERVER = \"{address}\"\n"
+        ),
+    );
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!source.exists());
+}
+
+/// A confined script that runs `$CARGO`, as substrate's wasm-builder does,
+/// has it work offline: what it needs was fetched before the build, and
+/// asking the network would only fail.
+#[cargo_test]
+fn confined_script_s_cargo_is_offline() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                // {nonce}
+                fn main() {{
+                    let offline = std::env::var("CARGO_NET_OFFLINE").unwrap_or_default();
+                    println!("cargo::rustc-env=OFFLINE={{offline}}");
+                }}
+            "#,
+                nonce = nonce(),
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("offline [{}]", env!("OFFLINE")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data("offline [true]\n")
+        .run();
+}
+
+/// `BARGO_CONFINE=off`, from the environment alone, for a script that needs
+/// out: one that downloads what it builds.
+#[cargo_test]
+fn confine_off_lets_a_script_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[], &listener);
+    buck(&p, "build").env("BARGO_CONFINE", "off").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got [network,listen]\n")
+        .run();
+}
+
+/// Where nothing confines actions (no Landlock, no `sandbox-exec`, Windows)
+/// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
+/// Where confinement works it says nothing.
+#[cargo_test]
+fn build_that_cannot_confine_warns() {
+    if let Some(reason) = skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let warning = "[WARNING] actions run [..]confined: [..]";
+    if !unconfinable_here() {
+        buck(&p, "build")
+            .with_stderr_does_not_contain(warning)
+            .run();
+    } else {
+        buck(&p, "build").with_stderr_contains(warning).run();
+    }
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "off")
+        .with_stderr_does_not_contain("[..]unconfined[..]")
+        .run();
+}
+
+/// A confined script that fails for being denied says it was confined: the
+/// script rarely says why it wanted what was denied.
+#[cargo_test]
+fn confined_script_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Writable but for the confinement.
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("fails", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!("fn main() {{ std::fs::write({outside:?}, \"\").unwrap() }}"),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .with_stderr_contains(
+            "[HELP] if it needs more, and you trust it, build with BARGO_CONFINE=off: \
+             what it builds is then shared with every checkout on this machine",
+        )
+        .run();
+}
+
+/// A proc macro runs in rustc, confined as a build script is, and failing
+/// for a denial says so too.
+#[cargo_test]
+fn confined_proc_macro_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "user"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                writes = { path = "writes" }
+            "#,
+        )
+        .file("src/main.rs", "writes::writes!(); fn main() {}")
+        .file(
+            "writes/Cargo.toml",
+            r#"
+                [package]
+                name = "writes"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "writes/src/lib.rs",
+            &format!(
+                r#"
+                    // {nonce}
+                    #[proc_macro]
+                    pub fn writes(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                        std::fs::write({outside:?}, "").unwrap();
+                        Default::default()
+                    }}
+                "#,
+                nonce = nonce(),
+            ),
+        )
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .run();
+    assert!(!outside.exists());
 }
 
 // These run `strict`: whether a denial is also learned depends on the
@@ -2618,8 +2907,12 @@ fn as_cargo_runs_under_rustup_like_its_proxy() {
 fn doc_builds_with_buck2_by_default() {
     require_buck!();
     let p = workspace("foo", "14").build();
-    p.cargo("doc --no-deps")
-        .env_remove("BARGO_BACKEND")
+    let mut doc = p.cargo("doc --no-deps");
+    if unconfinable_here() {
+        // Its own warning, not the one about the backend.
+        doc.env("BARGO_CONFINE", "off");
+    }
+    doc.env_remove("BARGO_BACKEND")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
         .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: [..]")
@@ -2843,8 +3136,12 @@ fn compare_with_job_queue(p: &Project, steps: &[Step<'_>], canon: fn(&str) -> St
                 Step::Run(args) => {
                     let mut e = buck(p, args);
                     e.env("BARGO_BACKEND", backend);
-                    // Only what cargo would print.
+                    // Only what cargo would print: not the warning that
+                    // actions run unconfined, where Landlock cannot confine.
                     e.env_remove("BARGO_SHOW_BUCK2");
+                    if unconfinable_here() {
+                        e.env("BARGO_CONFINE", "off");
+                    }
                     let out = e.build_command().output().unwrap();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     transcript.push_str(&format!("$ cargo {args}  [{}]\n", out.status));
@@ -3292,6 +3589,43 @@ fn editing_a_sister_git_checkout_rebuilds_it() {
     lib.change_file("setting.txt", "2");
     buck(&p, "build").run();
     p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
+}
+
+/// Under `cargo fix` only the crates it fixes may write the workspace: not
+/// a build script, nor the repository or bargo's files.
+#[cargo_test]
+fn fix_lets_only_the_fixed_crates_write_the_workspace() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let source = paths::root().join("foo/src/planted.rs");
+    let git = paths::root().join("foo/.git/planted");
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[&source, &git, &bargo_s], &listener);
+    std::fs::create_dir_all(p.root().join(".git")).unwrap();
+    buck(&p, "fix --allow-no-vcs").run();
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!source.exists() && !git.exists() && !bargo_s.exists());
+}
+
+/// A misspelt setting is refused, never taken as `on` or `off`.
+#[cargo_test]
+fn confine_setting_unknown_is_refused() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "no")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_CONFINE=no is not a setting\n[..]")
+        .run();
 }
 
 /// `cargo fix` on buck2 too, not on the job queue beside it, which would
