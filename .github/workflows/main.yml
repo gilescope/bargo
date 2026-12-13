@@ -4,6 +4,11 @@ on:
   pull_request:
     branches:
       - "**"
+  # bargo: a PR restores only its own caches and the default branch's, so
+  # without a run here each PR's build cache starts empty.
+  push:
+    branches:
+      - master
 
 defaults:
   run:
@@ -298,6 +303,9 @@ jobs:
       run: cargo test -p cargo --test testsuite -- --skip close_output_during_drain
       env:
         BARGO_TEST_BACKEND: buck
+        # Thousands of throwaway test crates would evict the results worth
+        # keeping from the job's size-capped cache.
+        BARGO_CACHE_ADDRESS: "off"
     # The testsuite generates a huge amount of data, and fetch-smoke-test was
     # running out of disk space.
     - name: Clear test output
