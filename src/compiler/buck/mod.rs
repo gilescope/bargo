@@ -333,6 +333,7 @@ fn build(
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
     let repo = git_repo(root);
+    refuse_links(project)?;
     let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root), repo.as_deref(), project)?;
     lock.seed(units.values().map(|unit| unit.pkg.package_id()));
 
@@ -1886,6 +1887,44 @@ fn check_cache<'a>(gctx: &GlobalContext, address: &'a str) -> CargoResult<Option
 fn project_dir(runner: &BuildRunner<'_, '_>) -> PathBuf {
     let target_dir = runner.bcx.ws.target_dir();
     target_dir.as_path_unlocked().join("bargo")
+}
+
+/// Refuses a link where bargo writes its project: one that came with the
+/// checkout would send bargo's and buck2's writes anywhere. bargo's own links
+/// are in `.bargo/bin`, which is not looked in.
+fn refuse_links(project: &Path) -> CargoResult<()> {
+    let refuse = |path: &Path| -> CargoResult<()> {
+        let kind = match std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            true => "directory",
+            false => "file",
+        };
+        bail!(
+            "`{}` is a link, not a {kind} bargo made\n\
+             note: bargo writes its project there, so a link sends the writes elsewhere; \
+             it may have come with the checkout\n\
+             help: remove the link, and bargo makes its own {kind}",
+            path.display()
+        )
+    };
+    for dir in [
+        project.to_owned(),
+        project.join(".bargo"),
+        project.join(".bargo/platforms"),
+    ] {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.is_symlink() {
+            return refuse(&dir);
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_symlink() {
+                return refuse(&entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes the buck2 project into `project`.

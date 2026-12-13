@@ -16,6 +16,8 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::io::Seek as _;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -140,11 +142,27 @@ impl BargoLock {
         let path = ws.lock_root().as_path_unlocked().join(FILE_NAME);
         let existed = path.exists();
         let loaded = read(&path)?;
+        refuse_outside(&path, &loaded)?;
         let current = Contents::clone(&loaded);
         let home = ws.gctx().cargo_home();
         let machine_path = project.join(OBSERVED);
-        let machine_existed = machine_path.exists();
-        let machine = read(&machine_path)?;
+        let machine_existed = match planted(&machine_path) {
+            Some(why) => {
+                ws.gctx().shell().warn(format!(
+                    "ignored `{}`: bargo did not write it ({why})\n\
+                     note: it names paths on this machine for build scripts to read, \
+                     so only bargo may write it; this one may have come with the checkout\n\
+                     help: bargo writes it again from what the scripts read",
+                    machine_path.display()
+                ))?;
+                false
+            }
+            None => machine_path.exists(),
+        };
+        let machine = match machine_existed {
+            true => read(&machine_path)?,
+            false => Contents::default(),
+        };
         // A file another version of bargo wrote that does not parse only
         // costs a script run: it is never a reason to fail.
         let seed = match (existed && machine_existed) || repo.is_none() {
@@ -327,7 +345,12 @@ impl BargoLock {
             .sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
         let text = toml::to_string(&self.machine).context("failed to serialize observations")?;
         paths::create_dir_all(self.machine_path.parent().unwrap())?;
-        paths::write(&self.machine_path, format!("{OBSERVED_HEADER}{text}"))
+        paths::write(&self.machine_path, format!("{OBSERVED_HEADER}{text}"))?;
+        // Readable by its owner alone, as git never checks a file out: see [`planted`].
+        #[cfg(unix)]
+        std::fs::set_permissions(&self.machine_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to restrict `{}`", self.machine_path.display()))?;
+        Ok(())
     }
 }
 
@@ -425,6 +448,62 @@ fn collapse_git(reads: BTreeSet<String>) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether `path`, from `Bargo.lock`, is the workspace's own: relative, and
+/// above the workspace only as one of the [`UPWARD`](super::UPWARD) lookups.
+/// `Bargo.lock` comes with the repository, so whoever wrote the repository
+/// chose its paths: one elsewhere would be read and keyed on every machine
+/// that builds it.
+fn in_workspace(path: &str) -> bool {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || drive {
+        return false;
+    }
+    let rest = path.trim_start_matches("../");
+    if rest.len() != path.len() {
+        return super::UPWARD.contains(&rest);
+    }
+    !rest.split('/').any(|part| part == "..")
+}
+
+/// Refuses a `Bargo.lock` naming a path that is not [`in_workspace`].
+fn refuse_outside(path: &Path, contents: &Contents) -> CargoResult<()> {
+    for package in &contents.packages {
+        let reads = package.read.iter().chain(&package.compile_read);
+        if let Some(read) = reads.into_iter().find(|read| !in_workspace(read)) {
+            bail!(
+                "`{}` lists `{read}` as read by `{} {}`, outside the workspace\n\
+                 note: `{FILE_NAME}` comes with the repository, so it may name only \
+                 the workspace's files; this machine's are learned into `{OBSERVED}` \
+                 in bargo's directory in the target directory\n\
+                 help: remove the entry: a build script that reads it has it learned again",
+                path.display(),
+                package.name,
+                package.version,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Why `path` is not a file bargo wrote, if it is not. Git checks a file out
+/// readable by all, and bargo writes [`OBSERVED`] readable by its owner
+/// alone, so one that came with a checkout is told apart. Windows has no such
+/// mode: there a file that came with the checkout is not told apart.
+fn planted(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.is_symlink() {
+        return Some("it is a link".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Some(format!("mode {mode:o}, where bargo writes 600"));
+        }
+    }
+    None
+}
+
 /// Reads [`LEARNED_FILE`]. Unreadable, it only costs script runs: empty.
 fn read_learned(path: &Path) -> Learned {
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -476,6 +555,33 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_workspace_s_paths_are_shared() {
+        let shared = [
+            "build.rs",
+            ".git",
+            "a/b.txt",
+            "../.cargo/config.toml",
+            "../../Cargo.toml",
+        ];
+        for path in shared {
+            assert!(in_workspace(path), "{path}");
+        }
+        let machine = [
+            "/etc/hosts",
+            "../outside.txt",
+            "a/../../outside.txt",
+            "../.cargo/credentials.toml",
+            "../../.ssh/id_ed25519",
+            "",
+            r"C:\Windows\x",
+            r"..\outside.txt",
+        ];
+        for path in machine {
+            assert!(!in_workspace(path), "{path}");
+        }
+    }
 
     #[test]
     fn reads_under_the_repository_collapse_to_it() {
