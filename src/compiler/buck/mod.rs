@@ -192,7 +192,6 @@ load(\":defs.bzl\", \"cache_platform\")\n\
 cache_platform(\n    \
     name = \"cache\",\n    \
     cache = read_root_config(\"bargo\", \"cache\", \"true\") == \"true\",\n    \
-    upload = read_root_config(\"bargo\", \"upload\", \"true\") == \"true\",\n    \
     visibility = [\"PUBLIC\"],\n\
 )\n";
 
@@ -1425,6 +1424,9 @@ fn export(
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
+        // In every action's key: what an unconfined action made it could
+        // have forged, so a confined build must never take it.
+        "unconfined": runner.bcx.gctx.get_env(CONFINE_ENV).is_ok_and(|v| v == "off"),
         "units": exported,
     });
     let generation = Sha256::new()
@@ -2016,11 +2018,6 @@ fn write_project(
     graph: &Value,
 ) -> CargoResult<()> {
     let root = runner.bcx.ws.root();
-    let confine = runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default();
-    let gap = action::unconfinable();
-    // What an action made with confinement turned off it could have forged,
-    // so it is never shared: read from the cache, but not written to it.
-    let upload = cache.is_some() && confine != "off";
     let buckconfig = project.join(".buckconfig");
     let config = format!(
         "{GENERATED}\
@@ -2042,8 +2039,7 @@ fn write_project(
          execution_platforms = root//.bargo/platforms:cache\n\
          \n\
          [bargo]\n\
-         cache = {on}\n\
-         upload = {upload}\n",
+         cache = {on}\n",
         on = cache.is_some(),
     );
     let config = match cache {
@@ -2093,14 +2089,10 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
-    let unconfined = project.join(action::UNCONFINED);
-    match confine {
-        "off" => paths::write_if_changed(&unconfined, "")?,
+    match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
+        "off" => {}
         "" | "on" => {
-            if unconfined.exists() {
-                paths::remove_file(&unconfined)?;
-            }
-            let warning = match gap {
+            let warning = match action::unconfinable() {
                 Some(action::Unconfined::Wholly(why)) => Some(format!(
                     "actions run unconfined: {why}\n\
                      note: a build script or proc macro can then use the network, and \

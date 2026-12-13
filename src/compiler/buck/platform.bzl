@@ -16,8 +16,7 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
             local_enabled = True,
             remote_enabled = False,
             remote_cache_enabled = ctx.attrs.cache,
-            # Off where actions ran unconfined: what they made is not shared.
-            allow_cache_uploads = ctx.attrs.cache and ctx.attrs.upload,
+            allow_cache_uploads = ctx.attrs.cache,
             remote_execution_use_case = "buck2-default",
             remote_execution_properties = {},
             use_windows_path_separators = False,
@@ -30,7 +29,4 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
         ExecutionPlatformRegistrationInfo(platforms = [platform]),
     ]
 
-cache_platform = rule(impl = _impl, attrs = {
-    "cache": attrs.bool(default = True),
-    "upload": attrs.bool(default = True),
-})
+cache_platform = rule(impl = _impl, attrs = {"cache": attrs.bool(default = True)})

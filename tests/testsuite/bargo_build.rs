@@ -175,9 +175,10 @@ fn second_checkout_hits_cache() {
 }
 
 /// What actions built unconfined (`BARGO_CONFINE=off`) could have forged, so
-/// it is never shared: such a build reads the cache, but writes nothing to it.
+/// a confined build never takes it: confinement is in every action's key.
+/// Unconfined builds still share with each other.
 #[cargo_test]
-fn unconfined_build_reads_the_cache_but_never_fills_it() {
+fn unconfined_results_are_never_taken_by_a_confined_build() {
     if let Some(reason) = confine_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -188,17 +189,17 @@ fn unconfined_build_reads_the_cache_but_never_fills_it() {
         .env("BARGO_CONFINE", "off")
         .run();
 
-    // Nothing of `a`'s to find: built here, confined, and shared.
+    // Unconfined too: it reuses what `a` built.
     let b = workspace("b", &answer).build();
     buck(&b, "build -v -p app")
-        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
-        .run();
-
-    // Unconfined, but reading what `b` shared.
-    let c = workspace("c", &answer).build();
-    buck(&c, "build -v -p app")
         .env("BARGO_CONFINE", "off")
         .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+
+    // Confined: nothing unconfined is taken.
+    let c = workspace("c", &answer).build();
+    buck(&c, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
         .run();
 }
 
@@ -984,7 +985,7 @@ fn confined_script_failing_says_so() {
         )
         .with_stderr_contains(
             "[HELP] if it needs more, and you trust it, build with BARGO_CONFINE=off: \
-             what it builds then is not shared through the cache",
+             what it builds then is kept apart from confined builds'",
         )
         .run();
 }
