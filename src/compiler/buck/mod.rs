@@ -691,6 +691,7 @@ fn run_buck2(
     ];
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     let mut tries = 0;
+    let mut retried_expired = false;
     let output = loop {
         // buck2 appends to an event log; `what-ran` reads only one build's.
         let events = root.join(report::EVENT_LOG);
@@ -703,18 +704,22 @@ fn run_buck2(
         tries += 1;
         let text = String::from_utf8_lossy(&output.stderr);
         let watcher = tries == 1 && looped.iter().any(|l| text.contains(l));
-        if tries == 50 || !(text.contains(stale) || watcher) {
+        // A new daemon asks the cache again, which no longer lists the
+        // result; the action runs.
+        let expired = !retried_expired && outlived_the_cache(&text);
+        if tries == 50 || !(text.contains(stale) || watcher || expired) {
             break output;
+        }
+        if expired {
+            retried_expired = true;
+            kill_daemon(&buck2_args, root);
+            continue;
         }
         if tries == 20 {
             // Still the old graph after 2 s: the daemon's watcher has lost
             // events (seen in CI after a test run's churn under `target/`).
             // A new daemon reads the files afresh.
-            let _ = Command::new("buck2")
-                .args(buck2_args.split_whitespace())
-                .arg("kill")
-                .current_dir(root)
-                .output();
+            kill_daemon(&buck2_args, root);
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -765,6 +770,22 @@ fn run_buck2(
         );
     }
     Ok(Round::Built(read_report(&report)?))
+}
+
+/// Whether buck2 failed for a result its daemon knew of, but the cache has
+/// since evicted: a cache capped in size drops what is least used, and the
+/// daemon, which takes a result to live hours, cannot fetch it back.
+fn outlived_the_cache(stderr: &str) -> bool {
+    stderr.contains("expired in the RE CAS")
+}
+
+/// Stops the project's buck2 daemon; the next build starts a new one.
+fn kill_daemon(buck2_args: &str, root: &Path) {
+    let _ = Command::new("buck2")
+        .args(buck2_args.split_whitespace())
+        .arg("kill")
+        .current_dir(root)
+        .output();
 }
 
 /// Warns, once, when buck2 could not store results in the cache: the build
@@ -1801,7 +1822,21 @@ mod tests {
     use super::at_path_end;
     use super::failed_uploads;
     use super::fix_ports;
+    use super::outlived_the_cache;
     use cargo_util::ProcessBuilder;
+
+    #[test]
+    fn a_daemon_that_outlived_the_cache_s_copy_is_recognised() {
+        let stderr = "Action failed: root//:num-traits-build-script-build-6306 (rustc ...)\n\
+            Internal error (stage: materialize_inputs_failed): Your build requires \
+            materializing an artifact that has expired in the RE CAS and Buck does not \
+            have it. This likely happened because your Buck daemon has been online for \
+            a long time.\n";
+        assert!(outlived_the_cache(stderr));
+        assert!(!outlived_the_cache(
+            "Action failed: root//:x\nerror[E0308]\n"
+        ));
+    }
 
     #[test]
     fn fix_ports_are_the_proxy_s_on_this_machine_only() {
