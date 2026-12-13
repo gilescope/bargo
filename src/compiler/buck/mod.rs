@@ -2042,14 +2042,22 @@ fn write_project(
             if unconfined.exists() {
                 paths::remove_file(&unconfined)?;
             }
-            if let Some(why) = action::unconfinable() {
-                runner.bcx.gctx.shell().warn(format!(
+            let warning = match action::unconfinable() {
+                Some(action::Unconfined::Wholly(why)) => Some(format!(
                     "actions run unconfined: {why}\n\
                      note: a build script or proc macro can then use the network, and \
                      write outside the build\n\
                      help: build with {CONFINE_ENV}=off to say that is intended, and \
                      silence this"
-                ))?;
+                )),
+                Some(action::Unconfined::Partly(why)) => Some(format!(
+                    "actions run only partly confined: {why}\n\
+                     help: a newer kernel confines them fully"
+                )),
+                None => None,
+            };
+            if let Some(warning) = warning {
+                runner.bcx.gctx.shell().warn(warning)?;
             }
         }
         other => bail!(

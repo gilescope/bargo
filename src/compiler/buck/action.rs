@@ -26,8 +26,8 @@ use cargo_util::paths;
 use cargo_util::{ProcessBuilder, ProcessError};
 #[cfg(target_os = "linux")]
 use landlock::{
-    ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, NetPort, PathBeneath, PathFd, Ruleset,
-    RulesetAttr as _, RulesetCreatedAttr as _,
+    ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, NetPort, PathBeneath, PathFd,
+    PathFdError, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
 
 use super::apply::Plan;
@@ -811,9 +811,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     // Last: the wrapper itself is confined too, and has written all it
     // writes outside buck2's outputs.
     #[cfg(target_os = "linux")]
-    if let Some(writes) = &writes {
-        landlock(writes, &fix_ports)?;
-    }
+    let confined = match &writes {
+        Some(writes) => landlock(writes, &fix_ports)? != RulesetStatus::NotEnforced,
+        None => false,
+    };
     let mut output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
@@ -927,43 +928,60 @@ const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able 
                              the build's own directories\n\
                              help: if it needs more, build with BARGO_CONFINE=off\n";
 
-/// Where a confined action may write, for [`seal::confinement`]: buck2's
-/// outputs, its scratch and temporary directories among them, and the
-/// system's temporary directory; and the workspace when `fixing` it, but not
-/// its repository. Never bargo's own files beside buck2's outputs, which
-/// start every action.
+/// Where a confined action may write, for [`seal::confinement`], in order,
+/// later rules winning: the system's temporary directory; the workspace when
+/// `fixing` it, but not its repository; never bargo's project, whose files
+/// start every action, except buck2's outputs, its scratch and per-action
+/// temporary directories among them.
 fn writes(project: &str, fixing: Option<&str>) -> CargoResult<Vec<(bool, String)>> {
-    let real = |path: &Path| {
-        let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        real.to_str()
-            .context("path is not UTF-8")
-            .map(str::to_owned)
-    };
-    let mut writes = Vec::new();
-    if let Some(workspace) = fixing {
-        writes.push((true, real(Path::new(workspace))?));
-        writes.push((false, real(&Path::new(workspace).join(".git"))?));
-        writes.push((false, real(Path::new(project))?));
-    }
-    writes.push((true, real(&Path::new(project).join("buck-out"))?));
-    writes.push((true, real(Path::new("/tmp"))?));
+    let project = Path::new(project);
+    let mut writes = vec![(true, resolve(Path::new("/tmp"))?)];
     // buck2 sets it per action.
     #[expect(
         clippy::disallowed_methods,
         reason = "an action has no `GlobalContext`: buck2 sets its environment"
     )]
-    if let Some(tmp) = std::env::var_os("TMPDIR") {
-        writes.push((true, real(Path::new(&tmp))?));
+    let tmp = std::env::var_os("TMPDIR").map(PathBuf::from);
+    if let Some(tmp) = tmp {
+        writes.push((true, resolve(&tmp)?));
     }
+    if let Some(workspace) = fixing.map(Path::new) {
+        writes.push((true, resolve(workspace)?));
+        writes.push((false, resolve(&workspace.join(".git"))?));
+    }
+    writes.push((false, resolve(project)?));
+    writes.push((true, resolve(&project.join("buck-out"))?));
+    writes.dedup();
     Ok(writes)
 }
 
+/// `path` with every link resolved, as the kernel sees it: when it does not
+/// exist yet, its parent's, so a rule for it still matches once it does.
+fn resolve(path: &Path) -> CargoResult<String> {
+    let failed = || format!("failed to resolve `{}`", path.display());
+    let real = match path.canonicalize() {
+        Ok(real) => real,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+                return Err(err).with_context(failed);
+            };
+            PathBuf::from(resolve(parent)?).join(leaf)
+        }
+        Err(err) => return Err(err).with_context(failed),
+    };
+    real.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::format_err!("`{}` is not UTF-8", path.display()))
+}
+
 /// The paths `writes` lets be written, for Landlock, which only allows: a
-/// directory allowed with a denied path inside stands for its other entries.
+/// directory allowed with a later denied path inside stands for its other
+/// entries, links among them left out, as Landlock would follow them; one
+/// with a later denied ancestor is not allowed.
 #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
 fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
     fn expand(path: &Path, denied: &[&Path], allowed: &mut Vec<PathBuf>) {
-        if denied.contains(&path) {
+        if denied.iter().any(|denied| path.starts_with(denied)) {
             return;
         }
         if !denied.iter().any(|denied| denied.starts_with(path)) {
@@ -971,7 +989,10 @@ fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
             return;
         }
         for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-            expand(&entry.path(), denied, allowed);
+            let link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            if !link {
+                expand(&entry.path(), denied, allowed);
+            }
         }
     }
     let mut allowed = Vec::new();
@@ -985,74 +1006,121 @@ fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
     allowed
 }
 
-/// Why actions here would run unconfined, or not fully, for bargo to warn
-/// once per build: the wrappers fall back to running them unconfined
+/// Why actions here would run unconfined, wholly or in part, for bargo to
+/// warn once per build: the wrappers fall back to running them unconfined
 /// rather than fail.
-pub(super) fn unconfinable() -> Option<String> {
+pub(super) enum Unconfined {
+    Wholly(String),
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "Landlock alone is partial")
+    )]
+    Partly(String),
+}
+
+pub(super) fn unconfinable() -> Option<Unconfined> {
     #[cfg(target_os = "macos")]
     let why = {
         let missing = !Path::new(seal::SANDBOX_EXEC).exists();
-        missing.then(|| format!("`{}` is missing", seal::SANDBOX_EXEC))
+        missing.then(|| Unconfined::Wholly(format!("`{}` is missing", seal::SANDBOX_EXEC)))
     };
     #[cfg(target_os = "linux")]
     let why = landlock_gaps();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let why = Some("bargo confines actions only on macOS and Linux".to_owned());
+    let why = Some(Unconfined::Wholly(
+        "bargo confines actions only on macOS and Linux".to_owned(),
+    ));
     why
 }
 
-/// What this kernel's Landlock leaves unconfined: the probe asks for each
-/// right outright, where [`landlock`] asks best-effort and says nothing.
+/// What this kernel's Landlock leaves unconfined of what [`landlock`] asks
+/// for: the probe asks for each as a hard requirement, as the `landlock`
+/// crate otherwise degrades without a word. Device ioctls (Linux 6.10) are
+/// asked for but not reported: no write goes through them.
 #[cfg(target_os = "linux")]
-fn landlock_gaps() -> Option<String> {
+fn landlock_gaps() -> Option<Unconfined> {
     let hard = || Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
     let writes = hard().handle_access(AccessFs::from_write(ABI::V1));
     if writes.and_then(|ruleset| ruleset.create()).is_err() {
-        let why = "this kernel's Landlock confines nothing\n\
+        return Some(Unconfined::Wholly(
+            "this kernel's Landlock confines nothing\n\
              note: Landlock needs Linux 5.13 or later, with `landlock` among its \
-             security modules (`lsm=`), and a container whose seccomp filter lets it through";
-        return Some(why.to_owned());
+             security modules (`lsm=`), and a container whose seccomp filter lets it through"
+                .to_owned(),
+        ));
     }
-    let network = hard().handle_access(AccessNet::ConnectTcp);
-    network.and_then(|ruleset| ruleset.create()).err()?;
-    Some(
-        "this kernel's Landlock confines writes, but not the network\n\
-         note: Landlock confines TCP from Linux 6.7"
-            .to_owned(),
-    )
+    let truncate = hard().handle_access(AccessFs::Truncate);
+    let tcp = hard().handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp);
+    let gaps = [
+        (
+            truncate.and_then(|ruleset| ruleset.create()).is_err(),
+            "truncating files (Linux 6.2)",
+        ),
+        (
+            tcp.and_then(|ruleset| ruleset.create()).is_err(),
+            "the network (Linux 6.7)",
+        ),
+    ];
+    let missing: Vec<&str> = gaps
+        .iter()
+        .filter(|(gap, _)| *gap)
+        .map(|(_, what)| *what)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        Unconfined::Partly(format!(
+            "this kernel's Landlock confines writes, but not {}",
+            missing.join(", nor ")
+        ))
+    })
 }
 
 /// Confines this wrapper, and so the program it starts, as
 /// [`seal::confinement`] does on macOS, as far as the kernel's Landlock
-/// goes: writes as [`allowed`]; TCP connections only to `ports` (Linux 6.7
-/// on). Not confined: UDP, and sockets that are files. A kernel without
-/// Landlock confines nothing.
+/// goes: writes as [`allowed`]; TCP connections only to `ports`, and no
+/// listening (Linux 6.7 on). Not confined: UDP, and sockets that are files.
+/// Not enforced, when the kernel's Landlock confines nothing.
 #[cfg(target_os = "linux")]
-fn landlock(writes: &[(bool, String)], ports: &[u16]) -> CargoResult<()> {
-    let abi = ABI::V4;
+fn landlock(writes: &[(bool, String)], ports: &[u16]) -> CargoResult<RulesetStatus> {
+    let abi = ABI::V5;
     let write = AccessFs::from_write(abi);
+    // Listening too: a script could serve forged results at the cache's
+    // port while the cache is down.
+    let tcp = AccessNet::BindTcp | AccessNet::ConnectTcp;
+    let failed = "failed to set up Landlock to confine the action";
     let mut ruleset = Ruleset::default()
-        .handle_access(write)?
-        .handle_access(AccessNet::ConnectTcp)?
-        .create()?;
+        .handle_access(write)
+        .and_then(|ruleset| ruleset.handle_access(tcp))
+        .and_then(|ruleset| ruleset.create())
+        .context(failed)?;
     // `/dev/null`, terminals and the descriptors a process is handed.
     for path in allowed(writes).into_iter().chain([PathBuf::from("/dev")]) {
         let access = match path.is_dir() {
             true => write,
             false => write & AccessFs::from_file(abi),
         };
-        let Ok(fd) = PathFd::new(&path) else {
-            continue;
+        let fd = match PathFd::new(&path) {
+            Ok(fd) => fd,
+            // Gone since it was listed: nothing to allow.
+            Err(PathFdError::OpenCall { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err).context(failed),
         };
-        ruleset = ruleset.add_rule(PathBeneath::new(fd, access))?;
+        let rule = PathBeneath::new(fd, access);
+        ruleset = ruleset
+            .add_rule(rule)
+            .with_context(|| format!("{failed}: cannot allow writing `{}`", path.display()))?;
     }
     for port in ports {
-        ruleset = ruleset.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
+        let rule = NetPort::new(*port, AccessNet::ConnectTcp);
+        ruleset = ruleset
+            .add_rule(rule)
+            .with_context(|| format!("{failed}: cannot allow port {port}"))?;
     }
-    ruleset
-        .restrict_self()
-        .context("failed to confine the action with Landlock")?;
-    Ok(())
+    let status = ruleset.restrict_self().context(failed)?;
+    Ok(status.ruleset)
 }
 
 /// [`EXEC`]: sets the `DYLD_*` variables and becomes the program.
@@ -1499,6 +1567,60 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh directory under the system's temporary one, which confined
+    /// actions may write.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bargo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_project_under_the_temporary_directory_keeps_bargo_s_files_out() {
+        let dir = temp("project-in-tmp");
+        let project = dir.join("target/bargo");
+        std::fs::create_dir_all(project.join(".bargo")).unwrap();
+        std::fs::create_dir_all(project.join("buck-out")).unwrap();
+        let writes = writes(project.to_str().unwrap(), None).unwrap();
+        let bargo_s = project.join(".bargo/unconfined");
+        let got = allowed(&writes);
+        assert!(!got.iter().any(|path| bargo_s.starts_with(path)), "{got:?}");
+        assert!(got.contains(&project.join("buck-out")), "{got:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_an_allowed_directory_is_not_followed() {
+        let dir = temp("link");
+        std::fs::create_dir_all(dir.join("ws/.git")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("ws/link")).unwrap();
+        std::fs::write(dir.join("ws/lib.rs"), "").unwrap();
+        let at = |path: &str| dir.join(path).to_str().unwrap().to_owned();
+        let got = allowed(&[(true, at("ws")), (false, at("ws/.git"))]);
+        assert_eq!(got, [dir.join("ws/lib.rs")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_later_denied_ancestor_takes_back_an_allowed_path() {
+        let got = allowed(&[(true, "/a/b".to_owned()), (false, "/a".to_owned())]);
+        assert_eq!(got, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_missing_path_is_denied_by_its_real_name() {
+        let dir = temp("missing");
+        let named = std::env::temp_dir().join(dir.file_name().unwrap());
+        let writes = writes(named.join("target/bargo").to_str().unwrap(), None).unwrap();
+        let project = dir.join("target/bargo");
+        let denied = (false, project.to_str().unwrap().to_owned());
+        assert!(writes.contains(&denied), "{writes:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
