@@ -764,9 +764,11 @@ fn strict_skip_reason() -> Option<String> {
 
 /// Why confinement cannot be tested here, if it cannot.
 fn confine_skip_reason() -> Option<String> {
-    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux", windows));
     skip_reason()
-        .or_else(|| (!confinable).then(|| "confinement is macOS and Linux only".to_string()))
+        .or_else(|| {
+            (!confinable).then(|| "confinement is macOS, Linux and Windows only".to_string())
+        })
         .or_else(|| landlock_gap().map(str::to_owned))
 }
 
@@ -790,7 +792,7 @@ fn landlock_gap() -> Option<&'static str> {
 
 /// Whether bargo warns here that actions run unconfined, wholly or in part.
 fn unconfinable_here() -> bool {
-    !cfg!(any(target_os = "macos", target_os = "linux")) || landlock_gap().is_some()
+    !cfg!(any(target_os = "macos", target_os = "linux", windows)) || landlock_gap().is_some()
 }
 
 /// A build script that tries the network, at a port the test listens on, and
@@ -933,7 +935,7 @@ fn confine_off_lets_a_script_out() {
         .run();
 }
 
-/// Where nothing confines actions (no Landlock, no `sandbox-exec`, Windows)
+/// Where nothing confines actions (no Landlock, no `sandbox-exec`)
 /// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
 /// Where confinement works it says nothing.
 #[cargo_test]
