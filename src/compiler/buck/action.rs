@@ -832,7 +832,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .any(|denial| text.contains(denial))
     };
     let failed = !output.status.success();
-    if confined && script && failed && (denied(&output.stderr) || denied(&output.stdout)) {
+    // A proc macro runs in rustc, so a compile that fails may be one denied.
+    if confined && failed && (denied(&output.stderr) || denied(&output.stdout)) {
         output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
     }
     drop(token);
@@ -922,11 +923,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     Ok(output.status.code().unwrap_or(1))
 }
 
-/// Added to what a confined script that failed printed, when it shows a
-/// denial: the script rarely says why it wanted what was denied.
+/// Added to what a confined build script or compile (a proc macro) that
+/// failed printed, when it shows a denial: neither says why it wanted what
+/// was denied.
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
-                             help: if it needs more, build with BARGO_CONFINE=off\n";
+                             help: if it needs more, and you trust it, build with \
+                             BARGO_CONFINE=off: what it builds is then shared with every \
+                             checkout on this machine\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when

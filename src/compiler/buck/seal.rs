@@ -20,8 +20,11 @@
 //! on Linux, not inside statically linked programs (`witness_linux.c`).
 //! `strict` is macOS only.
 //!
-//! Apart from watching, every action on macOS is [confined](confinement):
-//! no network, and writes only to the build's own directories.
+//! Apart from watching, every action is [confined](confinement): on macOS
+//! with `sandbox-exec`, no network, and writes only to the build's own
+//! directories; on Linux with Landlock, as far as the kernel's goes: writes
+//! as on macOS, and TCP (Linux 6.7 on), but not UDP nor sockets that are
+//! files, such as Docker's.
 
 use std::collections::BTreeSet;
 use std::path::Component;

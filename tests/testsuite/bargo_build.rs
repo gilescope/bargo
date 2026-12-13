@@ -954,8 +954,70 @@ fn confined_script_failing_says_so() {
         .with_stderr_contains(
             "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
         )
-        .with_stderr_contains("[HELP] if it needs more, build with BARGO_CONFINE=off")
+        .with_stderr_contains(
+            "[HELP] if it needs more, and you trust it, build with BARGO_CONFINE=off: \
+             what it builds is then shared with every checkout on this machine",
+        )
         .run();
+}
+
+/// A proc macro runs in rustc, confined as a build script is, and failing
+/// for a denial says so too.
+#[cargo_test]
+fn confined_proc_macro_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "user"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                writes = { path = "writes" }
+            "#,
+        )
+        .file("src/main.rs", "writes::writes!(); fn main() {}")
+        .file(
+            "writes/Cargo.toml",
+            r#"
+                [package]
+                name = "writes"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "writes/src/lib.rs",
+            &format!(
+                r#"
+                    // {nonce}
+                    #[proc_macro]
+                    pub fn writes(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                        std::fs::write({outside:?}, "").unwrap();
+                        Default::default()
+                    }}
+                "#,
+                nonce = nonce(),
+            ),
+        )
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .run();
+    assert!(!outside.exists());
 }
 
 // These run `strict`: whether a denial is also learned depends on the

@@ -121,8 +121,9 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
 /// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
-/// `off` runs actions unconfined (see `seal::confinement`). Read from the
-/// environment only, never from configuration a repository could carry.
+/// `off` runs actions unconfined: `seal::confinement` on macOS, Landlock
+/// (`action::landlock`) on Linux. Read from the process's environment only,
+/// never from configuration a repository could carry, `[env]` included.
 const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
