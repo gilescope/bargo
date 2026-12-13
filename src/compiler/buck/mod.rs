@@ -2012,8 +2012,20 @@ fn write_project(
     let unconfined = project.join(action::UNCONFINED);
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => paths::write_if_changed(&unconfined, "")?,
-        "" | "on" if unconfined.exists() => paths::remove_file(&unconfined)?,
-        "" | "on" => {}
+        "" | "on" => {
+            if unconfined.exists() {
+                paths::remove_file(&unconfined)?;
+            }
+            if let Some(why) = action::unconfinable() {
+                runner.bcx.gctx.shell().warn(format!(
+                    "actions run unconfined: {why}\n\
+                     note: a build script or proc macro can then use the network, and \
+                     write outside the build\n\
+                     help: build with {CONFINE_ENV}=off to say that is intended, and \
+                     silence this"
+                ))?;
+            }
+        }
         other => bail!(
             "{CONFINE_ENV}={other} is not a setting\n\
              help: use `on`, the default, or `off` to let actions use the network \

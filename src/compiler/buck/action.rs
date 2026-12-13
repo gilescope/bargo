@@ -26,8 +26,8 @@ use cargo_util::paths;
 use cargo_util::{ProcessBuilder, ProcessError};
 #[cfg(target_os = "linux")]
 use landlock::{
-    ABI, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr as _,
-    RulesetCreatedAttr as _,
+    ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, NetPort, PathBeneath, PathFd, Ruleset,
+    RulesetAttr as _, RulesetCreatedAttr as _,
 };
 
 use super::apply::Plan;
@@ -705,7 +705,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
+    let confinable = cfg!(target_os = "linux")
+        || cfg!(target_os = "macos") && Path::new(seal::SANDBOX_EXEC).exists();
     let confined = confinable && !Path::new(project).join(UNCONFINED).exists();
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
@@ -993,6 +994,43 @@ fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
         }
     }
     allowed
+}
+
+/// Why actions here would run unconfined, or not fully, for bargo to warn
+/// once per build: the wrappers fall back to running them unconfined
+/// rather than fail.
+pub(super) fn unconfinable() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let why = {
+        let missing = !Path::new(seal::SANDBOX_EXEC).exists();
+        missing.then(|| format!("`{}` is missing", seal::SANDBOX_EXEC))
+    };
+    #[cfg(target_os = "linux")]
+    let why = landlock_gaps();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let why = Some("bargo confines actions only on macOS and Linux".to_owned());
+    why
+}
+
+/// What this kernel's Landlock leaves unconfined: the probe asks for each
+/// right outright, where [`landlock`] asks best-effort and says nothing.
+#[cfg(target_os = "linux")]
+fn landlock_gaps() -> Option<String> {
+    let hard = || Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+    let writes = hard().handle_access(AccessFs::from_write(ABI::V1));
+    if writes.and_then(|ruleset| ruleset.create()).is_err() {
+        let why = "this kernel's Landlock confines nothing\n\
+             note: Landlock needs Linux 5.13 or later, with `landlock` among its \
+             security modules (`lsm=`), and a container whose seccomp filter lets it through";
+        return Some(why.to_owned());
+    }
+    let network = hard().handle_access(AccessNet::ConnectTcp);
+    network.and_then(|ruleset| ruleset.create()).err()?;
+    Some(
+        "this kernel's Landlock confines writes, but not the network\n\
+         note: Landlock confines TCP from Linux 6.7"
+            .to_owned(),
+    )
 }
 
 /// Confines this wrapper, and so the program it starts, as

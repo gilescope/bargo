@@ -847,6 +847,33 @@ fn confine_off_lets_a_script_out() {
         .run();
 }
 
+/// Where nothing confines actions (no Landlock, no `sandbox-exec`, Windows)
+/// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
+/// Where confinement works it says nothing.
+#[cargo_test]
+fn build_that_cannot_confine_warns() {
+    if let Some(reason) = skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let warning = "[WARNING] actions run unconfined: [..]";
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        buck(&p, "build")
+            .with_stderr_does_not_contain(warning)
+            .run();
+    } else {
+        buck(&p, "build").with_stderr_contains(warning).run();
+    }
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "off")
+        .with_stderr_does_not_contain("[..]unconfined[..]")
+        .run();
+}
+
 /// A confined script that fails for being denied says it was confined: the
 /// script rarely says why it wanted what was denied.
 #[cargo_test]
