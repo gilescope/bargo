@@ -33,6 +33,8 @@ mod doc;
 mod lockfile;
 mod report;
 mod seal;
+#[cfg(unix)]
+mod share;
 mod timing;
 mod tree;
 mod upstream;
@@ -82,6 +84,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::TargetKind;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
 use upstream::ScriptTargets;
@@ -116,8 +119,8 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
 /// The library that watches what a build script looks at; empty where there
-/// is none. Built by `build.rs` from `witness.c`.
-const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness.dylib"));
+/// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
+const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
 /// Part of every action's command, so of its cache key: retires what earlier
 /// versions of bargo put in the cache.
 ///
@@ -142,6 +145,13 @@ const EPOCH: u32 = 6;
 /// Set to `on` to compile a library's dependents before its code generation
 /// ends. Off by default: see [`metadata_only`] for what it costs.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// Set to `keep` to keep the object files rustc leaves beside a library on
+/// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
+const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
+/// Set to `on` to copy a workspace library's rlib to cargo's build directory,
+/// as cargo does. Off by default: nothing reads that copy, and on a cache hit
+/// it is the only reason to download the library (6 GB for one crate seen).
+const UPLIFT_RLIBS_ENV: &str = "BARGO_UPLIFT_RLIBS";
 /// Suffix of the name of a library's metadata-only action.
 const META: &str = "-meta";
 const GENERATION: &str = "generation-";
@@ -151,6 +161,13 @@ const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 /// [`CACHE_ENV`] value for no remote cache: buck2's local one only, so
 /// nothing is shared between checkouts or kept between buck2 daemons.
 const CACHE_OFF: &str = "off";
+/// How an output the local cache holds shares its disk with the cache's copy:
+/// `clone` (the default on macOS), `link` (a read-only hard link; the link
+/// count says how many share it) or `off` (the default elsewhere).
+const SHARE_ENV: &str = "BARGO_SHARE_CACHE";
+/// Directory of the local cache whose blobs outputs share (`cas/<hh>/<sha256>`,
+/// uncompressed, as bazbuck-local keeps them). Defaults to bazbuck-local's.
+const CACHE_DIR_ENV: &str = "BARGO_CACHE_DIR";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
 
@@ -313,7 +330,11 @@ fn build(
     };
     let units = named_units(runner)?;
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
-    let mut lock = BargoLock::load(&runner.bcx.ws)?;
+    #[cfg(unix)]
+    let sharing = sharing(gctx, cache.as_ref())?;
+    let repo = git_repo(root);
+    let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root), repo.as_deref(), project)?;
+    lock.seed(units.values().map(|unit| unit.pkg.package_id()));
 
     // Scripts replaced by a `links` override never run: their output is already known.
     let overridden: BTreeSet<&str> = units
@@ -343,13 +364,20 @@ fn build(
     // `--extern` and `-L dependency=` naming those paths.
     let doctest_deps = doctest_libraries(runner);
     let json = runner.bcx.build_config.emit_json();
+    let uplift_rlibs = gctx.get_env(UPLIFT_RLIBS_ENV).is_ok_and(|v| v == "on");
     let mut uplifted: BTreeSet<&str> = BTreeSet::new();
     for name in all.iter().copied() {
         let unit = units[name];
         // cargo copies a binary or dylib into the target directory whatever
         // asked for it, such as an integration test that runs the binary.
         let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
-        let root = runner.bcx.roots.contains(unit);
+        // A library that is an rlib alone is read only by the units that
+        // depend on it, which take it from buck2.
+        let rlib = unit.target.is_lib()
+            && !unit.target.kind().requires_upstream_objects()
+            && !unit.mode.is_any_test()
+            && !unit.mode.is_check();
+        let root = runner.bcx.roots.contains(unit) && (uplift_rlibs || !rlib);
         // JSON readers load proc-macros from the files they are told of,
         // as rust-analyzer does.
         let loaded = json && unit.target.proc_macro();
@@ -440,6 +468,13 @@ fn build(
         if again && failures.is_empty() {
             continue;
         }
+        // Before anything is copied out of buck-out, so that the copies share too.
+        #[cfg(unix)]
+        if let Some((dir, mode)) = sharing.as_ref().filter(|_| failures.is_empty()) {
+            let art = project.join("buck-out/v2/art");
+            let shared = share::share(project, &art, dir, *mode)?;
+            tracing::debug!("{shared} bytes of outputs now share the cache's");
+        }
 
         for name in all.iter().copied().filter(|_| failures.is_empty()) {
             if uplifted.contains(name) {
@@ -520,6 +555,30 @@ fn print_fixes(
     Ok(())
 }
 
+/// What cargo and rustup look for in each directory above where they run.
+const UPWARD: &[&str] = &[
+    ".cargo",
+    ".cargo/config",
+    ".cargo/config.toml",
+    "Cargo.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
+
+/// `path` as `../`s from `ws` when it is one of the [`UPWARD`] lookups in a
+/// directory above it: what is there depends on where the checkout is, not
+/// on the machine, and absolute it would be in the key of a project elsewhere
+/// with packages of the same names.
+fn upward(ws: &Path, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    ws.ancestors().skip(1).enumerate().find_map(|(up, dir)| {
+        let rest = path.strip_prefix(dir).ok()?.to_str()?;
+        UPWARD
+            .contains(&rest)
+            .then(|| format!("{}{rest}", "../".repeat(up + 1)))
+    })
+}
+
 /// Records the paths build scripts looked at that were not listed for them.
 fn learn_reads(
     gctx: &GlobalContext,
@@ -538,8 +597,16 @@ fn learn_reads(
             .get(&name)
             .with_context(|| format!("paths reported for unknown unit `{name}`"))?;
         let id = unit.pkg.package_id();
-        for path in lock.learn_reads(id, paths) {
-            let reads = format!("build script of `{}` reads `{path}`", id.name());
+        let script = unit.mode.is_run_custom_build();
+        let new = match script {
+            true => lock.learn_reads(id, paths),
+            false => lock.learn_compile_reads(id, paths),
+        };
+        for path in new {
+            let reads = match script {
+                true => format!("build script of `{}` reads `{path}`", id.name()),
+                false => format!("`{}` reads `{path}`", id.name()),
+            };
             // Only what `Bargo.lock` would hold: another machine has other
             // paths, and the flag is not about those.
             if let Some(flag) = lock
@@ -658,11 +725,16 @@ fn run_buck2(
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
                 // In the workspace: recorded relative to its root.
                 let inside = path.strip_prefix(action::ROOT);
-                let path = inside.map_or(path, |p| p.trim_start_matches('/'));
-                denied
-                    .entry(unit.to_owned())
-                    .or_default()
-                    .insert(path.to_owned());
+                // `Bargo.lock` separates with `/` on every system.
+                let inside = inside.map(|p| match cfg!(windows) {
+                    true => p.trim_start_matches(['/', '\\']).replace('\\', "/"),
+                    false => p.trim_start_matches('/').to_owned(),
+                });
+                let ws = runner.bcx.ws.root();
+                let path = inside
+                    .or_else(|| upward(ws, path))
+                    .unwrap_or(path.to_owned());
+                denied.entry(unit.to_owned()).or_default().insert(path);
             }
         }
         if !denied.is_empty() {
@@ -796,6 +868,27 @@ fn git_head(root: &Path) -> String {
         }
     })
     .clone()
+}
+
+/// The repository checked out, by its first commit: what its clones share
+/// and another project does not. `None` outside git, or in a shallow clone,
+/// whose oldest commit is wherever the clone stopped.
+fn git_repo(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    if git(&["rev-parse", "--is-shallow-repository"])? != "false" {
+        return None;
+    }
+    let roots = git(&["rev-list", "--max-parents=0", "HEAD"])?;
+    roots.lines().min().map(|first| format!("commit-{first}"))
 }
 
 fn buck2_version() -> String {
@@ -991,6 +1084,7 @@ fn export(
     // action that emits it alone. Those dependents need not wait for code
     // generation: cargo's pipelining, as two actions.
     let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
+    let drop_lib_objects = !gctx.get_env(LIB_OBJECTS_ENV).is_ok_and(|v| v == "keep");
     let metas: BTreeMap<&str, String> = known
         .iter()
         .filter(|name| pipeline && runner.rmeta_required(units[**name]))
@@ -1044,6 +1138,19 @@ fn export(
         };
 
         let doc = unit.mode.is_doc();
+        let debug_info = apple_debug_info(runner, unit, script);
+        // Only a library that is an rlib alone: a dylib's debug map names them.
+        let objects_dropped = drop_lib_objects
+            && !script
+            && !doc
+            && !unit.mode.is_check()
+            && !unit.mode.is_rustc_test()
+            && !unit.target.kind().requires_upstream_objects()
+            && runner
+                .bcx
+                .target_data
+                .short_name(&unit.kind)
+                .contains("-apple-");
         let mut args = Vec::new();
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
@@ -1058,9 +1165,16 @@ fn export(
             if arg == "-C" && !script {
                 let value = cmd_args.next().flatten().context("`-C` without a value")?;
                 // Incremental state is per checkout and would defeat the shared cache.
-                if !value.starts_with("incremental=") {
-                    args.extend([json!(["-C"]), paths.rewrite(value)]);
+                if value.starts_with("incremental=") {
+                    continue;
                 }
+                let value = match value {
+                    "split-debuginfo=unpacked" if debug_info == AppleDebugInfo::Packed => {
+                        "split-debuginfo=packed"
+                    }
+                    value => value,
+                };
+                args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
             }
             // Follows the terminal, and only changes how diagnostics are wrapped.
@@ -1136,6 +1250,10 @@ fn export(
         if doc {
             args.extend(docs.mode.crate_args());
         }
+        if debug_info != AppleDebugInfo::None {
+            // `.` is where the action runs, which `dsymutil` reads from too.
+            args.extend([json!(["-C"]), json!(["link-arg=-Wl,-oso_prefix,."])]);
+        }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.
         let out_dir = cmd.get_env("OUT_DIR").filter(|_| !script);
@@ -1168,7 +1286,15 @@ fn export(
             bail!("build script `{name}` has no working directory");
         }
         let seal = gctx.get_env(SEAL_ENV).unwrap_or_default();
-        let sealed = script && cfg!(target_os = "macos") && seal != "off";
+        if seal == "strict" && !cfg!(target_os = "macos") {
+            bail!(
+                "{SEAL_ENV}=strict denies with macOS's sandbox-exec, which this system lacks\n\
+                 help: unset it to watch build scripts instead, or set it to `off`"
+            );
+        }
+        // Watched where there is a witness; denied (`strict`) on macOS.
+        let can = !WITNESS.is_empty() || seal == "strict";
+        let sealed = script && can && seal != "off";
         let mut reads = Vec::new();
         if unit.pkg.package_id().source_id().is_path() {
             // Anything else is downloaded, named by its version or commit.
@@ -1184,21 +1310,50 @@ fn export(
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             let name = Path::new(path).file_name().and_then(|name| name.to_str());
             // Recorded before they were given.
-            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name)) {
+            if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name))
+                || seal::is_bargo(Path::new(path))
+            {
                 continue;
             }
+            // In bargo's own project, as when a script runs cargo, which looks
+            // for its configuration in every directory above where it runs.
+            let in_project = path
+                .strip_prefix(action::PROJECT)
+                .map(|rest| rest.trim_start_matches('/'));
             let at = if path == lockfile::GIT_DIR {
                 git_head(runner.bcx.ws.root())
+            } else if let Some(rest) = in_project {
+                identity(&project_dir(runner).join(rest))?
             } else {
                 identity(&runner.bcx.ws.root().join(path))?
             };
-            let path = if Path::new(path).is_absolute() {
+            let path = if Path::new(path).is_absolute() || in_project.is_some() {
                 path.to_owned()
             } else {
                 format!("{}/{path}", action::ROOT)
             };
             reads.push(format!("{path}={at}"));
         }
+        // A crate of the workspace: what it reads outside its package.
+        let ws_root = runner.bcx.ws.root();
+        let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
+        let package_dir =
+            package_dir.filter(|_| !script && !doc && unit.pkg.package_id().source_id().is_path());
+        if package_dir.is_some() {
+            for path in lock.compile_reads(unit.pkg.package_id()) {
+                let at = identity(&ws_root.join(path))?;
+                reads.push(format!("{}/{path}={at}", action::ROOT));
+            }
+        }
+        let package_dir = package_dir
+            .map(|dir| {
+                utf8(dir).map(|dir| {
+                    format!("{}/{dir}", action::ROOT)
+                        .trim_end_matches('/')
+                        .to_owned()
+                })
+            })
+            .transpose()?;
         let full = json!({
             "name": name,
             "seal": sealed.then_some(name),
@@ -1214,6 +1369,8 @@ fn export(
             "script_outputs": script_outputs,
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
+            "drop_objects": objects_dropped,
+            "package": package_dir,
             "seed": seed,
             "linked": docs.linked.get(*name),
         });
@@ -1640,6 +1797,35 @@ mod tests {
     }
 }
 
+/// The local cache's directory, and how outputs share its blobs: `None` when
+/// they do not.
+#[cfg(unix)]
+fn sharing(
+    gctx: &GlobalContext,
+    cache: Option<&Cache<'_>>,
+) -> CargoResult<Option<(PathBuf, share::Mode)>> {
+    let mode = match gctx.get_env(SHARE_ENV).ok().as_deref() {
+        Some("off") => return Ok(None),
+        Some("clone") => share::Mode::Clone,
+        Some("link") => share::Mode::Link,
+        None if cfg!(target_os = "macos") => share::Mode::Clone,
+        None => return Ok(None),
+        Some(other) => {
+            bail!("{SHARE_ENV} is `{other}`; expected `clone`, `link` or `off`")
+        }
+    };
+    let dir = match gctx.get_env_os(CACHE_DIR_ENV) {
+        Some(dir) => PathBuf::from(dir),
+        // Only a cache on this machine can be bazbuck-local's.
+        None if cache.is_some_and(|c| c.local) => match home::home_dir() {
+            Some(home) => home.join(".cache/bazbuck-local"),
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    Ok(dir.join("cas").is_dir().then_some((dir, mode)))
+}
+
 /// Where the cache is and how to reach it.
 struct Cache<'a> {
     address: &'a str,
@@ -1827,6 +2013,59 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     Ok(outputs)
 }
 
+/// How a unit's debug info is kept on an Apple target, where by default
+/// (`-C split-debuginfo=unpacked`) it stays in the object files a linked
+/// output names by path, rather than being copied in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppleDebugInfo {
+    /// Not linked, or not for an Apple target.
+    None,
+    /// Linked: its objects are named relative to where the action ran, so no
+    /// checkout's path is in an output that is cached.
+    Relative,
+    /// An executable: as [`Self::Relative`], and with a `.dSYM` of its own
+    /// (`packed`). One from the cache then needs neither the checkout that
+    /// linked it nor its dependencies' objects to be debugged. Cargo's
+    /// default is `unpacked`, which an explicit `unpacked` cannot be told from.
+    Packed,
+}
+
+fn apple_debug_info(runner: &BuildRunner<'_, '_>, unit: &Unit, script: bool) -> AppleDebugInfo {
+    let target = runner.bcx.target_data.short_name(&unit.kind);
+    let test = unit.mode.is_rustc_test();
+    let links = unit.target.kind().requires_upstream_objects() || test;
+    if script || unit.mode.is_doc() || unit.mode.is_check() || !links || !target.contains("-apple-")
+    {
+        return AppleDebugInfo::None;
+    }
+    let library = matches!(
+        unit.target.kind(),
+        TargetKind::Lib(_) | TargetKind::ExampleLib(_)
+    );
+    if library && !test {
+        AppleDebugInfo::Relative
+    } else {
+        AppleDebugInfo::Packed
+    }
+}
+
+/// Copies a directory, such as a `.dSYM` bundle, file by file.
+fn copy_dir(from: &Path, to: &Path) -> CargoResult<()> {
+    if to.exists() {
+        paths::remove_dir_all(to)?;
+    }
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry?;
+        let dst = to.join(entry.path().strip_prefix(from)?);
+        if entry.file_type().is_dir() {
+            paths::create_dir_all(&dst)?;
+        } else {
+            paths::copy(entry.path(), &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies a root unit's files from buck2's output to cargo's paths.
 ///
 /// Copies rather than links: buck2 owns its outputs and may replace them.
@@ -1864,9 +2103,21 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::remove_file(dst)?;
             }
             paths::copy(&built, dst)?;
+            // An executable's debug info, packed for an Apple target:
+            // `foo.dSYM` beside `foo`, as cargo puts it.
+            let dsym = dsym_of(&built);
+            if dsym.is_dir() {
+                copy_dir(&dsym, &dsym_of(dst))?;
+            }
         }
     }
     Ok(())
+}
+
+fn dsym_of(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".dSYM");
+    PathBuf::from(name)
 }
 
 /// Prints cargo's closing status line, worded as the job queue words it.

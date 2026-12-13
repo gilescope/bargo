@@ -9,6 +9,7 @@
 //! buck2 runs the wrapper in its project, in the target directory; the tool
 //! runs in the workspace, as under cargo.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::Path;
@@ -415,6 +416,61 @@ fn end_with_parent() {
     });
 }
 
+/// The workspace's files outside `package` that rustc read (`include_str!`,
+/// `#[path]`), by its dep-info in `out`, and that `reads` does not list. Paths
+/// in the dep-info are relative to `cwd`, where rustc ran. bargo's project is
+/// left out: what is there are dependencies' outputs, keyed as such.
+fn outside_package(
+    out: &Path,
+    cwd: &Path,
+    roots: &Roots,
+    package: &Path,
+    reads: &[String],
+) -> CargoResult<Vec<String>> {
+    let workspace = Path::new(&roots.workspace);
+    let project = Path::new(&roots.project);
+    let mut found = BTreeSet::new();
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        // `target: dep dep...`, a space in a path escaped as `\ `.
+        let Some((_, deps)) = text.lines().next().and_then(|line| line.split_once(": ")) else {
+            continue;
+        };
+        let deps = deps.replace("\\ ", "\0");
+        for dep in deps.split(' ').filter(|d| !d.is_empty()) {
+            let dep = paths::normalize_path(&cwd.join(dep.replace('\0', " ")));
+            let inside = dep.starts_with(workspace) && !dep.starts_with(project);
+            if inside && !dep.starts_with(package) {
+                found.insert(dep.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // As paths: on Windows a listed read is spelled with `/`, rustc's with `\`.
+    found.retain(|path| !reads.iter().any(|read| Path::new(read) == Path::new(path)));
+    Ok(found.into_iter().collect())
+}
+
+/// Deletes the object files rustc leaves beside a library on macOS
+/// (`-C split-debuginfo=unpacked`). The rlib holds the same objects, which
+/// is what a binary's debug map names; an executable brings a `.dSYM`.
+fn drop_objects(out: &Path) -> CargoResult<()> {
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "o") {
+            paths::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs one unit's command. Returns the exit code to finish with.
 #[expect(
     clippy::disallowed_methods,
@@ -456,6 +512,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut seed = None;
     let mut pages = None;
     let mut linked = Vec::new();
+    let mut objects_dropped = false;
+    let mut package = None;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -468,6 +526,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--epoch") => drop(args.next()),
             Some("--unit") => unit = args.next(),
             Some("--seal") => sealed = args.next(),
+            // Only for the key: see `rules.bzl`.
+            Some("--seal-epoch") => drop(args.next()),
             Some("--strict") => strict = true,
             Some("--read") => {
                 // What is at the path follows the `=`. It is only here to be
@@ -476,7 +536,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let (path, _) = read
                     .rsplit_once('=')
                     .context("--read needs PATH=IDENTITY")?;
-                reads.push(expand(path));
+                // `../` reaches above the workspace: as the witness reports it.
+                let path = paths::normalize_path(Path::new(&expand(path)));
+                reads.push(path.to_string_lossy().into_owned());
             }
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;
@@ -495,6 +557,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--seed") => seed = args.next().map(|dir| PathBuf::from(expand(dir))),
             Some("--pages") => pages = args.next(),
             Some("--linked") => linked.extend(args.next()),
+            Some("--drop-objects") => objects_dropped = true,
+            Some("--package") => package = args.next().map(|dir| expand(dir)),
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
@@ -543,7 +607,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         paths::create_dir_all(out.join(DOC_HTML).join(crate_name))?;
     }
 
-    let sealed = sealed.filter(|_| cfg!(target_os = "macos"));
+    let sealed = sealed.filter(|_| cfg!(any(target_os = "macos", target_os = "linux")));
     // What a script may look at without it being recorded: its package, its
     // output, the other units' outputs, bargo's own files, and the toolchain.
     let mut given = Vec::new();
@@ -572,13 +636,22 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         ];
         // Downloaded sources are named by version or commit, so Cargo.lock
         // fixes what is in them: recording what `cargo metadata` in a script
-        // reads there would put every dependency's files in its key.
-        for dir in ["bin", "registry", "git"] {
+        // reads there would put every dependency's files in its key. Not
+        // `bin`: what is installed there changes in place, so is learned.
+        for dir in ["registry", "git"] {
             given.extend(home("CARGO_HOME", ".cargo").map(|cargo| format!("{cargo}/{dir}")));
         }
         given.extend(home("RUSTUP_HOME", ".rustup"));
         // Read by the system's libraries when a process starts.
         given.extend(var("HOME").map(|home| format!("{home}/.CFUserTextEncoding")));
+        // The bargo `$CARGO` runs: never recorded (see `seal::is_bargo`), so
+        // given, or a strict seal would deny a script that runs it.
+        if let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize())
+            && let (Some(exe), Some(dir)) = (exe.to_str(), exe.parent())
+        {
+            given.push(exe.to_owned());
+            given.extend(dir.join("Info.plist").to_str().map(str::to_owned));
+        }
         let tmp = std::env::var_os("TMPDIR").and_then(|tmp| tmp.into_string().ok());
         given.extend(tmp);
         // A listed repository stands for its commit: what is under it, git's
@@ -706,7 +779,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let seen = seal::witnessed(Path::new(log));
         let unlisted = seen
             .iter()
-            .filter(|path| !seal::given(path, &given) && !reads.contains(path));
+            .filter(|path| !seal::given(path, &given) && !reads.contains(path))
+            .filter(|path| !seal::is_bargo(Path::new(path)));
         let unlisted: Vec<_> = unlisted.collect();
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache
@@ -716,6 +790,26 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let path = roots.unroot_str(path);
                 writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
             }
+            // buck2 may keep a failed action's output: not a nested build's
+            // target directory, whatever else.
+            drop_caches(&out)?;
+            return Ok(1);
+        }
+    }
+    if let (Some(unit), Some(package)) = (&unit, package.filter(|_| output.status.success())) {
+        let at = Path::new(cwd.as_deref().unwrap_or(root));
+        let unlisted = outside_package(&out, at, &roots, Path::new(&package), &reads)?;
+        if !unlisted.is_empty() {
+            // As a script's: not kept, the command not naming them.
+            let mut err = std::io::stderr().lock();
+            for path in unlisted {
+                writeln!(
+                    err,
+                    "{}\t{unit}\t{}",
+                    seal::UNLISTED,
+                    roots.unroot_str(&path)
+                )?;
+            }
             return Ok(1);
         }
     }
@@ -723,6 +817,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         && let Some(unit) = &unit
     {
         save_failure(project, unit, &output)?;
+    }
+    if objects_dropped && output.status.success() {
+        drop_objects(&out)?;
     }
     if let Some(crate_name) = pages.filter(|_| output.status.success()) {
         split_pages(&out, crate_name)?;

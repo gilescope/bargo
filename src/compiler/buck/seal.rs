@@ -15,8 +15,10 @@
 //! Watching is not stopping. `strict` mode instead denies a script
 //! everything it was not given, with `sandbox-exec`, and records nothing.
 //!
-//! macOS only. The witness does not see inside Apple's own binaries, such as
-//! `/bin/sh` and the `/usr/bin/cc` shim; see `witness.c`.
+//! macOS and glibc Linux. On macOS the witness does not see inside Apple's
+//! own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim (`witness.c`);
+//! on Linux, not inside statically linked programs (`witness_linux.c`).
+//! `strict` is macOS only.
 
 use std::collections::BTreeSet;
 use std::path::Component;
@@ -29,15 +31,24 @@ pub(super) const UNLISTED: &str = "bargo-unlisted";
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The witness library, relative to the workspace root.
-pub(super) const WITNESS_LIB: &str = ".bargo/libbargo_witness.dylib";
+/// The witness library, relative to bargo's project.
+pub(super) const WITNESS_LIB: &str = if cfg!(target_os = "macos") {
+    ".bargo/libbargo_witness.dylib"
+} else {
+    ".bargo/libbargo_witness.so"
+};
 /// Tells the witness where to write.
 pub(super) const WITNESS_LOG_ENV: &str = "BARGO_WITNESS_LOG";
 /// Loads the witness into a process and, through the environment, its children.
-pub(super) const WITNESS_LOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+pub(super) const WITNESS_LOAD_ENV: &str = if cfg!(target_os = "macos") {
+    "DYLD_INSERT_LIBRARIES"
+} else {
+    "LD_PRELOAD"
+};
 
 /// The operating system and the developer tools. These are not hashed: like
 /// the toolchain, they are taken to be the same for everyone on the machine.
+#[cfg(target_os = "macos")]
 const SYSTEM: &[&str] = &[
     "/System",
     "/usr",
@@ -49,8 +60,30 @@ const SYSTEM: &[&str] = &[
     "/Library",
     "/Applications",
 ];
+/// The kernel's own files (`/proc`, `/sys`) besides. The Nix store is named
+/// by content, as the toolchain is by version.
+#[cfg(not(target_os = "macos"))]
+const SYSTEM: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/run",
+    "/var",
+    "/nix/store",
+];
 /// Other names for parts of [`SYSTEM`].
+#[cfg(target_os = "macos")]
 const SYSTEM_LINKS: &[&str] = &["/var", "/etc"];
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_LINKS: &[&str] = &[];
 /// Not part of the system: whatever was installed there is somebody's choice.
 const NOT_SYSTEM: &str = "/usr/local";
 
@@ -77,6 +110,24 @@ pub(super) fn given(path: &str, given: &[String]) -> bool {
     // A directory above a given one is only passed through on the way to it.
     let above = |dir: &String| Path::new(dir).starts_with(path);
     system || given.iter().any(|dir| path.starts_with(dir) || above(dir))
+}
+
+/// Whether `path` is a bargo executable, the directory it is in, or the
+/// `Info.plist` macOS looks for beside it: what a script running `$CARGO`
+/// reads of bargo. Never part of a key: what bargo's actions do is keyed by
+/// its epoch, and its bytes change with every build of it.
+pub(super) fn is_bargo(path: &Path) -> bool {
+    let exe = |dir: &Path| {
+        ["bargo", "bargo.exe"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    };
+    let name = path.file_name().and_then(|name| name.to_str());
+    match name {
+        Some("bargo" | "bargo.exe") => path.is_file(),
+        Some("Info.plist") => path.parent().is_some_and(exe),
+        _ => path.is_dir() && exe(path),
+    }
 }
 
 /// The paths the witness wrote to `log`, which is removed.
