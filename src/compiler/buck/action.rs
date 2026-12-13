@@ -939,8 +939,8 @@ fn sandbox_exec() -> bool {
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
                              help: if it needs more, and you trust it, build with \
-                             BARGO_CONFINE=off: what it builds is then shared with every \
-                             checkout on this machine\n";
+                             BARGO_CONFINE=off: what it builds then is not shared through \
+                             the cache\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when

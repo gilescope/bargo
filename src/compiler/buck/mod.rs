@@ -192,6 +192,7 @@ load(\":defs.bzl\", \"cache_platform\")\n\
 cache_platform(\n    \
     name = \"cache\",\n    \
     cache = read_root_config(\"bargo\", \"cache\", \"true\") == \"true\",\n    \
+    upload = read_root_config(\"bargo\", \"upload\", \"true\") == \"true\",\n    \
     visibility = [\"PUBLIC\"],\n\
 )\n";
 
@@ -2015,6 +2016,11 @@ fn write_project(
     graph: &Value,
 ) -> CargoResult<()> {
     let root = runner.bcx.ws.root();
+    let confine = runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default();
+    let gap = action::unconfinable();
+    // What an action made with confinement turned off it could have forged,
+    // so it is never shared: read from the cache, but not written to it.
+    let upload = cache.is_some() && confine != "off";
     let buckconfig = project.join(".buckconfig");
     let config = format!(
         "{GENERATED}\
@@ -2036,7 +2042,8 @@ fn write_project(
          execution_platforms = root//.bargo/platforms:cache\n\
          \n\
          [bargo]\n\
-         cache = {on}\n",
+         cache = {on}\n\
+         upload = {upload}\n",
         on = cache.is_some(),
     );
     let config = match cache {
@@ -2087,13 +2094,13 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
     let unconfined = project.join(action::UNCONFINED);
-    match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
+    match confine {
         "off" => paths::write_if_changed(&unconfined, "")?,
         "" | "on" => {
             if unconfined.exists() {
                 paths::remove_file(&unconfined)?;
             }
-            let warning = match action::unconfinable() {
+            let warning = match gap {
                 Some(action::Unconfined::Wholly(why)) => Some(format!(
                     "actions run unconfined: {why}\n\
                      note: a build script or proc macro can then use the network, and \

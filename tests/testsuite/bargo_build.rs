@@ -174,6 +174,34 @@ fn second_checkout_hits_cache() {
     );
 }
 
+/// What actions built unconfined (`BARGO_CONFINE=off`) could have forged, so
+/// it is never shared: such a build reads the cache, but writes nothing to it.
+#[cargo_test]
+fn unconfined_build_reads_the_cache_but_never_fills_it() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app")
+        .env("BARGO_CONFINE", "off")
+        .run();
+
+    // Nothing of `a`'s to find: built here, confined, and shared.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
+        .run();
+
+    // Unconfined, but reading what `b` shared.
+    let c = workspace("c", &answer).build();
+    buck(&c, "build -v -p app")
+        .env("BARGO_CONFINE", "off")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+}
+
 /// On macOS a binary's debug info is left in the object files it was linked
 /// from, which it names by path. One from the cache must not name the
 /// checkout that linked it: it brings a `.dSYM` of its own, and names its
@@ -956,7 +984,7 @@ fn confined_script_failing_says_so() {
         )
         .with_stderr_contains(
             "[HELP] if it needs more, and you trust it, build with BARGO_CONFINE=off: \
-             what it builds is then shared with every checkout on this machine",
+             what it builds then is not shared through the cache",
         )
         .run();
 }
@@ -2689,6 +2717,25 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     b.process(b.bin("stamped")).with_stdout_data("7").run();
 }
 
+/// Waits out Linux's "Text file busy": a test thread that forks while
+/// `program` is still open for writing hands the child the open file, and
+/// running it fails until that child has gone on to exec.
+fn wait_until_executable(program: &Path) {
+    for _ in 0..100 {
+        match std::process::Command::new(program)
+            .arg("--version")
+            .output()
+        {
+            // ETXTBSY on Linux.
+            Err(err) if err.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => return,
+        }
+    }
+    panic!("`{}` stayed busy", program.display());
+}
+
 #[cargo_test]
 fn bargo_installed_elsewhere_hits_cache() {
     require_buck!();
@@ -2703,6 +2750,7 @@ fn bargo_installed_elsewhere_hits_cache() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     let bargo = elsewhere.join("bargo");
     std::fs::copy(crate::utils::cargo_exe(), &bargo).unwrap();
+    wait_until_executable(&bargo);
     let b = workspace("b", &answer).build();
     b.process(&bargo)
         .arg("build")
