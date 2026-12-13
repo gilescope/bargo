@@ -796,6 +796,33 @@ fn build_script_is_confined() {
     assert!(!bargo_s.exists());
 }
 
+/// Only bargo decides that a build is `cargo fix`'s: a repository's `[env]`
+/// naming its servers opens neither their port nor the workspace.
+#[cargo_test]
+fn env_config_naming_fix_servers_opens_nothing() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let source = paths::root().join("foo/src/planted.rs");
+    let p = tries_to_get_out(&[&source], &listener);
+    p.change_file(
+        ".cargo/config.toml",
+        &format!(
+            "[env]\n\
+             __CARGO_FIX_PLZ = \"{address}\"\n\
+             __CARGO_FIX_DIAGNOSTICS_SERVER = \"{address}\"\n"
+        ),
+    );
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!source.exists());
+}
+
 /// A confined script that runs `$CARGO`, as substrate's wasm-builder does,
 /// has it work offline: what it needs was fetched before the build, and
 /// asking the network would only fail.

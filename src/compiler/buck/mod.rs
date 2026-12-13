@@ -41,6 +41,7 @@ mod upstream;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs as _;
 use std::path::Path;
@@ -103,6 +104,8 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 const BUILDFILE: &str = ".bargo.buck";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
+/// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
+const FIX_SERVER_ENV: [&str; 2] = [FIX_PROXY_MARK, "__CARGO_FIX_DIAGNOSTICS_SERVER"];
 /// What `cargo fix`'s proxy reads from cargo's own environment.
 const FIX_PROXY_ENV: &[&str] = &[
     "RUSTC_WORKSPACE_WRAPPER",
@@ -1127,6 +1130,8 @@ fn export(
     // Digests of the packages' directories: the workspace is listed once.
     let mut trees = tree::Trees::default();
     trees.identity(runner.bcx.ws.root())?;
+    let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
+    let fix_ports = primary.map(fix_ports).unwrap_or_default();
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -1195,10 +1200,12 @@ fn export(
                 env.insert(key.to_owned(), json!([value]));
             }
         }
+        // Units `cargo fix` runs its rustc proxy for: decided here, not by
+        // the unit's environment, which a repository's `[env]` adds to.
+        let fixing = !fix_ports.is_empty() && !script && !doc && runner.is_primary_package(unit);
         // `cargo fix`'s rustc proxy reads these from the environment cargo
         // runs in, which an action does not inherit.
-        let fix_proxy = cmd.get_envs().contains_key(FIX_PROXY_MARK);
-        for key in FIX_PROXY_ENV.iter().filter(|_| fix_proxy) {
+        for key in FIX_PROXY_ENV.iter().filter(|_| fixing) {
             if let Ok(value) = gctx.get_env(key) {
                 env.insert((*key).to_owned(), json!([value]));
             }
@@ -1209,6 +1216,9 @@ fn export(
             }
         }
         for (key, value) in cmd.get_envs() {
+            if !fixing && FIX_SERVER_ENV.contains(&key.as_str()) {
+                continue;
+            }
             let Some(value) = value else {
                 env.remove(key);
                 continue;
@@ -1374,6 +1384,7 @@ fn export(
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
             "drop_objects": objects_dropped,
+            "fix_ports": if fixing { fix_ports.as_slice() } else { &[] },
             "package": package_dir,
             "seed": seed,
             "linked": docs.linked.get(*name),
@@ -1402,6 +1413,21 @@ fn export(
 
 /// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
 /// any applies: as rustc does, the last whose prefix matches.
+/// The ports on this machine of `cargo fix`'s servers, from the rustc proxy
+/// `cargo fix` itself set up: never from a unit's environment, which a
+/// repository's `[env]` adds to.
+fn fix_ports(proxy: &ProcessBuilder) -> Vec<u16> {
+    let envs = proxy.get_envs();
+    let values = FIX_SERVER_ENV
+        .iter()
+        .filter_map(|key| envs.get(*key)?.as_ref());
+    let addresses = values.filter_map(|value| value.to_str()?.parse::<SocketAddr>().ok());
+    addresses
+        .filter(|address| address.ip().is_loopback())
+        .map(|address| address.port())
+        .collect()
+}
+
 fn cargo_remapped(cmd: &ProcessBuilder, path: &str) -> Option<String> {
     let mut args = cmd.get_args().filter_map(|a| a.to_str());
     let mut remapped = None;

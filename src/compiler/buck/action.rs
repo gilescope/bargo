@@ -529,6 +529,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut linked = Vec::new();
     let mut objects_dropped = false;
     let mut package = None;
+    let mut fix_ports: Vec<u16> = Vec::new();
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -574,12 +575,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--linked") => linked.extend(args.next()),
             Some("--drop-objects") => objects_dropped = true,
             Some("--package") => package = args.next().map(|dir| expand(dir)),
+            Some("--fix-port") => {
+                let port = args.next().context("--fix-port needs a port")?;
+                fix_ports.push(port.parse().context("--fix-port is not a port")?);
+            }
             Some("--") => break,
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
     }
-    // Before any build script's output is applied, which could name a port.
-    let fix_ports = fix_ports(&env);
     let out = out.context("--out is required")?;
     // Saved as an output of its own, so a cache hit can replay warnings.
     let stderr = stderr.context("--stderr is required")?;
@@ -923,20 +926,6 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
                              help: if it needs more, build with BARGO_CONFINE=off\n";
-
-/// The ports on this machine of `cargo fix`'s servers, which its rustc
-/// proxy reports to, named in `env`.
-fn fix_ports(env: &[(String, String)]) -> Vec<u16> {
-    let servers = ["__CARGO_FIX_PLZ", "__CARGO_FIX_DIAGNOSTICS_SERVER"];
-    let named = env
-        .iter()
-        .filter(|(key, _)| servers.contains(&key.as_str()));
-    let addresses = named.filter_map(|(_, value)| value.parse::<std::net::SocketAddr>().ok());
-    addresses
-        .filter(|address| address.ip().is_loopback())
-        .map(|address| address.port())
-        .collect()
-}
 
 /// Where a confined action may write, for [`seal::confinement`]: buck2's
 /// outputs, its scratch and temporary directories among them, and the
