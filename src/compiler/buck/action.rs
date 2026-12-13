@@ -32,6 +32,7 @@ use landlock::{
 
 use super::apply::Plan;
 use super::seal;
+use super::seal::Write;
 use crate::util::errors::CargoResult;
 
 /// First argument selecting the wrapper instead of the normal CLI.
@@ -48,9 +49,9 @@ pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
 /// Present when the user built with `BARGO_CONFINE=off`: actions then run
 /// unconfined. A file, not a flag, so that the cache keys stay the same.
 pub(super) const UNCONFINED: &str = ".bargo/unconfined";
-/// Starts a program with the `DYLD_*` variables that follow, as
-/// `sandbox-exec`, the system's, starts it without them:
-/// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...`.
+/// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
+/// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
+/// System Integrity Protection.
 const EXEC: &str = "__bargo-exec";
 
 /// Where [`ROOT`] and [`PROJECT`] are in this checkout.
@@ -708,24 +709,27 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    let confinable = cfg!(target_os = "linux")
-        || cfg!(target_os = "macos") && Path::new(seal::SANDBOX_EXEC).exists();
+    let confinable = cfg!(target_os = "linux") || cfg!(target_os = "macos") && sandbox_exec();
     let confined = confinable && !Path::new(project).join(UNCONFINED).exists();
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
-    let writes = confined.then(|| writes(project, fixing)).transpose()?;
-    if let Some(writes) = writes.as_deref().filter(|_| cfg!(target_os = "macos")) {
+    let writes = confined.then(|| write_rules(project, fixing)).transpose()?;
+    if cfg!(target_os = "macos")
+        && let Some(writes) = writes.as_deref()
+    {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
-    let mut cmd = Command::new(&program);
+    let mut cmd = Command::new(match profile {
+        Some(_) => seal::SANDBOX_EXEC,
+        None => program.as_str(),
+    });
     if let Some(profile) = profile {
-        cmd = Command::new(seal::SANDBOX_EXEC);
         cmd.arg("-p").arg(profile);
         let dyld = env.iter().filter(|(key, _)| key.starts_with("DYLD_"));
         let dyld: Vec<_> = dyld.map(|(key, value)| format!("{key}={value}")).collect();
-        // Strict denies bargo its own libraries, so runs without them, as
-        // before actions were confined.
+        // Strict denies bargo its own libraries, so the program runs without
+        // them, and unwatched.
         if !dyld.is_empty() && !strict {
             let exe =
                 std::env::current_exe().context("failed to find bargo to start the program")?;
@@ -820,16 +824,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .with_context(|| format!("failed to run `{program}`"))?;
     let denied = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
-        // macOS's sandbox denies with EPERM, Landlock with EACCES.
-        [
-            "Operation not permitted",
-            "blocked by sandbox",
-            "Permission denied",
-            // A name looked up without the network.
-            "resolve host",
-        ]
-        .iter()
-        .any(|denial| text.contains(denial))
+        DENIALS.iter().any(|denial| text.contains(denial))
     };
     let failed = !output.status.success();
     // A proc macro runs in rustc, so a compile that fails may be one denied.
@@ -923,6 +918,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     Ok(output.status.code().unwrap_or(1))
 }
 
+/// What a denied program prints, in English: macOS's sandbox denies with
+/// EPERM, Landlock with EACCES, and a name is looked up without the network.
+/// A note, so a miss in another language costs only the note.
+const DENIALS: [&str; 4] = [
+    "Operation not permitted",
+    "blocked by sandbox",
+    "Permission denied",
+    "resolve host",
+];
+
+/// Whether macOS's `sandbox-exec`, which confines actions there, is here.
+fn sandbox_exec() -> bool {
+    Path::new(seal::SANDBOX_EXEC).exists()
+}
+
 /// Added to what a confined build script or compile (a proc macro) that
 /// failed printed, when it shows a denial: neither says why it wanted what
 /// was denied.
@@ -937,9 +947,9 @@ const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able 
 /// `fixing` it, but not its repository; never bargo's project, whose files
 /// start every action, except buck2's outputs, its scratch and per-action
 /// temporary directories among them.
-fn writes(project: &str, fixing: Option<&str>) -> CargoResult<Vec<(bool, String)>> {
+fn write_rules(project: &str, fixing: Option<&str>) -> CargoResult<Vec<Write>> {
     let project = Path::new(project);
-    let mut writes = vec![(true, resolve(Path::new("/tmp"))?)];
+    let mut writes = vec![Write::Allow(resolve(Path::new("/tmp"))?)];
     // buck2 sets it per action.
     #[expect(
         clippy::disallowed_methods,
@@ -947,14 +957,14 @@ fn writes(project: &str, fixing: Option<&str>) -> CargoResult<Vec<(bool, String)
     )]
     let tmp = std::env::var_os("TMPDIR").map(PathBuf::from);
     if let Some(tmp) = tmp {
-        writes.push((true, resolve(&tmp)?));
+        writes.push(Write::Allow(resolve(&tmp)?));
     }
     if let Some(workspace) = fixing.map(Path::new) {
-        writes.push((true, resolve(workspace)?));
-        writes.push((false, resolve(&workspace.join(".git"))?));
+        writes.push(Write::Allow(resolve(workspace)?));
+        writes.push(Write::Deny(resolve(&workspace.join(".git"))?));
     }
-    writes.push((false, resolve(project)?));
-    writes.push((true, resolve(&project.join("buck-out"))?));
+    writes.push(Write::Deny(resolve(project)?));
+    writes.push(Write::Allow(resolve(&project.join("buck-out"))?));
     writes.dedup();
     Ok(writes)
 }
@@ -983,7 +993,7 @@ fn resolve(path: &Path) -> CargoResult<String> {
 /// entries, links among them left out, as Landlock would follow them; one
 /// with a later denied ancestor is not allowed.
 #[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
-fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
+fn allowed(writes: &[Write]) -> Vec<PathBuf> {
     fn expand(path: &Path, denied: &[&Path], allowed: &mut Vec<PathBuf>) {
         if denied.iter().any(|denied| path.starts_with(denied)) {
             return;
@@ -1000,12 +1010,15 @@ fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
         }
     }
     let mut allowed = Vec::new();
-    for (at, (allow, path)) in writes.iter().enumerate() {
-        let later = writes[at + 1..].iter().filter(|(allow, _)| !allow);
-        let denied: Vec<&Path> = later.map(|(_, path)| Path::new(path.as_str())).collect();
-        if *allow {
-            expand(Path::new(path), &denied, &mut allowed);
-        }
+    for (at, write) in writes.iter().enumerate() {
+        let Write::Allow(path) = write else {
+            continue;
+        };
+        let later = writes[at + 1..].iter().filter_map(|write| match write {
+            Write::Deny(path) => Some(Path::new(path.as_str())),
+            Write::Allow(_) => None,
+        });
+        expand(Path::new(path), &later.collect::<Vec<_>>(), &mut allowed);
     }
     allowed
 }
@@ -1025,8 +1038,8 @@ pub(super) enum Unconfined {
 pub(super) fn unconfinable() -> Option<Unconfined> {
     #[cfg(target_os = "macos")]
     let why = {
-        let missing = !Path::new(seal::SANDBOX_EXEC).exists();
-        missing.then(|| Unconfined::Wholly(format!("`{}` is missing", seal::SANDBOX_EXEC)))
+        (!sandbox_exec())
+            .then(|| Unconfined::Wholly(format!("`{}` is missing", seal::SANDBOX_EXEC)))
     };
     #[cfg(target_os = "linux")]
     let why = landlock_gaps();
@@ -1084,7 +1097,7 @@ fn landlock_gaps() -> Option<Unconfined> {
 /// listening (Linux 6.7 on). Not confined: UDP, and sockets that are files.
 /// Not enforced, when the kernel's Landlock confines nothing.
 #[cfg(target_os = "linux")]
-fn landlock(writes: &[(bool, String)], ports: &[u16]) -> CargoResult<RulesetStatus> {
+fn landlock(writes: &[Write], ports: &[u16]) -> CargoResult<RulesetStatus> {
     let abi = ABI::V5;
     let write = AccessFs::from_write(abi);
     // Listening too: a script could serve forged results at the cache's
@@ -1556,11 +1569,11 @@ mod tests {
         std::fs::write(dir.join("ws/Cargo.toml"), "").unwrap();
         let at = |path: &str| dir.join(path).to_str().unwrap().to_owned();
         let writes = [
-            (true, at("ws")),
-            (false, at("ws/.git")),
-            (false, at("ws/target/bargo")),
-            (true, at("ws/target/bargo/buck-out")),
-            (true, at("tmp")),
+            Write::Allow(at("ws")),
+            Write::Deny(at("ws/.git")),
+            Write::Deny(at("ws/target/bargo")),
+            Write::Allow(at("ws/target/bargo/buck-out")),
+            Write::Allow(at("tmp")),
         ];
         let mut got = allowed(&writes);
         got.sort();
@@ -1589,7 +1602,7 @@ mod tests {
         let project = dir.join("target/bargo");
         std::fs::create_dir_all(project.join(".bargo")).unwrap();
         std::fs::create_dir_all(project.join("buck-out")).unwrap();
-        let writes = writes(project.to_str().unwrap(), None).unwrap();
+        let writes = write_rules(project.to_str().unwrap(), None).unwrap();
         let bargo_s = project.join(".bargo/unconfined");
         let got = allowed(&writes);
         assert!(!got.iter().any(|path| bargo_s.starts_with(path)), "{got:?}");
@@ -1606,14 +1619,17 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("outside"), dir.join("ws/link")).unwrap();
         std::fs::write(dir.join("ws/lib.rs"), "").unwrap();
         let at = |path: &str| dir.join(path).to_str().unwrap().to_owned();
-        let got = allowed(&[(true, at("ws")), (false, at("ws/.git"))]);
+        let got = allowed(&[Write::Allow(at("ws")), Write::Deny(at("ws/.git"))]);
         assert_eq!(got, [dir.join("ws/lib.rs")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_later_denied_ancestor_takes_back_an_allowed_path() {
-        let got = allowed(&[(true, "/a/b".to_owned()), (false, "/a".to_owned())]);
+        let got = allowed(&[
+            Write::Allow("/a/b".to_owned()),
+            Write::Deny("/a".to_owned()),
+        ]);
         assert_eq!(got, Vec::<PathBuf>::new());
     }
 
@@ -1621,9 +1637,9 @@ mod tests {
     fn a_missing_path_is_denied_by_its_real_name() {
         let dir = temp("missing");
         let named = std::env::temp_dir().join(dir.file_name().unwrap());
-        let writes = writes(named.join("target/bargo").to_str().unwrap(), None).unwrap();
+        let writes = write_rules(named.join("target/bargo").to_str().unwrap(), None).unwrap();
         let project = dir.join("target/bargo");
-        let denied = (false, project.to_str().unwrap().to_owned());
+        let denied = Write::Deny(project.to_str().unwrap().to_owned());
         assert!(writes.contains(&denied), "{writes:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

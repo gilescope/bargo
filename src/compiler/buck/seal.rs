@@ -163,6 +163,13 @@ fn normalize(path: &str) -> Option<String> {
 /// A `sandbox-exec` profile that denies nothing, for [`confinement`] to add to.
 pub(super) const ALLOW_ALL: &str = "(version 1)\n(allow default)\n";
 
+/// A rule of where a confined action may write: later rules win.
+#[derive(Debug, PartialEq)]
+pub(super) enum Write {
+    Allow(String),
+    Deny(String),
+}
+
 /// `sandbox-exec` rules that confine an action, whatever a crafted
 /// repository's build script or proc macro tries: no network, the cache on
 /// this machine included, beyond `cargo fix`'s servers at `ports` on this
@@ -173,15 +180,18 @@ pub(super) const ALLOW_ALL: &str = "(version 1)\n(allow default)\n";
 /// Not denied: talking to other programs through the system's services,
 /// beyond asking Launch Services to open something or Apple events to script
 /// it, either of which would run it outside.
-pub(super) fn confinement(writes: &[(bool, String)], ports: &[u16]) -> String {
+pub(super) fn confinement(writes: &[Write], ports: &[u16]) -> String {
     let mut rules = "(deny network*)\n(deny file-write* (subpath \"/\"))\n".to_owned();
     for port in ports {
         rules += &format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n");
     }
     // `/dev/null`, terminals and the descriptors a process is handed.
     rules += "(allow file-write* (subpath \"/dev\"))\n";
-    for (allow, path) in writes {
-        let rule = if *allow { "allow" } else { "deny" };
+    for write in writes {
+        let (rule, path) = match write {
+            Write::Allow(path) => ("allow", path),
+            Write::Deny(path) => ("deny", path),
+        };
         rules += &format!("({rule} file-write* (subpath \"{}\"))\n", quote(path));
     }
     rules += "(deny mach-lookup\n\
