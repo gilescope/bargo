@@ -4,6 +4,11 @@ on:
   pull_request:
     branches:
       - "**"
+  # bargo: a PR restores only its own caches and the default branch's, so
+  # without a run here each PR's build cache starts empty.
+  push:
+    branches:
+      - master
 
 defaults:
   run:
@@ -304,6 +309,9 @@ jobs:
         # TCP, which confinement denies, and the test then waits forever:
         # confinement has its own tests in bargo_build.
         BARGO_CONFINE: "off"
+        # Thousands of throwaway test crates would evict the results worth
+        # keeping from the job's size-capped cache.
+        BARGO_CACHE_ADDRESS: "off"
     # The testsuite generates a huge amount of data, and fetch-smoke-test was
     # running out of disk space.
     - name: Clear test output
