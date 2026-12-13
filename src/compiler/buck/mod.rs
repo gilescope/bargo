@@ -1797,8 +1797,23 @@ fn at_path_end(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::FIX_SERVER_ENV;
     use super::at_path_end;
     use super::failed_uploads;
+    use super::fix_ports;
+    use cargo_util::ProcessBuilder;
+
+    #[test]
+    fn fix_ports_are_the_proxy_s_on_this_machine_only() {
+        let mut proxy = ProcessBuilder::new("cargo");
+        proxy.env(FIX_SERVER_ENV[0], "127.0.0.1:4100");
+        proxy.env(FIX_SERVER_ENV[1], "192.0.2.1:4101");
+        assert_eq!(fix_ports(&proxy), [4100]);
+        proxy.env(FIX_SERVER_ENV[1], "[::1]:4102");
+        assert_eq!(fix_ports(&proxy), [4100, 4102]);
+        proxy.env(FIX_SERVER_ENV[0], "not an address");
+        assert_eq!(fix_ports(&proxy), [4102]);
+    }
 
     #[test]
     fn failed_cache_uploads_are_counted_with_the_first_reason() {

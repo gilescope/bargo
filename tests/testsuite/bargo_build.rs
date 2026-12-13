@@ -3591,6 +3591,43 @@ fn editing_a_sister_git_checkout_rebuilds_it() {
     p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
 }
 
+/// Under `cargo fix` only the crates it fixes may write the workspace: not
+/// a build script, nor the repository or bargo's files.
+#[cargo_test]
+fn fix_lets_only_the_fixed_crates_write_the_workspace() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let source = paths::root().join("foo/src/planted.rs");
+    let git = paths::root().join("foo/.git/planted");
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[&source, &git, &bargo_s], &listener);
+    std::fs::create_dir_all(p.root().join(".git")).unwrap();
+    buck(&p, "fix --allow-no-vcs").run();
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!source.exists() && !git.exists() && !bargo_s.exists());
+}
+
+/// A misspelt setting is refused, never taken as `on` or `off`.
+#[cargo_test]
+fn confine_setting_unknown_is_refused() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "no")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_CONFINE=no is not a setting\n[..]")
+        .run();
+}
+
 /// `cargo fix` on buck2 too, not on the job queue beside it, which would
 /// keep a second copy of every artifact. Its rustc proxies report to cargo
 /// over TCP, and edit the sources.
