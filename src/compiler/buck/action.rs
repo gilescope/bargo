@@ -30,6 +30,8 @@ use landlock::{
     PathFdError, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
 
+#[cfg(windows)]
+use super::appcontainer;
 use super::apply::Plan;
 use super::seal;
 use super::seal::Write;
@@ -708,11 +710,18 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    let confinable = cfg!(target_os = "linux") || cfg!(target_os = "macos") && sandbox_exec();
-    let confined = confinable && !unconfined;
+    let confinable =
+        cfg!(any(target_os = "linux", windows)) || cfg!(target_os = "macos") && sandbox_exec();
+    // An AppContainer reaches loopback only by an administrator's exemption,
+    // so on Windows the crates `cargo fix` fixes, which talk to it, run
+    // unconfined.
+    let confined = confinable && !unconfined && !(cfg!(windows) && !fix_ports.is_empty());
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
-    let writes = confined.then(|| write_rules(project, fixing)).transpose()?;
+    // Windows' are granted on the directories: see `appcontainer`.
+    let writes = (confined && !cfg!(windows))
+        .then(|| write_rules(project, fixing))
+        .transpose()?;
     if cfg!(target_os = "macos")
         && let Some(writes) = writes.as_deref()
     {
@@ -784,7 +793,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let jobserver = Path::new(project).join(JOBSERVER);
     let token = Token::take(&jobserver)?;
     let running = now();
-    if let Some(token) = &token {
+    // A container cannot open the job queue's semaphore, a named object
+    // outside it: rustc would warn and run without it.
+    let token_shared = !(cfg!(windows) && confined);
+    if let Some(token) = token.as_ref().filter(|_| token_shared) {
         // Not in the action's command: set as the action runs.
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
         env.push(("CARGO_MAKEFLAGS".to_owned(), token.makeflags()?));
@@ -818,9 +830,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         Some(writes) => landlock(writes, &fix_ports)? != RulesetStatus::NotEnforced,
         None => false,
     };
-    let mut output = cmd
-        .output()
-        .with_context(|| format!("failed to run `{program}`"))?;
+    #[cfg(windows)]
+    let output = if confined {
+        appcontainer::output(&appcontainer::open()?, &cmd)
+    } else {
+        cmd.output().map_err(Into::into)
+    };
+    #[cfg(not(windows))]
+    let output = cmd.output();
+    let mut output = output.with_context(|| format!("failed to run `{program}`"))?;
     let denied = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         DENIALS.iter().any(|denial| text.contains(denial))
@@ -918,13 +936,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
 }
 
 /// What a denied program prints, in English: macOS's sandbox denies with
-/// EPERM, Landlock with EACCES, and a name is looked up without the network.
-/// A note, so a miss in another language costs only the note.
-const DENIALS: [&str; 4] = [
+/// EPERM, Landlock with EACCES, Windows with its access errors, and a name
+/// is looked up without the network. A note, so a miss in another language
+/// costs only the note.
+const DENIALS: [&str; 6] = [
     "Operation not permitted",
     "blocked by sandbox",
     "Permission denied",
     "resolve host",
+    "Access is denied",
+    "forbidden by its access permissions",
 ];
 
 /// Whether macOS's `sandbox-exec`, which confines actions there, is here.
@@ -1026,6 +1047,7 @@ fn allowed(writes: &[Write]) -> Vec<PathBuf> {
 /// warn once per build: the wrappers fall back to running them unconfined
 /// rather than fail.
 pub(super) enum Unconfined {
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows always confines"))]
     Wholly(String),
     #[cfg_attr(
         not(target_os = "linux"),
@@ -1042,9 +1064,11 @@ pub(super) fn unconfinable() -> Option<Unconfined> {
     };
     #[cfg(target_os = "linux")]
     let why = landlock_gaps();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let why = None;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let why = Some(Unconfined::Wholly(
-        "bargo confines actions only on macOS and Linux".to_owned(),
+        "bargo confines actions only on macOS, Linux and Windows".to_owned(),
     ));
     why
 }

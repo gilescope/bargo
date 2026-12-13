@@ -28,6 +28,8 @@
 //! the [witness](seal) saw it look at - and must run again with it.
 
 pub mod action;
+#[cfg(any(windows, test))]
+mod appcontainer;
 mod apply;
 mod doc;
 mod lockfile;
@@ -2011,6 +2013,31 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
 }
 
 /// Writes the buck2 project into `project`.
+/// Lets the container a confined action runs in on Windows read the build's
+/// inputs (the workspace, the cargo home, the toolchain, bargo) and write
+/// its outputs and temporary files. A path dependency outside the workspace
+/// is not among them: an action reading one is denied.
+#[cfg(windows)]
+fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -> CargoResult<()> {
+    let container = appcontainer::create()?;
+    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
+    let bargo = exe.parent().context("bargo's binary has no directory")?;
+    let reads = [
+        runner.bcx.ws.root(),
+        runner.bcx.gctx.cargo_home().as_path_unlocked(),
+        sysroot.as_path(),
+        project,
+        bargo,
+    ];
+    for dir in reads {
+        appcontainer::grant(&container, dir, appcontainer::Access::Read)?;
+    }
+    for dir in [project.join("buck-out"), std::env::temp_dir()] {
+        appcontainer::grant(&container, &dir, appcontainer::Access::Write)?;
+    }
+    Ok(())
+}
+
 fn write_project(
     runner: &BuildRunner<'_, '_>,
     project: &Path,
@@ -2115,6 +2142,10 @@ fn write_project(
              help: use `on`, the default, or `off` to let actions use the network \
              and write anywhere"
         ),
+    }
+    #[cfg(windows)]
+    if runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() != "off" {
+        let_actions_reach(runner, project, &exe)?;
     }
     if !WITNESS.is_empty() {
         paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;
