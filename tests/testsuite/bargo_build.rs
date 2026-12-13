@@ -733,8 +733,9 @@ fn strict_skip_reason() -> Option<String> {
 
 /// Why confinement cannot be tested here, if it cannot.
 fn confine_skip_reason() -> Option<String> {
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
     skip_reason()
-        .or_else(|| (!cfg!(target_os = "macos")).then(|| "confinement is macOS only".to_string()))
+        .or_else(|| (!confinable).then(|| "confinement is macOS and Linux only".to_string()))
 }
 
 /// A build script that tries the network, at a port the test listens on,

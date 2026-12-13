@@ -24,6 +24,11 @@ use anyhow::Context as _;
 use anyhow::bail;
 use cargo_util::paths;
 use cargo_util::{ProcessBuilder, ProcessError};
+#[cfg(target_os = "linux")]
+use landlock::{
+    ABI, AccessFs, AccessNet, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr as _,
+    RulesetCreatedAttr as _,
+};
 
 use super::apply::Plan;
 use super::seal;
@@ -700,12 +705,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    let confined = cfg!(target_os = "macos") && !Path::new(project).join(UNCONFINED).exists();
-    if confined {
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
+    let confined = confinable && !Path::new(project).join(UNCONFINED).exists();
+    // `cargo fix` writes its fixes to the workspace's sources.
+    let fixing = (!fix_ports.is_empty()).then_some(root);
+    let writes = confined.then(|| writes(project, fixing)).transpose()?;
+    if let Some(writes) = writes.as_deref().filter(|_| cfg!(target_os = "macos")) {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
-        // `cargo fix` writes its fixes to the workspace's sources.
-        let fixing = (!fix_ports.is_empty()).then_some(root);
-        profile.push_str(&seal::confinement(&writes(project, fixing)?, &fix_ports));
+        profile.push_str(&seal::confinement(writes, &fix_ports));
     }
     let mut cmd = Command::new(&program);
     if let Some(profile) = profile {
@@ -791,12 +798,25 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .map(|(_, dir)| dir.clone());
     cmd.envs(env);
     cmd.stdin(Stdio::null());
+    // Last: the wrapper itself is confined too, and has written all it
+    // writes outside buck2's outputs.
+    #[cfg(target_os = "linux")]
+    if let Some(writes) = &writes {
+        landlock(writes, &fix_ports)?;
+    }
     let mut output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
     let denied = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
-        text.contains("Operation not permitted") || text.contains("blocked by sandbox")
+        // macOS's sandbox denies with EPERM, Landlock with EACCES.
+        [
+            "Operation not permitted",
+            "blocked by sandbox",
+            "Permission denied",
+        ]
+        .iter()
+        .any(|denial| text.contains(denial))
     };
     let failed = !output.status.success();
     if confined && script && failed && (denied(&output.stderr) || denied(&output.stdout)) {
@@ -938,6 +958,66 @@ fn writes(project: &str, fixing: Option<&str>) -> CargoResult<Vec<(bool, String)
         writes.push((true, real(Path::new(&tmp))?));
     }
     Ok(writes)
+}
+
+/// The paths `writes` lets be written, for Landlock, which only allows: a
+/// directory allowed with a denied path inside stands for its other entries.
+#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
+fn allowed(writes: &[(bool, String)]) -> Vec<PathBuf> {
+    fn expand(path: &Path, denied: &[&Path], allowed: &mut Vec<PathBuf>) {
+        if denied.contains(&path) {
+            return;
+        }
+        if !denied.iter().any(|denied| denied.starts_with(path)) {
+            allowed.push(path.to_owned());
+            return;
+        }
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            expand(&entry.path(), denied, allowed);
+        }
+    }
+    let mut allowed = Vec::new();
+    for (at, (allow, path)) in writes.iter().enumerate() {
+        let later = writes[at + 1..].iter().filter(|(allow, _)| !allow);
+        let denied: Vec<&Path> = later.map(|(_, path)| Path::new(path.as_str())).collect();
+        if *allow {
+            expand(Path::new(path), &denied, &mut allowed);
+        }
+    }
+    allowed
+}
+
+/// Confines this wrapper, and so the program it starts, as
+/// [`seal::confinement`] does on macOS, as far as the kernel's Landlock
+/// goes: writes as [`allowed`]; TCP connections only to `ports` (Linux 6.7
+/// on). Not confined: UDP, and sockets that are files. A kernel without
+/// Landlock confines nothing.
+#[cfg(target_os = "linux")]
+fn landlock(writes: &[(bool, String)], ports: &[u16]) -> CargoResult<()> {
+    let abi = ABI::V4;
+    let write = AccessFs::from_write(abi);
+    let mut ruleset = Ruleset::default()
+        .handle_access(write)?
+        .handle_access(AccessNet::ConnectTcp)?
+        .create()?;
+    // `/dev/null`, terminals and the descriptors a process is handed.
+    for path in allowed(writes).into_iter().chain([PathBuf::from("/dev")]) {
+        let access = match path.is_dir() {
+            true => write,
+            false => write & AccessFs::from_file(abi),
+        };
+        let Ok(fd) = PathFd::new(&path) else {
+            continue;
+        };
+        ruleset = ruleset.add_rule(PathBeneath::new(fd, access))?;
+    }
+    for port in ports {
+        ruleset = ruleset.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
+    }
+    ruleset
+        .restrict_self()
+        .context("failed to confine the action with Landlock")?;
+    Ok(())
 }
 
 /// [`EXEC`]: sets the `DYLD_*` variables and becomes the program.
@@ -1352,5 +1432,38 @@ mod tests {
         let long = "L".repeat(ARGFILE_OVER);
         let err = argfile_text(&os(&["a\nb", &long])).unwrap_err();
         assert!(err.to_string().contains("newline"), "{err}");
+    }
+
+    #[test]
+    fn a_denied_path_inside_an_allowed_one_leaves_its_siblings() {
+        let dir = std::env::temp_dir().join(format!("bargo-allowed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in [
+            "ws/.git/hooks",
+            "ws/src",
+            "ws/target/bargo/buck-out",
+            "ws/target/debug",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        std::fs::write(dir.join("ws/Cargo.toml"), "").unwrap();
+        let at = |path: &str| dir.join(path).to_str().unwrap().to_owned();
+        let writes = [
+            (true, at("ws")),
+            (false, at("ws/.git")),
+            (false, at("ws/target/bargo")),
+            (true, at("ws/target/bargo/buck-out")),
+            (true, at("tmp")),
+        ];
+        let mut got = allowed(&writes);
+        got.sort();
+        let mut expected: Vec<_> = ["tmp", "ws/Cargo.toml", "ws/src", "ws/target/bargo/buck-out"]
+            .into_iter()
+            .chain(["ws/target/debug"])
+            .map(|path| dir.join(path))
+            .collect();
+        expected.sort();
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
