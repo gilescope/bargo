@@ -118,6 +118,9 @@ const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
 /// `Bargo.lock` does not list, and records nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
+/// `off` runs actions unconfined (see `seal::confinement`). Read from the
+/// environment only, never from configuration a repository could carry.
+const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
 const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
@@ -2006,6 +2009,17 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    let unconfined = project.join(action::UNCONFINED);
+    match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
+        "off" => paths::write_if_changed(&unconfined, "")?,
+        "" | "on" if unconfined.exists() => paths::remove_file(&unconfined)?,
+        "" | "on" => {}
+        other => bail!(
+            "{CONFINE_ENV}={other} is not a setting\n\
+             help: use `on`, the default, or `off` to let actions use the network \
+             and write anywhere"
+        ),
+    }
     if !WITNESS.is_empty() {
         paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;
     }

@@ -19,6 +19,9 @@
 //! own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim (`witness.c`);
 //! on Linux, not inside statically linked programs (`witness_linux.c`).
 //! `strict` is macOS only.
+//!
+//! Apart from watching, every action on macOS is [confined](confinement):
+//! no network, and writes only to the build's own directories.
 
 use std::collections::BTreeSet;
 use std::path::Component;
@@ -152,6 +155,36 @@ fn normalize(path: &str) -> Option<String> {
         }
     }
     Some(normal.to_str()?.to_owned())
+}
+
+/// A `sandbox-exec` profile that denies nothing, for [`confinement`] to add to.
+pub(super) const ALLOW_ALL: &str = "(version 1)\n(allow default)\n";
+
+/// `sandbox-exec` rules that confine an action, whatever a crafted
+/// repository's build script or proc macro tries: no network, the cache on
+/// this machine included, beyond `cargo fix`'s servers at `ports` on this
+/// machine, and writes only as `writes` lets: each path writable if `true`,
+/// the later of two that cover a path deciding. Appended to a profile, as
+/// later rules win.
+///
+/// Not denied: talking to other programs through the system's services,
+/// beyond asking Launch Services to open something or Apple events to script
+/// it, either of which would run it outside.
+pub(super) fn confinement(writes: &[(bool, String)], ports: &[u16]) -> String {
+    let mut rules = "(deny network*)\n(deny file-write* (subpath \"/\"))\n".to_owned();
+    for port in ports {
+        rules += &format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n");
+    }
+    // `/dev/null`, terminals and the descriptors a process is handed.
+    rules += "(allow file-write* (subpath \"/dev\"))\n";
+    for (allow, path) in writes {
+        let rule = if *allow { "allow" } else { "deny" };
+        rules += &format!("({rule} file-write* (subpath \"{}\"))\n", quote(path));
+    }
+    rules += "(deny mach-lookup\n\
+              \x20 (global-name \"com.apple.coreservices.launchservicesd\")\n\
+              \x20 (global-name \"com.apple.coreservices.appleevents\"))\n";
+    rules
 }
 
 /// A `sandbox-exec` profile that denies every read except the system,

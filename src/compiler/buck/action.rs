@@ -12,6 +12,8 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -38,6 +40,13 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 /// Names the workspace root, in buck2's project: not an input of any action,
 /// so a cache hit in another checkout is still a hit.
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
+/// Present when the user built with `BARGO_CONFINE=off`: actions then run
+/// unconfined. A file, not a flag, so that the cache keys stay the same.
+pub(super) const UNCONFINED: &str = ".bargo/unconfined";
+/// Starts a program with the `DYLD_*` variables that follow, as
+/// `sandbox-exec`, the system's, starts it without them:
+/// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...`.
+const EXEC: &str = "__bargo-exec";
 
 /// Where [`ROOT`] and [`PROJECT`] are in this checkout.
 pub(super) struct Roots {
@@ -257,6 +266,7 @@ pub fn dispatch() {
     let args: Vec<OsString> = all.collect();
     let result = match args.first().and_then(|a| a.to_str()) {
         Some(SUBCOMMAND) => main(args.into_iter().skip(1)),
+        Some(EXEC) => exec(args.into_iter().skip(1)),
         _ if Path::new(&invoked)
             .file_stem()
             .is_some_and(|s| s == "cargo") =>
@@ -563,6 +573,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             other => bail!("unexpected argument to {SUBCOMMAND}: {other:?}"),
         }
     }
+    // Before any build script's output is applied, which could name a port.
+    let fix_ports = fix_ports(&env);
     let out = out.context("--out is required")?;
     // Saved as an output of its own, so a cache hit can replay warnings.
     let stderr = stderr.context("--stderr is required")?;
@@ -612,7 +624,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     // output, the other units' outputs, bargo's own files, and the toolchain.
     let mut given = Vec::new();
     let mut witness_log = None;
-    let mut cmd = Command::new(&program);
+    let mut profile = None;
     if sealed.is_some() {
         let real = |path: &Path| -> CargoResult<String> {
             let path = path
@@ -680,16 +692,35 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 literals.extend(way.links);
                 literals.extend(way.end);
             }
-            cmd = Command::new(seal::SANDBOX_EXEC);
-            cmd.arg("-p")
-                .arg(seal::profile(&given, &literals, &searched))
-                .arg(&program);
+            profile = Some(seal::profile(&given, &literals, &searched));
         } else if Path::new(&witness).exists() {
             let log = format!("{}/bargo-witness.log", real(&out)?);
             env.push((seal::WITNESS_LOAD_ENV.to_owned(), witness));
             env.push((seal::WITNESS_LOG_ENV.to_owned(), log.clone()));
             witness_log = Some(log);
         }
+    }
+    let confined = cfg!(target_os = "macos") && !Path::new(project).join(UNCONFINED).exists();
+    if confined {
+        let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
+        // `cargo fix` writes its fixes to the workspace's sources.
+        let fixing = (!fix_ports.is_empty()).then_some(root);
+        profile.push_str(&seal::confinement(&writes(project, fixing)?, &fix_ports));
+    }
+    let mut cmd = Command::new(&program);
+    if let Some(profile) = profile {
+        cmd = Command::new(seal::SANDBOX_EXEC);
+        cmd.arg("-p").arg(profile);
+        let dyld = env.iter().filter(|(key, _)| key.starts_with("DYLD_"));
+        let dyld: Vec<_> = dyld.map(|(key, value)| format!("{key}={value}")).collect();
+        // Strict denies bargo its own libraries, so runs without them, as
+        // before actions were confined.
+        if !dyld.is_empty() && !strict {
+            let exe =
+                std::env::current_exe().context("failed to find bargo to start the program")?;
+            cmd.arg(exe).arg(EXEC).args(dyld).arg("--");
+        }
+        cmd.arg(&program);
     }
     let mut all: Vec<OsString> = args.map(|a| expand(a).into()).collect();
     all.extend(extra_args);
@@ -760,9 +791,17 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .map(|(_, dir)| dir.clone());
     cmd.envs(env);
     cmd.stdin(Stdio::null());
-    let output = cmd
+    let mut output = cmd
         .output()
         .with_context(|| format!("failed to run `{program}`"))?;
+    let denied = |text: &[u8]| {
+        let text = String::from_utf8_lossy(text);
+        text.contains("Operation not permitted") || text.contains("blocked by sandbox")
+    };
+    let failed = !output.status.success();
+    if confined && script && failed && (denied(&output.stderr) || denied(&output.stdout)) {
+        output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
+    }
     drop(token);
     if let Some(unit) = unit {
         let line = format!("{unit}\t{started}\t{running}\t{}\n", now());
@@ -848,6 +887,81 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
     }
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// Added to what a confined script that failed printed, when it shows a
+/// denial: the script rarely says why it wanted what was denied.
+const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
+                             the build's own directories\n\
+                             help: if it needs more, build with BARGO_CONFINE=off\n";
+
+/// The ports on this machine of `cargo fix`'s servers, which its rustc
+/// proxy reports to, named in `env`.
+fn fix_ports(env: &[(String, String)]) -> Vec<u16> {
+    let servers = ["__CARGO_FIX_PLZ", "__CARGO_FIX_DIAGNOSTICS_SERVER"];
+    let named = env
+        .iter()
+        .filter(|(key, _)| servers.contains(&key.as_str()));
+    let addresses = named.filter_map(|(_, value)| value.parse::<std::net::SocketAddr>().ok());
+    addresses
+        .filter(|address| address.ip().is_loopback())
+        .map(|address| address.port())
+        .collect()
+}
+
+/// Where a confined action may write, for [`seal::confinement`]: buck2's
+/// outputs, its scratch and temporary directories among them, and the
+/// system's temporary directory; and the workspace when `fixing` it, but not
+/// its repository. Never bargo's own files beside buck2's outputs, which
+/// start every action.
+fn writes(project: &str, fixing: Option<&str>) -> CargoResult<Vec<(bool, String)>> {
+    let real = |path: &Path| {
+        let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        real.to_str()
+            .context("path is not UTF-8")
+            .map(str::to_owned)
+    };
+    let mut writes = Vec::new();
+    if let Some(workspace) = fixing {
+        writes.push((true, real(Path::new(workspace))?));
+        writes.push((false, real(&Path::new(workspace).join(".git"))?));
+        writes.push((false, real(Path::new(project))?));
+    }
+    writes.push((true, real(&Path::new(project).join("buck-out"))?));
+    writes.push((true, real(Path::new("/tmp"))?));
+    // buck2 sets it per action.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an action has no `GlobalContext`: buck2 sets its environment"
+    )]
+    if let Some(tmp) = std::env::var_os("TMPDIR") {
+        writes.push((true, real(Path::new(&tmp))?));
+    }
+    Ok(writes)
+}
+
+/// [`EXEC`]: sets the `DYLD_*` variables and becomes the program.
+fn exec(mut args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
+    let mut vars = Vec::new();
+    for arg in args.by_ref().take_while(|arg| arg != "--") {
+        let arg = arg
+            .into_string()
+            .map_err(|a| anyhow::format_err!("non-UTF-8 argument to {EXEC}: {a:?}"))?;
+        let (key, value) = arg
+            .split_once('=')
+            .with_context(|| format!("{EXEC} needs NAME=VALUE, not `{arg}`"))?;
+        vars.push((key.to_owned(), value.to_owned()));
+    }
+    let program = args
+        .next()
+        .with_context(|| format!("no program after `{EXEC} --`"))?;
+    let mut cmd = Command::new(&program);
+    cmd.args(args).envs(vars);
+    #[cfg(unix)]
+    let err = cmd.exec();
+    #[cfg(not(unix))]
+    let err = std::io::Error::other("only macOS's sandbox-exec starts programs this way");
+    Err(err).with_context(|| format!("failed to run `{}`", program.to_string_lossy()))
 }
 
 /// Where a documentation unit has rustdoc write, under its output: the files

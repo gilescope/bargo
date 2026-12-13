@@ -731,6 +731,113 @@ fn strict_skip_reason() -> Option<String> {
     })
 }
 
+/// Why confinement cannot be tested here, if it cannot.
+fn confine_skip_reason() -> Option<String> {
+    skip_reason()
+        .or_else(|| (!cfg!(target_os = "macos")).then(|| "confinement is macOS only".to_string()))
+}
+
+/// A build script that tries the network, at a port the test listens on,
+/// and to write `targets`; its binary prints what it managed.
+fn tries_to_get_out(targets: &[&Path], listener: &std::net::TcpListener) -> Project {
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let mut got = Vec::new();
+                if std::net::TcpStream::connect(("127.0.0.1", {port})).is_ok() {{
+                    got.push("network".to_string());
+                }}
+                let targets: &[&str] = &{targets:?};
+                for target in targets {{
+                    if std::fs::write(target, "planted").is_ok() {{
+                        got.push(target.to_string());
+                    }}
+                }}
+                let out = std::env::var("OUT_DIR").unwrap();
+                std::fs::write(format!("{{out}}/own.txt"), "fine").expect("its own output");
+                println!("cargo::rustc-env=GOT={{}}", got.join(","));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file("Cargo.toml", &basic_manifest("escape", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("got [{}]", env!("GOT")); }"#,
+        )
+        .build()
+}
+
+/// A crafted repository's build script, or a proc macro, runs as the user.
+/// Confined, it can neither reach the network, the cache on this machine
+/// included, nor write outside the build: not the home directory, not
+/// bargo's own files, which run every action.
+#[cargo_test]
+fn build_script_is_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = paths::root().join("outside.txt");
+    // `project()`'s root.
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got []\n")
+        .run();
+    assert!(!outside.exists());
+    assert!(!bargo_s.exists());
+}
+
+/// `BARGO_CONFINE=off`, from the environment alone, for a script that needs
+/// out: one that downloads what it builds.
+#[cargo_test]
+fn confine_off_lets_a_script_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[], &listener);
+    buck(&p, "build").env("BARGO_CONFINE", "off").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got [network]\n")
+        .run();
+}
+
+/// A confined script that fails for being denied says it was confined: the
+/// script rarely says why it wanted what was denied.
+#[cargo_test]
+fn confined_script_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Writable but for the confinement.
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("fails", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!("fn main() {{ std::fs::write({outside:?}, \"\").unwrap() }}"),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .with_stderr_contains("[HELP] if it needs more, build with BARGO_CONFINE=off")
+        .run();
+}
+
 // These run `strict`: whether a denial is also learned depends on the
 // kernel reporting it, which it does not always do.
 
