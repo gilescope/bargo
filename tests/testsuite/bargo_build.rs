@@ -8,6 +8,8 @@ use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -625,6 +627,95 @@ fn observed_file(p: &Project) -> std::path::PathBuf {
     p.root().join("target/bargo/.bargo/observed.toml")
 }
 
+/// Writes [`observed_file`] as bargo does: readable by its owner alone.
+fn write_observed(p: &Project, text: &str) {
+    let path = observed_file(p);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// `Bargo.lock` is committed, so whoever wrote the repository wrote it: a
+/// path in it outside the workspace would be read and keyed on any machine
+/// that builds the repository, so it is refused.
+#[cargo_test]
+fn bargo_lock_naming_a_path_outside_the_workspace_is_refused() {
+    require_buck!();
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "secret\n").unwrap();
+    let p = reads_outside(&outside);
+    let absolute = format!("{:?}", outside.canonicalize().unwrap());
+    for read in [absolute.as_str(), "\"../outside.txt\""] {
+        p.change_file(
+            "Bargo.lock",
+            &format!(
+                "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{read}]\n"
+            ),
+        );
+        buck(&p, "build")
+            .with_status(101)
+            .with_stderr_contains(
+                "[ERROR] `[..]Bargo.lock` lists `[..]outside.txt` as read by `nosy 0.1.0`, \
+                 outside the workspace",
+            )
+            .run();
+    }
+}
+
+/// [`observed_file`] holds this machine's paths, so only bargo may write it.
+/// Git checks files out readable by all, never as bargo writes this one: one
+/// that came with the checkout is ignored, not trusted.
+#[cfg(unix)]
+#[cargo_test]
+fn observed_file_bargo_did_not_write_is_ignored() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("planted", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let path = observed_file(&p);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let planted = "version = 1\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+                   read = [\"/etc/hosts\"]\n";
+    std::fs::write(&path, planted).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    buck(&p, "build")
+        .with_stderr_contains("[WARNING] ignored `[..]observed.toml`: bargo did not write it[..]")
+        .run();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "rewritten as bargo's own");
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("/etc/hosts")
+    );
+}
+
+/// bargo writes its project under the target directory. A link there that
+/// came with the checkout would send those writes anywhere: refused.
+#[cfg(unix)]
+#[cargo_test]
+fn bargo_s_directory_that_is_a_link_is_refused() {
+    require_buck!();
+    let elsewhere = paths::root().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let bargo = p.root().join("target/bargo");
+    std::fs::create_dir_all(&bargo).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, bargo.join(".bargo")).unwrap();
+
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `[..].bargo` is a link, not a directory bargo made[..]")
+        .run();
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
 /// Why the sealing tests cannot run here, if they cannot.
 fn seal_skip_reason() -> Option<String> {
     let watched = cfg!(target_os = "macos") || cfg!(all(target_os = "linux", target_env = "gnu"));
@@ -662,7 +753,7 @@ fn sealed_build_script_cannot_read_outside_the_workspace() {
 }
 
 #[cargo_test]
-fn path_in_bargo_lock_is_readable_and_keyed() {
+fn path_in_observed_file_is_readable_and_keyed() {
     if let Some(reason) = strict_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -670,8 +761,8 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     let outside = paths::root().join("outside.txt");
     std::fs::write(&outside, "first\n").unwrap();
     let p = reads_outside(&outside);
-    p.change_file(
-        "Bargo.lock",
+    write_observed(
+        &p,
         &format!(
             "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             outside.canonicalize().unwrap()
