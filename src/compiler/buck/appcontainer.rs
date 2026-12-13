@@ -19,6 +19,8 @@ use std::io::Read as _;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt as _;
 #[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt as _;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 #[cfg(windows)]
 use std::os::windows::process::ExitStatusExt as _;
@@ -36,8 +38,9 @@ use windows_sys::Win32::Foundation::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
-    SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
+    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Isolation::{
@@ -47,20 +50,28 @@ use windows_sys::Win32::Security::Isolation::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetKernelObjectSecurity, SetSecurityDescriptorDacl,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::StationsAndDesktops::{
+    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
+    GetThreadDesktop,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 #[cfg(windows)]
@@ -150,16 +161,63 @@ impl Access {
     }
 }
 
-/// A security descriptor `GetNamedSecurityInfoW` allocated, freed on drop.
+/// Memory `LocalAlloc` gave a security call's result, freed on drop.
 #[cfg(windows)]
-struct Descriptor(PSECURITY_DESCRIPTOR);
+struct Local<T>(*mut T);
 
 #[cfg(windows)]
-impl Drop for Descriptor {
+impl<T> Drop for Local<T> {
     fn drop(&mut self) {
-        // SAFETY: allocated with `LocalAlloc` by `GetNamedSecurityInfoW`,
-        // freed once, here.
-        unsafe { LocalFree(self.0) };
+        // SAFETY: allocated with `LocalAlloc`, by `Get(Named)SecurityInfoW`
+        // or `SetEntriesInAclW`, and freed once, here.
+        unsafe { LocalFree(self.0.cast()) };
+    }
+}
+
+/// An object's DACL, as `read` fills it (`GetNamedSecurityInfoW` or
+/// `GetSecurityInfoW`: the DACL and the descriptor it lies in).
+#[cfg(windows)]
+fn dacl(
+    read: impl FnOnce(*mut *mut ACL, *mut PSECURITY_DESCRIPTOR) -> u32,
+) -> std::io::Result<(*mut ACL, Local<core::ffi::c_void>)> {
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    match read(&mut dacl, &mut descriptor) {
+        0 => Ok((dacl, Local(descriptor))),
+        err => Err(std::io::Error::from_raw_os_error(err.cast_signed())),
+    }
+}
+
+/// `dacl` with `container` let do `mask`, `inheritance` saying what beneath
+/// inherits it; `None` where an entry already lets it, with that inheritance.
+#[cfg(windows)]
+fn merged(
+    dacl: *const ACL,
+    container: &Container,
+    mask: u32,
+    inheritance: u32,
+) -> std::io::Result<Option<Local<ACL>>> {
+    if !dacl.is_null() && covered(dacl, container.0, mask, inheritance) {
+        return Ok(None);
+    }
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: mask,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: inheritance,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: container.0.cast(),
+        },
+    };
+    let mut merged: *mut ACL = std::ptr::null_mut();
+    // SAFETY: one entry, whose SID outlives the call; `dacl` is valid or
+    // null; `merged` is allocated with `LocalAlloc`, owned by `Local`.
+    match unsafe { SetEntriesInAclW(1, &entry, dacl, &mut merged) } {
+        0 => Ok(Some(Local(merged))),
+        err => Err(std::io::Error::from_raw_os_error(err.cast_signed())),
     }
 }
 
@@ -170,51 +228,27 @@ impl Drop for Descriptor {
 pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoResult<()> {
     let failed = || format!("failed to let bargo's actions reach `{}`", dir.display());
     let name = wide(dir.as_os_str());
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `name` is NUL-terminated; on success `dacl` points into
-    // `descriptor`, which `Descriptor` frees after the last use of `dacl`.
-    let read = unsafe {
+    // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
+    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
         GetNamedSecurityInfoW(
             name.as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut dacl,
+            dacl,
             std::ptr::null_mut(),
-            &mut descriptor,
+            descriptor,
         )
-    };
-    if read != 0 {
-        return Err(std::io::Error::from_raw_os_error(read.cast_signed())).with_context(failed);
-    }
-    let _descriptor = Descriptor(descriptor);
-    let mask = access.mask();
-    if !dacl.is_null() && covered(dacl, container.0, mask) {
+    })
+    .with_context(failed)?;
+    let inheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    let Some(acl) = merged(dacl, container, access.mask(), inheritance).with_context(failed)?
+    else {
         return Ok(());
-    }
-    let entry = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: mask,
-        grfAccessMode: GRANT_ACCESS,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-        Trustee: TRUSTEE_W {
-            pMultipleTrustee: std::ptr::null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: container.0.cast(),
-        },
     };
-    let mut merged: *mut ACL = std::ptr::null_mut();
-    // SAFETY: one entry, whose SID outlives the call; `dacl` is valid while
-    // `_descriptor` lives; `merged` is allocated with `LocalAlloc`.
-    let made = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut merged) };
-    if made != 0 {
-        return Err(std::io::Error::from_raw_os_error(made.cast_signed())).with_context(failed);
-    }
-    // SAFETY: `name` is NUL-terminated and `merged` a valid ACL; only the
-    // DACL is set.
+    // SAFETY: `name` is NUL-terminated and `acl` a valid ACL; only the DACL
+    // is set.
     let set = unsafe {
         SetNamedSecurityInfoW(
             name.as_ptr(),
@@ -222,27 +256,140 @@ pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoR
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            merged,
+            acl.0,
             std::ptr::null(),
         )
     };
-    // SAFETY: allocated by `SetEntriesInAclW`, freed once, here.
-    unsafe { LocalFree(merged.cast()) };
     if set != 0 {
         return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
     }
     Ok(())
 }
 
-/// Whether `dacl` already lets `sid` do all of `mask` beneath its
-/// directory: an allow entry for it that files and directories inherit.
+/// Lets `container` list `dir` itself, not what is beneath it. Resolving a
+/// path's real name (`GetFinalPathNameByHandleW`, so `fs::canonicalize`)
+/// reads each directory on the way, so every directory above what [`grant`]
+/// gave needs it. Set on the directory alone (`SetKernelObjectSecurity`):
+/// the usual calls would walk all beneath it, a whole drive at `D:\`.
+/// Where the user may not change the directory's ACL, nothing is done.
 #[cfg(windows)]
-fn covered(dacl: *const ACL, sid: PSID, mask: u32) -> bool {
-    let inherits = u8::try_from(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).unwrap_or(0);
+pub(super) fn grant_listing(container: &Container, dir: &Path) -> CargoResult<()> {
+    let failed = || format!("failed to let bargo's actions list `{}`", dir.display());
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir);
+    let file = match file {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => return Err(err).with_context(failed),
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: `handle` is open with `READ_CONTROL`; only the DACL is asked for.
+    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+            descriptor,
+        )
+    })
+    .with_context(failed)?;
+    let mask = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+        return Ok(());
+    };
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let descriptor_ptr: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+    // SAFETY: `descriptor` is a `SECURITY_DESCRIPTOR`, initialised here as
+    // revision 1, then given `acl`, which outlives it; `handle` is open
+    // with `WRITE_DAC`.
+    let set = unsafe {
+        InitializeSecurityDescriptor(descriptor_ptr, 1) != 0
+            && SetSecurityDescriptorDacl(descriptor_ptr, 1, acl.0, 0) != 0
+            && SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor_ptr) != 0
+    };
+    if !set {
+        return Err(std::io::Error::last_os_error()).with_context(failed);
+    }
+    Ok(())
+}
+
+/// `WINSTA_*` rights, from `GENERIC_READ` and `GENERIC_EXECUTE`'s mapping
+/// for a window station: enumerate desktops, read attributes, global atoms,
+/// enumerate.
+#[cfg(windows)]
+const WINDOW_STATION_USE: u32 = 0x1 | 0x2 | 0x20 | 0x100;
+
+/// Lets `container` use this process's window station and desktop, as
+/// `user32.dll` must to start in a program: without them `link.exe` fails
+/// at once (`0xc0000142`) under a service, as CI runs builds. Both last
+/// only as long as the session.
+#[cfg(windows)]
+fn reach_desktop(container: &Container) -> CargoResult<()> {
+    // SAFETY: both return this process's and thread's own handles, not to
+    // be closed; neither can fail for a process with a desktop.
+    let station: HANDLE = unsafe { GetProcessWindowStation() };
+    let desktop: HANDLE = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let desktop_use = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE;
+    for (handle, mask) in [(station, WINDOW_STATION_USE), (desktop, desktop_use)] {
+        if handle.is_null() {
+            continue;
+        }
+        let failed = || "failed to let bargo's actions use the desktop";
+        // SAFETY: `handle` is a live window object; only the DACL is asked
+        // for.
+        let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+                descriptor,
+            )
+        })
+        .with_context(failed)?;
+        let mask = mask | READ_CONTROL;
+        let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+            continue;
+        };
+        // SAFETY: `handle` is a live window object and `acl` a valid ACL;
+        // only the DACL is set.
+        let set = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl.0,
+                std::ptr::null(),
+            )
+        };
+        if set != 0 {
+            return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dacl` already lets `sid` do all of `mask`, inherited as
+/// `inheritance` asks: an allow entry for it with those flags.
+#[cfg(windows)]
+fn covered(dacl: *const ACL, sid: PSID, mask: u32, inheritance: u32) -> bool {
+    let inherits =
+        u8::try_from(inheritance & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)).unwrap_or(0);
     let mut size = ACL_SIZE_INFORMATION::default();
     let size_of = u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(0);
-    // SAFETY: `dacl` is a valid ACL (from `GetNamedSecurityInfoW`) and `size`
-    // is the structure `AclSizeInformation` writes.
+    // SAFETY: `dacl` is a valid ACL and `size` is the structure
+    // `AclSizeInformation` writes.
     let ok =
         unsafe { GetAclInformation(dacl, (&raw mut size).cast(), size_of, AclSizeInformation) };
     if ok == 0 {
@@ -284,6 +431,7 @@ fn inheritable(handle: HANDLE) -> CargoResult<()> {
 /// from `NUL`, stdout and stderr collected.
 #[cfg(windows)]
 pub(super) fn output(container: &Container, cmd: &Command) -> CargoResult<Output> {
+    reach_desktop(container)?;
     let program = cmd.get_program();
     let program = program
         .to_str()

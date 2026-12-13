@@ -2032,8 +2032,22 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
     for dir in reads {
         appcontainer::grant(&container, dir, appcontainer::Access::Read)?;
     }
-    for dir in [project.join("buck-out"), std::env::temp_dir()] {
-        appcontainer::grant(&container, &dir, appcontainer::Access::Write)?;
+    let writes = [project.join("buck-out"), std::env::temp_dir()];
+    for dir in &writes {
+        appcontainer::grant(&container, dir, appcontainer::Access::Write)?;
+    }
+    // Each directory above those, which a container cannot list unless let.
+    let granted: Vec<&Path> = reads
+        .into_iter()
+        .chain(writes.iter().map(PathBuf::as_path))
+        .collect();
+    let above: BTreeSet<&Path> = granted
+        .iter()
+        .flat_map(|dir| dir.ancestors().skip(1))
+        .filter(|dir| !granted.iter().any(|given| dir.starts_with(given)))
+        .collect();
+    for dir in above {
+        appcontainer::grant_listing(&container, dir)?;
     }
     Ok(())
 }
