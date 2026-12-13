@@ -787,6 +787,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         // project it would sit inside this one's output.
         env.retain(|(key, _)| key != super::BACKEND_ENV);
         env.push((super::BACKEND_ENV.to_owned(), "cargo".to_owned()));
+        // Confined, it could only fail to reach the network, where it asks
+        // for nothing the build has not fetched: `cargo metadata` updating
+        // the index, as substrate's wasm-builder runs it.
+        if confined && !env.iter().any(|(key, _)| key == "CARGO_NET_OFFLINE") {
+            env.push(("CARGO_NET_OFFLINE".to_owned(), "true".to_owned()));
+        }
     } else if let Some((_, out_dir)) = env.iter_mut().find(|(key, _)| key == "OUT_DIR") {
         if let Some(view) = out_dir_view(Path::new(out_dir.as_str()), &roots)? {
             *out_dir = view.to_str().context("path is not UTF-8")?.to_owned();
@@ -814,6 +820,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             "Operation not permitted",
             "blocked by sandbox",
             "Permission denied",
+            // A name looked up without the network.
+            "resolve host",
         ]
         .iter()
         .any(|denial| text.contains(denial))

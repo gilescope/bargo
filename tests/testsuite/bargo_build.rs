@@ -796,6 +796,41 @@ fn build_script_is_confined() {
     assert!(!bargo_s.exists());
 }
 
+/// A confined script that runs `$CARGO`, as substrate's wasm-builder does,
+/// has it work offline: what it needs was fetched before the build, and
+/// asking the network would only fail.
+#[cargo_test]
+fn confined_script_s_cargo_is_offline() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                // {nonce}
+                fn main() {{
+                    let offline = std::env::var("CARGO_NET_OFFLINE").unwrap_or_default();
+                    println!("cargo::rustc-env=OFFLINE={{offline}}");
+                }}
+            "#,
+                nonce = nonce(),
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("offline [{}]", env!("OFFLINE")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data("offline [true]\n")
+        .run();
+}
+
 /// `BARGO_CONFINE=off`, from the environment alone, for a script that needs
 /// out: one that downloads what it builds.
 #[cargo_test]
