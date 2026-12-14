@@ -795,6 +795,16 @@ fn unconfinable_here() -> bool {
     !cfg!(any(target_os = "macos", target_os = "linux", windows)) || landlock_gap().is_some()
 }
 
+/// What a confined [`tries_to_get_out`] gets: nothing, but on Windows the
+/// network, as a Low integrity token confines only writes there.
+fn got_only_the_network() -> &'static str {
+    if cfg!(windows) {
+        "got [network,listen]\n"
+    } else {
+        "got []\n"
+    }
+}
+
 /// A build script that tries the network, at a port the test listens on, and
 /// to listen itself, as one serving forged results would; and to write
 /// `targets`; its binary prints what it managed.
@@ -837,7 +847,8 @@ fn tries_to_get_out(targets: &[&Path], listener: &std::net::TcpListener) -> Proj
 /// A crafted repository's build script, or a proc macro, runs as the user.
 /// Confined, it can neither reach the network, the cache on this machine
 /// included, nor write outside the build: not the home directory, not
-/// bargo's own files, which run every action.
+/// bargo's own files, which run every action. On Windows only the writes
+/// are confined.
 #[cargo_test]
 fn build_script_is_confined() {
     if let Some(reason) = confine_skip_reason() {
@@ -851,7 +862,7 @@ fn build_script_is_confined() {
     let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!outside.exists());
     assert!(!bargo_s.exists());
@@ -977,7 +988,7 @@ fn env_config_naming_fix_servers_opens_nothing() {
     );
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!source.exists());
 }
@@ -3757,7 +3768,7 @@ fn fix_lets_only_the_fixed_crates_write_the_workspace() {
     buck(&p, "fix --allow-no-vcs").run();
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!source.exists() && !git.exists() && !bargo_s.exists());
 }
