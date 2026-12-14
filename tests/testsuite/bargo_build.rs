@@ -869,34 +869,58 @@ fn confined_script_resolves_its_own_path() {
     let script = format!(
         r#"
             // {nonce}
-            /// Whether the directory itself opens, as `canonicalize` opens it
-            /// before asking for its name: which of the two was denied.
+            /// Whether `at` opens with `access`: the directory itself, as
+            /// `canonicalize` opens it before asking for its name, or the
+            /// mount manager, which names its drive.
             #[cfg(windows)]
-            fn opens(at: &std::path::Path) -> String {{
+            fn opens(at: &std::path::Path, access: u32) -> String {{
                 use std::os::windows::fs::OpenOptionsExt;
                 let open = std::fs::OpenOptions::new()
-                    .access_mode(0)
+                    .access_mode(access)
                     .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
                     .open(at);
                 match open {{
-                    Ok(_) => " (it opens)".to_string(),
-                    Err(e) => format!(" (open: {{e}})"),
+                    Ok(_) => format!(" ({{access:#x}} opens)"),
+                    Err(e) => format!(" ({{access:#x}}: {{e}})"),
                 }}
             }}
             #[cfg(not(windows))]
-            fn opens(_: &std::path::Path) -> String {{
+            fn opens(_: &std::path::Path, _: u32) -> String {{
+                String::new()
+            }}
+            /// What `drive` links to, which needs `\GLOBAL??`.
+            #[cfg(windows)]
+            fn links_to(drive: &str) -> String {{
+                unsafe extern "system" {{
+                    fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+                }}
+                let name: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+                let mut target = [0u16; 512];
+                // SAFETY: `name` is NUL-terminated; `target` holds 512.
+                let n = unsafe {{ QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), 512) }};
+                match n {{
+                    0 => format!(" ({{drive}}: {{}})", std::io::Error::last_os_error()),
+                    _ => {{
+                        let end = target.iter().position(|&c| c == 0).unwrap_or(0);
+                        format!(" ({{drive}} is {{}})", String::from_utf16_lossy(&target[..end]))
+                    }}
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn links_to(_: &str) -> String {{
                 String::new()
             }}
             fn main() {{
                 let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
                 let denied: Vec<String> = dir
                     .ancestors()
-                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at))))
+                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at, 0))))
                     .collect();
-                // The mount manager names a file's drive: whether it opens.
+                let manager = std::path::Path::new(r"\\.\MountPointManager");
+                let drive: String = dir.to_string_lossy().chars().take(2).collect();
                 let denied: Vec<String> = match denied.is_empty() || !cfg!(windows) {{
                     true => denied,
-                    false => denied.into_iter().chain([format!("mount manager{{}}", opens(std::path::Path::new(r"\\.\MountPointManager")))]).collect(),
+                    false => denied.into_iter().chain([format!("mount manager{{}}{{}}{{}}", opens(manager, 0), opens(manager, 0x0010_0080), links_to(&drive))]).collect(),
                 }};
                 println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
             }}
@@ -911,10 +935,15 @@ fn confined_script_resolves_its_own_path() {
             r#"fn main() { println!("denied [{}]", env!("DENIED")); }"#,
         )
         .build();
-    buck(&p, "build").run();
+    let built = buck(&p, "build")
+        .env("CARGO_LOG", "cargo::compiler::buck::appcontainer=debug")
+        .exec_with_output()
+        .unwrap();
     let out = p.process(p.bin("resolves")).exec_with_output().unwrap();
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     if out != "denied []\n" && cfg!(windows) {
+        // What bargo granted, and what it could not.
+        eprintln!("{}", String::from_utf8_lossy(&built.stderr));
         // What each directory on the way lets whom do, from outside.
         for dir in p.root().ancestors() {
             let acl = std::process::Command::new("icacls").arg(dir).output();
