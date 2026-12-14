@@ -2034,6 +2034,10 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
     for dir in reads {
         appcontainer::grant(&container, dir, appcontainer::Access::Read)?;
     }
+    // rustup's settings, which its proxies and `rustup` itself read.
+    if let Some(rustup) = home::rustup_home().ok().filter(|dir| dir.is_dir()) {
+        appcontainer::grant(&container, &rustup, appcontainer::Access::Read)?;
+    }
     // The tools a build runs: MinGW's, outside `Program Files`, which every
     // container reads already. Each where the user may: not the system's.
     let path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
