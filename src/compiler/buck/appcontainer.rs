@@ -276,15 +276,25 @@ pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoR
     Ok(())
 }
 
-/// Lets `container` read and write `NUL`, as `std` opens it for a child's
-/// null stdin: Windows denies it to every container, and has no other way
-/// round (microsoft/win32-app-isolation#73). Only an administrator may
-/// change it; for anyone else nothing is done, and a confined action that
-/// starts a program fails. Returns whether the container may use it.
+/// The devices Windows denies every container, which `std` needs, and what
+/// each needs: `NUL`, which `std` opens for a child's null stdin
+/// (microsoft/win32-app-isolation#73, no fix from Microsoft); and the
+/// mount manager, which names a file's drive (`GetFinalPathNameByHandleW`,
+/// so `fs::canonicalize`, as clippy resolves its package).
 #[cfg(windows)]
-pub(super) fn grant_nul(container: &Container) -> CargoResult<bool> {
-    let failed = || "failed to let bargo's actions use `NUL`";
-    let name = wide(OsStr::new(r"\\.\NUL"));
+pub(super) const DEVICES: &[(&str, u32)] = &[
+    (r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE),
+    (r"\\.\MountPointManager", FILE_GENERIC_READ),
+];
+
+/// Lets `container` use `device` (one of [`DEVICES`]). Only an administrator
+/// may change a device's ACL; for anyone else nothing is done, and a
+/// confined action that needs it fails. Returns whether the container may
+/// use it.
+#[cfg(windows)]
+pub(super) fn grant_device(container: &Container, device: &str, mask: u32) -> CargoResult<bool> {
+    let failed = || format!("failed to let bargo's actions use `{device}`");
+    let name = wide(OsStr::new(device));
     // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
     let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
         GetNamedSecurityInfoW(
@@ -299,7 +309,6 @@ pub(super) fn grant_nul(container: &Container) -> CargoResult<bool> {
         )
     })
     .with_context(failed)?;
-    let mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
     let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
         return Ok(true);
     };
