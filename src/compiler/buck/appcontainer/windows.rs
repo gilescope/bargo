@@ -11,14 +11,16 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
 
 use anyhow::Context as _;
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{NtOpenDirectoryObject, NtOpenSymbolicLinkObject};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, NTSTATUS,
+    SetHandleInformation, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
@@ -32,8 +34,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
-    WRITE_DAC,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, GetLogicalDrives, READ_CONTROL,
+    SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
@@ -240,11 +242,13 @@ pub(in crate::compiler::buck) fn grant(
 
 /// The devices Windows denies every container, which `std` needs, and what
 /// each needs: `NUL`, which `std` opens for a child's null stdin
-/// (microsoft/win32-app-isolation#73, no fix from Microsoft). Not the mount
-/// manager, which names a file's drive for `fs::canonicalize`: it refuses
-/// that to every container whatever its ACL, so no grant helps.
-pub(in crate::compiler::buck) const DEVICES: &[(&str, u32)] =
-    &[(r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE)];
+/// (microsoft/win32-app-isolation#73, no fix from Microsoft); and the mount
+/// manager, which names a file's drive for `fs::canonicalize`, with
+/// [`grant_drive_letters`].
+pub(in crate::compiler::buck) const DEVICES: &[(&str, u32)] = &[
+    (r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE),
+    (r"\\.\MountPointManager", FILE_GENERIC_READ),
+];
 
 /// Lets `container` use `device` (one of [`DEVICES`]). Only an administrator
 /// may change a device's ACL; for anyone else nothing is done, and a
@@ -287,6 +291,109 @@ pub(in crate::compiler::buck) fn grant_device(
             std::ptr::null(),
         )
     };
+    Ok(set == 0)
+}
+
+/// `DIRECTORY_QUERY | DIRECTORY_TRAVERSE`, on an object directory.
+const DIRECTORY_LOOKUP: u32 = 0x1 | 0x2;
+/// `SYMBOLIC_LINK_QUERY`, on an object symbolic link.
+const LINK_QUERY: u32 = 0x1;
+/// `OBJ_CASE_INSENSITIVE`, as Win32 looks names up.
+const CASE_INSENSITIVE: u32 = 0x40;
+
+/// Lets `container` turn a volume's device name back into its drive letter,
+/// as `GetFinalPathNameByHandleW` does for `std::fs::canonicalize`: it looks
+/// up `\GLOBAL??\MountPointManager` and the drive-letter links beside it,
+/// which no container may by default, whatever the device's own ACL. Only an
+/// administrator may change them, and only until the machine restarts; for
+/// anyone else nothing is done. Returns whether the container may now.
+pub(in crate::compiler::buck) fn grant_drive_letters(container: &Container) -> CargoResult<bool> {
+    let mut granted = grant_object(container, r"\GLOBAL??", true, DIRECTORY_LOOKUP)?;
+    // SAFETY: takes nothing, returns a bit mask.
+    let drives = unsafe { GetLogicalDrives() };
+    let letters = (b'A'..=b'Z').filter(|n| drives & (1 << (n - b'A')) != 0);
+    let links = letters.map(|letter| format!(r"\GLOBAL??\{}:", char::from(letter)));
+    for link in links.chain([r"\GLOBAL??\MountPointManager".to_owned()]) {
+        granted &= grant_object(container, &link, false, LINK_QUERY)?;
+    }
+    Ok(granted)
+}
+
+/// Adds `mask | READ_CONTROL` for `container` to the ACL of the object
+/// directory (`directory`) or symbolic link at NT path `name`. Returns false
+/// where it may not be opened to change it.
+fn grant_object(
+    container: &Container,
+    name: &str,
+    directory: bool,
+    mask: u32,
+) -> CargoResult<bool> {
+    let failed = || format!("failed to let bargo's actions look up `{name}`");
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(wide.len() * 2).context("object name too long")?;
+    let name_string = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())?,
+        ObjectName: &name_string,
+        Attributes: CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let access = READ_CONTROL | WRITE_DAC;
+    // SAFETY: `attributes` names a counted string that outlives the call;
+    // `handle` receives a new handle, owned below.
+    let status: NTSTATUS = unsafe {
+        if directory {
+            NtOpenDirectoryObject(&mut handle, access, &attributes)
+        } else {
+            NtOpenSymbolicLinkObject(&mut handle, access, &attributes)
+        }
+    };
+    if status < 0 {
+        tracing::debug!("cannot open `{name}` to change its ACL: NTSTATUS {status:#x}");
+        return Ok(false);
+    }
+    // SAFETY: a new handle, owned from here on.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let raw = handle.as_raw_handle();
+    // SAFETY: `raw` was opened with READ_CONTROL; only the DACL is asked for.
+    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
+        GetSecurityInfo(
+            raw,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+            descriptor,
+        )
+    })
+    .with_context(failed)?;
+    let mask = mask | READ_CONTROL;
+    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+        return Ok(true);
+    };
+    // SAFETY: `raw` was opened with WRITE_DAC and `acl` is a valid ACL; only
+    // the DACL is set.
+    let set = unsafe {
+        SetSecurityInfo(
+            raw,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl.0,
+            std::ptr::null(),
+        )
+    };
+    if set != 0 {
+        tracing::debug!("cannot change `{name}`'s ACL: error {set}");
+    }
     Ok(set == 0)
 }
 

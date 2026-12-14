@@ -16,7 +16,7 @@
 mod windows;
 #[cfg(windows)]
 pub(super) use windows::{
-    Access, DEVICES, create, grant, grant_device, grant_listing, open, output,
+    Access, DEVICES, create, grant, grant_device, grant_drive_letters, grant_listing, open, output,
 };
 
 /// The command line Windows programs split back into `program` and `args`,

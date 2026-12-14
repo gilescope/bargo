@@ -2028,6 +2028,12 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
             ))?;
         }
     }
+    if !appcontainer::grant_drive_letters(&container)? {
+        runner.bcx.gctx.shell().warn(
+            "bargo could not let its confined actions name a file's drive, which only an \
+             administrator may grant: `std::fs::canonicalize` fails in them",
+        )?;
+    }
     let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
     let bargo = exe.parent().context("bargo's binary has no directory")?;
     let reads = [
