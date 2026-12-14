@@ -26,10 +26,15 @@ a hostile repository.
 | write outside the build                | no    | no [2] | no      | no [2] |
 | overwrite other crates' build outputs  | yes   | yes    | yes     | yes    |
 | start programs outside its confinement | maybe | yes    | maybe   | yes    |
+| run unconfined from the repo's config  | yes   | yes    | yes     | yes    |
 
 [1] Linux 6.7 or later; bargo warns where the kernel cannot.
 [2] Not itself; but through a Unix socket it can ask a service to, such as
 `systemd --user` or Docker, which also start programs for it.
+
+The last row: a repository's `.cargo/config.toml` can name a program, such
+as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
+cargo does.
 
 So today a script can still read a secret and, on Linux and Windows, send
 it out. Each `yes` above is planned work; this table changes as it lands.
