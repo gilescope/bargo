@@ -141,7 +141,8 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
         )
     };
     if made == 0 {
-        return Err(std::io::Error::last_os_error()).context(failed);
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("CreateRestrictedToken refused bargo's SIDs").context(failed);
     }
     // SAFETY: a new handle, owned from here on.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
@@ -163,7 +164,8 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
         )
     };
     if set == 0 {
-        return Err(std::io::Error::last_os_error()).context(failed);
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("SetTokenInformation refused the Low level").context(failed);
     }
     Ok(token)
 }
