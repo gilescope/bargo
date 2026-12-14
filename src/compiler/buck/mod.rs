@@ -2034,6 +2034,14 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
     for dir in reads {
         appcontainer::grant(&container, dir, appcontainer::Access::Read)?;
     }
+    // The tools a build runs: MinGW's, outside `Program Files`, which every
+    // container reads already. Each where the user may: not the system's.
+    let path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path).filter(|dir| dir.is_dir()) {
+        if let Err(err) = appcontainer::grant(&container, &dir, appcontainer::Access::Read) {
+            tracing::debug!("confined actions may not read `{}`: {err:#}", dir.display());
+        }
+    }
     let writes = [project.join("buck-out"), std::env::temp_dir()];
     for dir in &writes {
         appcontainer::grant(&container, dir, appcontainer::Access::Write)?;

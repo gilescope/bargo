@@ -144,6 +144,13 @@ pub(super) fn open() -> CargoResult<Container> {
     Ok(Container(sid))
 }
 
+/// `ALL APPLICATION PACKAGES` (S-1-15-2-1), which every container is part
+/// of, as a SID's bytes: revision 1, two parts, authority 15, then 2 and 1.
+/// What the system lets it reach (`Windows`, `Program Files`) bargo never
+/// grants again: as an administrator it would rewrite the system's ACLs.
+#[cfg(windows)]
+static ALL_APPLICATION_PACKAGES: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0];
+
 /// What a container may do beneath a directory.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
@@ -198,7 +205,9 @@ fn merged(
     mask: u32,
     inheritance: u32,
 ) -> std::io::Result<Option<Local<ACL>>> {
-    if !dacl.is_null() && covered(dacl, container.0, mask, inheritance) {
+    let everyone = ALL_APPLICATION_PACKAGES.as_ptr().cast_mut().cast();
+    let covered = |sid| covered(dacl, sid, mask, inheritance);
+    if !dacl.is_null() && (covered(container.0) || covered(everyone)) {
         return Ok(None);
     }
     let entry = EXPLICIT_ACCESS_W {
