@@ -9,8 +9,10 @@ It aims for a trifecta over vanilla `cargo`:
 * **Disk efficiency:** checkouts share one copy of each output, not a
   `target/` each.
 * **Security:** build scripts and proc macros run confined: no network,
-  and writes only to the build (macOS and Linux today; Windows in
-  progress).
+  and writes only to the build, on macOS and Linux. On Windows only their
+  writes are confined; for the rest, build in WSL2, with the checkout on
+  WSL's own filesystem (not `/mnt/c`), where bargo confines them as on
+  Linux.
 
 ## Why
 
