@@ -46,9 +46,6 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 /// Names the workspace root, in buck2's project: not an input of any action,
 /// so a cache hit in another checkout is still a hit.
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
-/// Present when the user built with `BARGO_CONFINE=off`: actions then run
-/// unconfined. A file, not a flag, so that the cache keys stay the same.
-pub(super) const UNCONFINED: &str = ".bargo/unconfined";
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
 /// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
 /// System Integrity Protection.
@@ -519,6 +516,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut stderr = None;
     let mut cwd = None;
     let mut script = false;
+    let mut unconfined = false;
     let mut sealed = None;
     let mut strict = false;
     let mut reads = Vec::new();
@@ -539,6 +537,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--stderr") => stderr = args.next().map(|err| Path::new(project).join(err)),
             Some("--cwd") => cwd = args.next().map(|dir| expand(dir)),
             Some("--script") => script = true,
+            Some("--unconfined") => unconfined = true,
             // Only here to be part of the command.
             Some("--epoch") => drop(args.next()),
             Some("--unit") => unit = args.next(),
@@ -710,7 +709,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     let confinable = cfg!(target_os = "linux") || cfg!(target_os = "macos") && sandbox_exec();
-    let confined = confinable && !Path::new(project).join(UNCONFINED).exists();
+    let confined = confinable && !unconfined;
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
     let writes = confined.then(|| write_rules(project, fixing)).transpose()?;
@@ -939,8 +938,8 @@ fn sandbox_exec() -> bool {
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
                              help: if it needs more, and you trust it, build with \
-                             BARGO_CONFINE=off: what it builds is then shared with every \
-                             checkout on this machine\n";
+                             BARGO_CONFINE=off: what it builds then is kept apart from \
+                             confined builds'\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when
