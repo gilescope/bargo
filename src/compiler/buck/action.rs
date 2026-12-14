@@ -9,6 +9,7 @@
 //! buck2 runs the wrapper in its project, in the target directory; the tool
 //! runs in the workspace, as under cargo.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -29,6 +30,7 @@ use landlock::{
     ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, NetPort, PathBeneath, PathFd,
     PathFdError, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
+use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 use super::appcontainer;
@@ -50,7 +52,16 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
 /// MSVC's environment per target, which bargo finds before the build and a
 /// confined action on Windows is given: see `write_msvc`.
-pub(super) const MSVC_FILE: &str = ".bargo/msvc.json";
+pub(super) const MSVC_FILE: &str = ".bargo/msvc.toml";
+
+/// What [`MSVC_FILE`] holds.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Msvc {
+    /// The target an action with no `--target` builds for.
+    pub host: String,
+    /// Each target's variables; `PATH` holds only the directories MSVC adds.
+    pub targets: BTreeMap<String, BTreeMap<String, String>>,
+}
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
 /// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
 /// System Integrity Protection.
@@ -972,21 +983,18 @@ fn msvc_env(
     let Ok(text) = std::fs::read_to_string(&file) else {
         return Ok(());
     };
-    let found: serde_json::Value = serde_json::from_str(&text)
-        .with_context(|| format!("failed to read `{}`", file.display()))?;
-    let target = target.or_else(|| found["host"].as_str());
-    let Some(vars) = target.and_then(|target| found["targets"][target].as_object()) else {
+    let mut found: Msvc =
+        toml::from_str(&text).with_context(|| format!("failed to read `{}`", file.display()))?;
+    let target = target.unwrap_or(&found.host).to_owned();
+    let Some(vars) = found.targets.remove(&target) else {
         return Ok(());
     };
     for (key, value) in vars {
-        let Some(value) = value.as_str() else {
-            continue;
-        };
-        let existing = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key));
+        let existing = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key));
         match existing {
             Some((_, path)) if key == "PATH" => *path = format!("{value};{path}"),
-            Some((_, old)) => *old = value.to_owned(),
-            None => env.push((key.clone(), value.to_owned())),
+            Some((_, old)) => *old = value,
+            None => env.push((key, value)),
         }
     }
     Ok(())
@@ -1538,6 +1546,42 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn msvc_env_comes_from_the_toml_bargo_wrote() {
+        let project = std::env::temp_dir().join(format!("bargo-msvc-{}", std::process::id()));
+        let vars = |path: &str| {
+            BTreeMap::from([
+                ("LIB".to_owned(), r"C:\VC\lib".to_owned()),
+                ("PATH".to_owned(), path.to_owned()),
+            ])
+        };
+        let msvc = Msvc {
+            host: "x86_64-pc-windows-msvc".to_owned(),
+            targets: BTreeMap::from([
+                ("x86_64-pc-windows-msvc".to_owned(), vars(r"C:\VC\bin")),
+                ("aarch64-pc-windows-msvc".to_owned(), vars(r"C:\VC\arm")),
+            ]),
+        };
+        let file = project.join(MSVC_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, toml::to_string(&msvc).unwrap()).unwrap();
+        let project = project.to_str().unwrap();
+
+        let mut env = vec![("PATH".to_owned(), r"C:\mine".to_owned())];
+        msvc_env(project, None, &mut env).unwrap();
+        assert_eq!(
+            env,
+            [
+                ("PATH".to_owned(), r"C:\VC\bin;C:\mine".to_owned()),
+                ("LIB".to_owned(), r"C:\VC\lib".to_owned()),
+            ]
+        );
+        let mut env = Vec::new();
+        msvc_env(project, Some("aarch64-pc-windows-msvc"), &mut env).unwrap();
+        assert!(env.contains(&("PATH".to_owned(), r"C:\VC\arm".to_owned())));
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]
