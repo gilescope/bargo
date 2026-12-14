@@ -857,6 +857,52 @@ fn build_script_is_confined() {
     assert!(!bargo_s.exists());
 }
 
+/// A confined script resolves its own package's path, as clippy and many
+/// build scripts do (`fs::canonicalize`): on Windows that reads every
+/// directory on the way, above the workspace too.
+#[cargo_test]
+fn confined_script_resolves_its_own_path() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            // {nonce}
+            fn main() {{
+                let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                let denied: Vec<String> = dir
+                    .ancestors()
+                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}", at.display())))
+                    .collect();
+                println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("resolves", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("denied [{}]", env!("DENIED")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    let out = p.process(p.bin("resolves")).exec_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out != "denied []\n" && cfg!(windows) {
+        // What each directory on the way lets whom do, from outside.
+        for dir in p.root().ancestors() {
+            let acl = std::process::Command::new("icacls").arg(dir).output();
+            if let Ok(acl) = acl {
+                eprintln!("{}", String::from_utf8_lossy(&acl.stdout));
+            }
+        }
+    }
+    assert_eq!(out, "denied []\n");
+}
+
 /// Only bargo decides that a build is `cargo fix`'s: a repository's `[env]`
 /// naming its servers opens neither their port nor the workspace.
 #[cargo_test]
