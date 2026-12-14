@@ -376,6 +376,7 @@ dependencies = [
  "curl",
  "curl-sys",
  "filetime",
+ "find-msvc-tools",
  "flate2",
  "futures",
  "futures-timer",

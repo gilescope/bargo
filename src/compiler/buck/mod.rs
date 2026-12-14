@@ -2049,6 +2049,55 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
     for dir in above {
         appcontainer::grant_listing(&container, dir)?;
     }
+    write_msvc(runner, project)
+}
+
+/// MSVC's environment for each target this build links for, as a developer
+/// prompt (`vcvars`) sets it, for [`action::MSVC_FILE`]. Found here, out of
+/// the container, as rustc finds it: Visual Studio is found through COM,
+/// which a container cannot reach, and rustc then takes any `link.exe` on
+/// `PATH`, such as Git's.
+#[cfg(windows)]
+fn write_msvc(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResult<()> {
+    let data = &runner.bcx.target_data;
+    let mut by_target = serde_json::Map::new();
+    let host = data.short_name(&CompileKind::Host).to_owned();
+    for kind in runner.bcx.all_kinds.iter().chain([&CompileKind::Host]) {
+        let triple = data.short_name(kind);
+        let Some(tool) = find_msvc_tools::find_tool(triple, "link.exe") else {
+            continue;
+        };
+        let ours: Vec<PathBuf> = runner
+            .bcx
+            .gctx
+            .get_env_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        let mut env = serde_json::Map::new();
+        for (key, value) in tool.env() {
+            let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("PATH") {
+                // Only what it adds: the action has its own.
+                let added = std::env::split_paths(value).filter(|dir| !ours.contains(dir));
+                let added = std::env::join_paths(added)?;
+                env.insert("PATH".to_owned(), json!(added.to_string_lossy()));
+            } else {
+                env.insert(key.to_owned(), json!(value));
+            }
+        }
+        // Tells rustc's and `cc`'s search to take the tools on `PATH`.
+        let vc = tool.path().ancestors().find(|dir| dir.ends_with("VC"));
+        let vc = vc.unwrap_or(tool.path());
+        env.insert(
+            "VCINSTALLDIR".to_owned(),
+            json!(format!("{}\\", vc.display())),
+        );
+        by_target.insert(triple.to_owned(), Value::Object(env));
+    }
+    let file = json!({ "host": host, "targets": by_target });
+    paths::write_if_changed(project.join(action::MSVC_FILE), file.to_string())?;
     Ok(())
 }
 

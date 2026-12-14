@@ -48,6 +48,9 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 /// Names the workspace root, in buck2's project: not an input of any action,
 /// so a cache hit in another checkout is still a hit.
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
+/// MSVC's environment per target, which bargo finds before the build and a
+/// confined action on Windows is given: see `write_msvc`.
+pub(super) const MSVC_FILE: &str = ".bargo/msvc.json";
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
 /// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
 /// System Integrity Protection.
@@ -821,6 +824,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .iter()
         .find(|(key, _)| script && key == "OUT_DIR")
         .map(|(_, dir)| dir.clone());
+    if cfg!(windows) && confined {
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "TARGET")
+            .map(|(_, t)| t.clone());
+        let target = target.or_else(|| target_arg(cmd.get_args()));
+        msvc_env(project, target.as_deref(), &mut env)?;
+    }
     cmd.envs(env);
     cmd.stdin(Stdio::null());
     // Last: the wrapper itself is confined too, and has written all it
@@ -933,6 +944,52 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
     }
     Ok(output.status.code().unwrap_or(1))
+}
+
+/// The target a rustc command builds for, when it names one.
+fn target_arg<'a>(args: impl Iterator<Item = &'a std::ffi::OsStr>) -> Option<String> {
+    let mut args = args.map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        if arg == "--target" {
+            return args.next().map(|target| target.into_owned());
+        }
+        if let Some(target) = arg.strip_prefix("--target=") {
+            return Some(target.to_owned());
+        }
+    }
+    None
+}
+
+/// Adds MSVC's environment for `target` (else the host) to `env`, as bargo
+/// found it before the build ([`MSVC_FILE`]): its directories go before the
+/// action's `PATH`. Set as the action runs, so not in its key.
+fn msvc_env(
+    project: &str,
+    target: Option<&str>,
+    env: &mut Vec<(String, String)>,
+) -> CargoResult<()> {
+    let file = Path::new(project).join(MSVC_FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Ok(());
+    };
+    let found: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("failed to read `{}`", file.display()))?;
+    let target = target.or_else(|| found["host"].as_str());
+    let Some(vars) = target.and_then(|target| found["targets"][target].as_object()) else {
+        return Ok(());
+    };
+    for (key, value) in vars {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        let existing = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key));
+        match existing {
+            Some((_, path)) if key == "PATH" => *path = format!("{value};{path}"),
+            Some((_, old)) => *old = value.to_owned(),
+            None => env.push((key.clone(), value.to_owned())),
+        }
+    }
+    Ok(())
 }
 
 /// What a denied program prints, in English: macOS's sandbox denies with
