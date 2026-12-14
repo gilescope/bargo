@@ -278,14 +278,11 @@ pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoR
 
 /// The devices Windows denies every container, which `std` needs, and what
 /// each needs: `NUL`, which `std` opens for a child's null stdin
-/// (microsoft/win32-app-isolation#73, no fix from Microsoft); and the
-/// mount manager, which names a file's drive (`GetFinalPathNameByHandleW`,
-/// so `fs::canonicalize`, as clippy resolves its package).
+/// (microsoft/win32-app-isolation#73, no fix from Microsoft). Not the mount
+/// manager, which names a file's drive for `fs::canonicalize`: it refuses
+/// that to every container whatever its ACL, so no grant helps.
 #[cfg(windows)]
-pub(super) const DEVICES: &[(&str, u32)] = &[
-    (r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE),
-    (r"\\.\MountPointManager", FILE_GENERIC_READ),
-];
+pub(super) const DEVICES: &[(&str, u32)] = &[(r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE)];
 
 /// Lets `container` use `device` (one of [`DEVICES`]). Only an administrator
 /// may change a device's ACL; for anyone else nothing is done, and a
