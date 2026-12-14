@@ -869,11 +869,29 @@ fn confined_script_resolves_its_own_path() {
     let script = format!(
         r#"
             // {nonce}
+            /// Whether the directory itself opens, as `canonicalize` opens it
+            /// before asking for its name: which of the two was denied.
+            #[cfg(windows)]
+            fn opens(at: &std::path::Path) -> String {{
+                use std::os::windows::fs::OpenOptionsExt;
+                let open = std::fs::OpenOptions::new()
+                    .access_mode(0)
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(at);
+                match open {{
+                    Ok(_) => " (it opens)".to_string(),
+                    Err(e) => format!(" (open: {{e}})"),
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn opens(_: &std::path::Path) -> String {{
+                String::new()
+            }}
             fn main() {{
                 let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
                 let denied: Vec<String> = dir
                     .ancestors()
-                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}", at.display())))
+                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at))))
                     .collect();
                 println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
             }}
