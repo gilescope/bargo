@@ -28,12 +28,12 @@
 //! the [witness](seal) saw it look at - and must run again with it.
 
 pub mod action;
-#[cfg(any(windows, test))]
-mod appcontainer;
 mod apply;
 mod doc;
 mod lockfile;
 mod report;
+#[cfg(any(windows, test))]
+mod restricted;
 mod seal;
 #[cfg(unix)]
 mod share;
@@ -2012,89 +2012,24 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
     Ok(())
 }
 
-/// Writes the buck2 project into `project`.
-/// Lets the container a confined action runs in on Windows read the build's
-/// inputs (the workspace, the cargo home, the toolchain, bargo) and write
-/// its outputs and temporary files. A path dependency outside the workspace
-/// is not among them: an action reading one is denied.
+/// Lets a confined action on Windows write its outputs and temporary files
+/// (see `restricted`), and finds MSVC for it.
 #[cfg(windows)]
-fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -> CargoResult<()> {
-    let container = appcontainer::create()?;
-    for &(device, mask) in appcontainer::DEVICES {
-        if !appcontainer::grant_device(&container, device, mask)? {
+fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResult<()> {
+    let restriction = restricted::restriction()?;
+    for &(device, mask) in restricted::DEVICES {
+        if !restricted::grant_device(&restriction, device, mask)? {
             runner.bcx.gctx.shell().warn(format!(
                 "bargo could not let its confined actions use `{device}`, which only an \
                  administrator may grant: an action that needs it fails"
             ))?;
         }
     }
-    if !appcontainer::grant_drive_letters(&container)? {
-        runner.bcx.gctx.shell().warn(
-            "bargo could not let its confined actions name a file's drive, which only an \
-             administrator may grant: `std::fs::canonicalize` fails in them",
-        )?;
-    }
-    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
-    let bargo = exe.parent().context("bargo's binary has no directory")?;
-    let reads = [
-        runner.bcx.ws.root(),
-        runner.bcx.gctx.cargo_home().as_path_unlocked(),
-        sysroot.as_path(),
-        project,
-        bargo,
-    ];
-    for dir in reads {
-        appcontainer::grant(&container, dir, appcontainer::Access::Read)?;
-    }
-    // rustup's settings, which its proxies and `rustup` itself read.
-    if let Some(rustup) = home::rustup_home().ok().filter(|dir| dir.is_dir()) {
-        appcontainer::grant(&container, &rustup, appcontainer::Access::Read)?;
-    }
-    // The tools a build runs: MinGW's, outside `Program Files`, which every
-    // container reads already. Beside a `bin`, what a linker reads there
-    // (MinGW's `crt2.o` is in `x86_64-w64-mingw32\\lib`), not the whole
-    // parent: `~\\bin`'s is the user's home. Each where the user may: not
-    // the system's.
-    let path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
-    let home = home::home_dir();
-    let mut tools = BTreeSet::new();
-    for dir in std::env::split_paths(&path).filter(|dir| dir.is_dir()) {
-        let toolchain = dir.parent().filter(|_| dir.ends_with("bin"));
-        let toolchain = toolchain.filter(|root| Some(*root) != home.as_deref());
-        if let Some(entries) = toolchain.and_then(|root| std::fs::read_dir(root).ok()) {
-            for entry in entries.filter_map(Result::ok) {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let beside = ["lib", "libexec", "include"].contains(&name.as_ref())
-                    || name.ends_with("-mingw32");
-                if beside && entry.path().is_dir() {
-                    tools.insert(entry.path());
-                }
-            }
-        }
-        tools.insert(dir);
-    }
-    for dir in tools {
-        if let Err(err) = appcontainer::grant(&container, &dir, appcontainer::Access::Read) {
-            tracing::debug!("confined actions may not read `{}`: {err:#}", dir.display());
-        }
-    }
-    let writes = [project.join("buck-out"), std::env::temp_dir()];
-    for dir in &writes {
-        appcontainer::grant(&container, dir, appcontainer::Access::Write)?;
-    }
-    // Each directory above those, which a container cannot list unless let.
-    let granted: Vec<&Path> = reads
-        .into_iter()
-        .chain(writes.iter().map(PathBuf::as_path))
-        .collect();
-    let above: BTreeSet<&Path> = granted
-        .iter()
-        .flat_map(|dir| dir.ancestors().skip(1))
-        .filter(|dir| !granted.iter().any(|given| dir.starts_with(given)))
-        .collect();
-    for dir in above {
-        appcontainer::grant_listing(&container, dir)?;
+    let temp = restricted::temp_dir();
+    paths::create_dir_all(&temp)?;
+    for dir in [project.join("buck-out"), temp] {
+        restricted::grant(&restriction, &dir)?;
+        restricted::label_low(&dir)?;
     }
     write_msvc(runner, project)
 }
@@ -2148,6 +2083,7 @@ fn write_msvc(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResult<()> {
     Ok(())
 }
 
+/// Writes the buck2 project into `project`.
 fn write_project(
     runner: &BuildRunner<'_, '_>,
     project: &Path,
@@ -2255,7 +2191,7 @@ fn write_project(
     }
     #[cfg(windows)]
     if runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() != "off" {
-        let_actions_reach(runner, project, &exe)?;
+        let_actions_reach(runner, project)?;
     }
     if !WITNESS.is_empty() {
         paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;

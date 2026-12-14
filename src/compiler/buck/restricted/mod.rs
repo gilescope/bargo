@@ -1,23 +1,23 @@
-//! Confines actions on Windows: each runs in an AppContainer, Windows' own
-//! sandbox for apps, with no capabilities. It then has no network, loopback
-//! included, and reaches only the files whose ACL names its container: what
-//! [`grant`] gave it, read for the build's inputs, write for `buck-out` and
-//! temporary files, as on macOS and Linux. Most of the system (`Windows`,
-//! `Program Files`, where MSVC lives) is readable by every app already.
+//! Confines actions on Windows, writes only: each runs with the user's
+//! token at Low integrity and write-restricted to bargo's SID, so it may
+//! write only where [`grant`] and [`label_low`] let it, `buck-out` and its
+//! own temporary directory, as on macOS and Linux, and cannot reach into
+//! the user's other processes. Unlike there it reads as the user does and
+//! reaches the network. An AppContainer would confine both, but no program
+//! that calls `fs::canonicalize` runs in one on any Windows yet: a
+//! container may not look a drive's letter up.
 //!
-//! The grants stay on the directories after the build: one container,
-//! `bargo.actions`, for every build of the user's, so they are made once.
+//! The grants and labels stay on the directories after the build, so they
+//! are made once.
 //!
-//! `std::process::Command` cannot start a process in a container yet (its
-//! `raw_attribute` is unstable), so [`output`] starts it as `Command` would,
-//! from the command's own program, arguments, directory and environment.
+//! `std::process::Command` cannot start a process with another token, so
+//! [`output`] starts it as `Command` would, from the command's own program,
+//! arguments, directory and environment.
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{
-    Access, DEVICES, create, grant, grant_device, grant_drive_letters, grant_listing, open, output,
-};
+pub(super) use windows::{DEVICES, grant, grant_device, label_low, output, restriction, temp_dir};
 
 /// The command line Windows programs split back into `program` and `args`,
 /// quoted as `std::process::Command` quotes it: the program always, an

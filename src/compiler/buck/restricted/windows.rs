@@ -1,51 +1,46 @@
-//! The Windows half of [`super`]: the container, its grants, and starting
-//! a process in it.
+//! The Windows half of [`super`]: the restricted token, its grants, and
+//! starting a process with it.
 
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::os::windows::process::ExitStatusExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
 use anyhow::Context as _;
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Wdk::Storage::FileSystem::{NtOpenDirectoryObject, NtOpenSymbolicLinkObject};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, NTSTATUS,
-    SetHandleInformation, UNICODE_STRING, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
-use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-};
+use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
-    InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
+    AddMandatoryAce, CONTAINER_INHERIT_ACE, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
+    EqualSid, FreeSid, GetAce, GetAclInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
+    NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, GetLogicalDrives, READ_CONTROL,
-    SYNCHRONIZE, WRITE_DAC,
+    FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
     GetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetCurrentThreadId, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     WaitForSingleObject,
 };
@@ -53,18 +48,31 @@ use windows_sys::Win32::System::Threading::{
 use super::{command_line, env_block};
 use crate::util::errors::CargoResult;
 
-/// The container every confined action of the user's runs in.
+/// What bargo's write grants name: the SID Windows derives for an
+/// AppContainer of this name, though no action runs in one. Any SID would
+/// do; this one keeps the grants bargo made when they did.
 const NAME: &str = "bargo.actions";
 
-/// `ERROR_ALREADY_EXISTS` as an `HRESULT`.
-const ALREADY_EXISTS: i32 = i32::from_ne_bytes(0x8007_00B7_u32.to_ne_bytes());
+/// `RESTRICTED` (S-1-5-12) as a SID's bytes, which restricted tokens hold
+/// and the system lets write what everyone may, such as `NUL`.
+static RESTRICTED: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
 
-/// The container's SID, freed on drop.
-pub(in crate::compiler::buck) struct Container(PSID);
+/// The Low mandatory level (S-1-16-4096) as a SID's bytes.
+static LOW: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0];
 
-impl Drop for Container {
+/// `SE_GROUP_INTEGRITY`: a token's integrity level is this group.
+const GROUP_INTEGRITY: u32 = 0x20;
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
+const LABEL_ACE: u8 = 0x11;
+/// `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP`: lower levels may not write.
+const NO_WRITE_UP: u32 = 0x1;
+
+/// The SID an action's token is restricted to for writing, freed on drop.
+pub(in crate::compiler::buck) struct Restriction(PSID);
+
+impl Drop for Restriction {
     fn drop(&mut self) {
-        // SAFETY: the SID came from `CreateAppContainerProfile` or
+        // SAFETY: the SID came from
         // `DeriveAppContainerSidFromAppContainerName`, whose SIDs are freed
         // with `FreeSid`, and is freed once, here.
         unsafe { FreeSid(self.0) };
@@ -75,63 +83,89 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-/// [`NAME`]'s container, made the first time: a profile under the user's.
-pub(in crate::compiler::buck) fn create() -> CargoResult<Container> {
-    let name = wide(OsStr::new(NAME));
-    let display = wide(OsStr::new("bargo's build actions"));
-    let mut sid: PSID = std::ptr::null_mut();
-    // SAFETY: the strings are NUL-terminated and outlive the call; no
-    // capabilities, so a null list of length 0; `sid` is written on success.
-    let made = unsafe {
-        CreateAppContainerProfile(
-            name.as_ptr(),
-            display.as_ptr(),
-            display.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut sid,
-        )
-    };
-    match made {
-        0 => Ok(Container(sid)),
-        ALREADY_EXISTS => open(),
-        err => anyhow::bail!("failed to make bargo's AppContainer `{NAME}`: HRESULT {err:#x}"),
-    }
-}
-
-/// [`NAME`]'s container, as [`create`] made it.
-pub(in crate::compiler::buck) fn open() -> CargoResult<Container> {
+/// [`NAME`]'s SID.
+pub(in crate::compiler::buck) fn restriction() -> CargoResult<Restriction> {
     let name = wide(OsStr::new(NAME));
     let mut sid: PSID = std::ptr::null_mut();
     // SAFETY: `name` is NUL-terminated and outlives the call; `sid` is
     // written on success.
     let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
     if derived != 0 {
-        anyhow::bail!("failed to find bargo's AppContainer `{NAME}`: HRESULT {derived:#x}");
+        anyhow::bail!("failed to derive bargo's actions' SID: HRESULT {derived:#x}");
     }
-    Ok(Container(sid))
+    Ok(Restriction(sid))
 }
 
-/// `ALL APPLICATION PACKAGES` (S-1-15-2-1), which every container is part
-/// of, as a SID's bytes: revision 1, two parts, authority 15, then 2 and 1.
-/// What the system lets it reach (`Windows`, `Program Files`) bargo never
-/// grants again: as an administrator it would rewrite the system's ACLs.
-static ALL_APPLICATION_PACKAGES: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0];
-
-/// What a container may do beneath a directory.
-#[derive(Clone, Copy)]
-pub(in crate::compiler::buck) enum Access {
-    Read,
-    Write,
+/// Where actions keep temporary files (`TMP`, `TEMP`): theirs alone, so
+/// the user's own temporary directory is not relabelled Low.
+pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join("bargo-actions")
 }
 
-impl Access {
-    fn mask(self) -> u32 {
-        match self {
-            Access::Read => FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
-            Access::Write => FILE_ALL_ACCESS,
-        }
+/// The token an action runs with: the user's, at Low integrity, so it may
+/// write nothing labelled above Low (most of the user's files) nor reach
+/// into the user's other processes, and write-restricted, so it may write
+/// only where an ACL also names `restriction` ([`grant`]) or `RESTRICTED`.
+/// It reads as the user does, and reaches the network.
+fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
+    let failed = "failed to make a restricted token for an action";
+    let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    let mut own: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut own) } == 0 {
+        return Err(std::io::Error::last_os_error()).context(failed);
     }
+    // SAFETY: a new handle, owned from here on.
+    let own = unsafe { OwnedHandle::from_raw_handle(own) };
+    let sids =
+        [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()].map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        });
+    let count = u32::try_from(sids.len())?;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `own` is open with TOKEN_DUPLICATE; no SIDs disabled nor
+    // privileges deleted; `sids` are valid SIDs that outlive the call, none
+    // written; `token` receives a new handle.
+    let made = unsafe {
+        CreateRestrictedToken(
+            own.as_raw_handle(),
+            WRITE_RESTRICTED,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            count,
+            sids.as_ptr(),
+            &mut token,
+        )
+    };
+    if made == 0 {
+        return Err(std::io::Error::last_os_error()).context(failed);
+    }
+    // SAFETY: a new handle, owned from here on.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: LOW.as_ptr().cast_mut().cast(),
+            Attributes: GROUP_INTEGRITY,
+        },
+    };
+    let size = u32::try_from(std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + LOW.len())?;
+    // SAFETY: `token` is a new primary token of ours; `label` is a
+    // `TOKEN_MANDATORY_LABEL` naming a valid SID, read only.
+    let set = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            size,
+        )
+    };
+    if set == 0 {
+        return Err(std::io::Error::last_os_error()).context(failed);
+    }
+    Ok(token)
 }
 
 /// Memory `LocalAlloc` gave a security call's result, freed on drop.
@@ -158,17 +192,15 @@ fn dacl(
     }
 }
 
-/// `dacl` with `container` let do `mask`, `inheritance` saying what beneath
+/// `dacl` with `restriction` let do `mask`, `inheritance` saying what beneath
 /// inherits it; `None` where an entry already lets it, with that inheritance.
 fn merged(
     dacl: *const ACL,
-    container: &Container,
+    restriction: &Restriction,
     mask: u32,
     inheritance: u32,
 ) -> std::io::Result<Option<Local<ACL>>> {
-    let everyone = ALL_APPLICATION_PACKAGES.as_ptr().cast_mut().cast();
-    let covered = |sid| covered(dacl, sid, mask, inheritance);
-    if !dacl.is_null() && (covered(container.0) || covered(everyone)) {
+    if !dacl.is_null() && covered(dacl, restriction.0, mask, inheritance, 0) {
         return Ok(None);
     }
     let entry = EXPLICIT_ACCESS_W {
@@ -180,7 +212,7 @@ fn merged(
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: container.0.cast(),
+            ptstrName: restriction.0.cast(),
         },
     };
     let mut merged: *mut ACL = std::ptr::null_mut();
@@ -192,14 +224,10 @@ fn merged(
     }
 }
 
-/// Lets `container` do `access` beneath `dir`, its existing contents
+/// Lets `restriction` do `access` beneath `dir`, its existing contents
 /// included. Does nothing where an inheritable grant already covers it, as
 /// setting one walks the whole tree.
-pub(in crate::compiler::buck) fn grant(
-    container: &Container,
-    dir: &Path,
-    access: Access,
-) -> CargoResult<()> {
+pub(in crate::compiler::buck) fn grant(restriction: &Restriction, dir: &Path) -> CargoResult<()> {
     let failed = || format!("failed to let bargo's actions reach `{}`", dir.display());
     let name = wide(dir.as_os_str());
     // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
@@ -217,7 +245,7 @@ pub(in crate::compiler::buck) fn grant(
     })
     .with_context(failed)?;
     let inheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-    let Some(acl) = merged(dacl, container, access.mask(), inheritance).with_context(failed)?
+    let Some(acl) = merged(dacl, restriction, FILE_ALL_ACCESS, inheritance).with_context(failed)?
     else {
         return Ok(());
     };
@@ -240,7 +268,7 @@ pub(in crate::compiler::buck) fn grant(
     Ok(())
 }
 
-/// The devices Windows denies every container, which `std` needs, and what
+/// The devices Windows denies every restriction, which `std` needs, and what
 /// each needs: `NUL`, which `std` opens for a child's null stdin
 /// (microsoft/win32-app-isolation#73, no fix from Microsoft); and the mount
 /// manager, which names a file's drive for `fs::canonicalize`, with
@@ -250,12 +278,12 @@ pub(in crate::compiler::buck) const DEVICES: &[(&str, u32)] = &[
     (r"\\.\MountPointManager", FILE_GENERIC_READ),
 ];
 
-/// Lets `container` use `device` (one of [`DEVICES`]). Only an administrator
+/// Lets `restriction` use `device` (one of [`DEVICES`]). Only an administrator
 /// may change a device's ACL; for anyone else nothing is done, and a
-/// confined action that needs it fails. Returns whether the container may
+/// confined action that needs it fails. Returns whether the restriction may
 /// use it.
 pub(in crate::compiler::buck) fn grant_device(
-    container: &Container,
+    restriction: &Restriction,
     device: &str,
     mask: u32,
 ) -> CargoResult<bool> {
@@ -275,7 +303,7 @@ pub(in crate::compiler::buck) fn grant_device(
         )
     })
     .with_context(failed)?;
-    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+    let Some(acl) = merged(dacl, restriction, mask, NO_INHERITANCE).with_context(failed)? else {
         return Ok(true);
     };
     // SAFETY: `name` is NUL-terminated and `acl` a valid ACL; only the DACL
@@ -294,174 +322,16 @@ pub(in crate::compiler::buck) fn grant_device(
     Ok(set == 0)
 }
 
-/// `DIRECTORY_QUERY | DIRECTORY_TRAVERSE`, on an object directory.
-const DIRECTORY_LOOKUP: u32 = 0x1 | 0x2;
-/// `SYMBOLIC_LINK_QUERY`, on an object symbolic link.
-const LINK_QUERY: u32 = 0x1;
-/// `OBJ_CASE_INSENSITIVE`, as Win32 looks names up.
-const CASE_INSENSITIVE: u32 = 0x40;
-
-/// Lets `container` turn a volume's device name back into its drive letter,
-/// as `GetFinalPathNameByHandleW` does for `std::fs::canonicalize`: it looks
-/// up `\GLOBAL??\MountPointManager` and the drive-letter links beside it,
-/// which no container may by default, whatever the device's own ACL. Only an
-/// administrator may change them, and only until the machine restarts; for
-/// anyone else nothing is done. Returns whether the container may now.
-pub(in crate::compiler::buck) fn grant_drive_letters(container: &Container) -> CargoResult<bool> {
-    let mut granted = grant_object(container, r"\GLOBAL??", true, DIRECTORY_LOOKUP)?;
-    // SAFETY: takes nothing, returns a bit mask.
-    let drives = unsafe { GetLogicalDrives() };
-    let letters = (b'A'..=b'Z').filter(|n| drives & (1 << (n - b'A')) != 0);
-    let links = letters.map(|letter| format!(r"\GLOBAL??\{}:", char::from(letter)));
-    for link in links.chain([r"\GLOBAL??\MountPointManager".to_owned()]) {
-        granted &= grant_object(container, &link, false, LINK_QUERY)?;
-    }
-    Ok(granted)
-}
-
-/// Adds `mask | READ_CONTROL` for `container` to the ACL of the object
-/// directory (`directory`) or symbolic link at NT path `name`. Returns false
-/// where it may not be opened to change it.
-fn grant_object(
-    container: &Container,
-    name: &str,
-    directory: bool,
-    mask: u32,
-) -> CargoResult<bool> {
-    let failed = || format!("failed to let bargo's actions look up `{name}`");
-    let mut wide: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(wide.len() * 2).context("object name too long")?;
-    let name_string = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())?,
-        ObjectName: &name_string,
-        Attributes: CASE_INSENSITIVE,
-        ..Default::default()
-    };
-    let mut handle: HANDLE = std::ptr::null_mut();
-    let access = READ_CONTROL | WRITE_DAC;
-    // SAFETY: `attributes` names a counted string that outlives the call;
-    // `handle` receives a new handle, owned below.
-    let status: NTSTATUS = unsafe {
-        if directory {
-            NtOpenDirectoryObject(&mut handle, access, &attributes)
-        } else {
-            NtOpenSymbolicLinkObject(&mut handle, access, &attributes)
-        }
-    };
-    if status < 0 {
-        tracing::debug!("cannot open `{name}` to change its ACL: NTSTATUS {status:#x}");
-        return Ok(false);
-    }
-    // SAFETY: a new handle, owned from here on.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let raw = handle.as_raw_handle();
-    // SAFETY: `raw` was opened with READ_CONTROL; only the DACL is asked for.
-    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
-        GetSecurityInfo(
-            raw,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            dacl,
-            std::ptr::null_mut(),
-            descriptor,
-        )
-    })
-    .with_context(failed)?;
-    let mask = mask | READ_CONTROL;
-    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
-        return Ok(true);
-    };
-    // SAFETY: `raw` was opened with WRITE_DAC and `acl` is a valid ACL; only
-    // the DACL is set.
-    let set = unsafe {
-        SetSecurityInfo(
-            raw,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            acl.0,
-            std::ptr::null(),
-        )
-    };
-    if set != 0 {
-        tracing::debug!("cannot change `{name}`'s ACL: error {set}");
-    }
-    Ok(set == 0)
-}
-
-/// Lets `container` list `dir` itself, not what is beneath it. Resolving a
-/// path's real name (`GetFinalPathNameByHandleW`, so `fs::canonicalize`)
-/// reads each directory on the way, so every directory above what [`grant`]
-/// gave needs it. Set on the directory alone (`SetKernelObjectSecurity`):
-/// the usual calls would walk all beneath it, a whole drive at `D:\`.
-/// Where the user may not change the directory's ACL, nothing is done.
-pub(in crate::compiler::buck) fn grant_listing(
-    container: &Container,
-    dir: &Path,
-) -> CargoResult<()> {
-    let failed = || format!("failed to let bargo's actions list `{}`", dir.display());
-    let file = std::fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir);
-    let file = match file {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(err) => return Err(err).with_context(failed),
-    };
-    let handle = file.as_raw_handle();
-    // SAFETY: `handle` is open with `READ_CONTROL`; only the DACL is asked for.
-    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            dacl,
-            std::ptr::null_mut(),
-            descriptor,
-        )
-    })
-    .with_context(failed)?;
-    let mask = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
-        return Ok(());
-    };
-    let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let descriptor_ptr: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
-    // SAFETY: `descriptor` is a `SECURITY_DESCRIPTOR`, initialised here as
-    // revision 1, then given `acl`, which outlives it; `handle` is open
-    // with `WRITE_DAC`.
-    let set = unsafe {
-        InitializeSecurityDescriptor(descriptor_ptr, 1) != 0
-            && SetSecurityDescriptorDacl(descriptor_ptr, 1, acl.0, 0) != 0
-            && SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor_ptr) != 0
-    };
-    if !set {
-        return Err(std::io::Error::last_os_error()).with_context(failed);
-    }
-    Ok(())
-}
-
 /// `WINSTA_*` rights, from `GENERIC_READ` and `GENERIC_EXECUTE`'s mapping
 /// for a window station: enumerate desktops, read attributes, global atoms,
 /// enumerate.
 const WINDOW_STATION_USE: u32 = 0x1 | 0x2 | 0x20 | 0x100;
 
-/// Lets `container` use this process's window station and desktop, as
+/// Lets `restriction` use this process's window station and desktop, as
 /// `user32.dll` must to start in a program: without them `link.exe` fails
 /// at once (`0xc0000142`) under a service, as CI runs builds. Both last
 /// only as long as the session.
-fn reach_desktop(container: &Container) -> CargoResult<()> {
+fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
     // SAFETY: both return this process's and thread's own handles, not to
     // be closed; neither can fail for a process with a desktop.
     let station: HANDLE = unsafe { GetProcessWindowStation() };
@@ -488,7 +358,8 @@ fn reach_desktop(container: &Container) -> CargoResult<()> {
         })
         .with_context(failed)?;
         let mask = mask | READ_CONTROL;
-        let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+        let Some(acl) = merged(dacl, restriction, mask, NO_INHERITANCE).with_context(failed)?
+        else {
             continue;
         };
         // SAFETY: `handle` is a live window object and `acl` a valid ACL;
@@ -511,39 +382,99 @@ fn reach_desktop(container: &Container) -> CargoResult<()> {
     Ok(())
 }
 
-/// Whether `dacl` already lets `sid` do all of `mask`, inherited as
-/// `inheritance` asks: an allow entry for it with those flags.
-fn covered(dacl: *const ACL, sid: PSID, mask: u32, inheritance: u32) -> bool {
+/// Whether `acl` already has an entry of `ace_type` for `sid` with all of
+/// `mask`, inherited as `inheritance` asks: an allow entry (type 0) in a
+/// DACL, or a mandatory label ([`LABEL_ACE`]) in a SACL.
+fn covered(acl: *const ACL, sid: PSID, mask: u32, inheritance: u32, ace_type: u8) -> bool {
     let inherits =
         u8::try_from(inheritance & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)).unwrap_or(0);
     let mut size = ACL_SIZE_INFORMATION::default();
     let size_of = u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(0);
-    // SAFETY: `dacl` is a valid ACL and `size` is the structure
+    // SAFETY: `acl` is a valid ACL and `size` is the structure
     // `AclSizeInformation` writes.
-    let ok =
-        unsafe { GetAclInformation(dacl, (&raw mut size).cast(), size_of, AclSizeInformation) };
+    let ok = unsafe { GetAclInformation(acl, (&raw mut size).cast(), size_of, AclSizeInformation) };
     if ok == 0 {
         return false;
     }
     (0..size.AceCount).any(|index| {
         let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `index` is below the ACL's count; `ace` then points to an
-        // entry inside `dacl`, starting with its header, which is read only
-        // while `dacl` lives. An allow entry (type 0) is an
-        // `ACCESS_ALLOWED_ACE`, whose SID starts at `SidStart`.
+        // entry inside `acl`, starting with its header, which is read only
+        // while `acl` lives. An allow entry and a mandatory label share
+        // `ACCESS_ALLOWED_ACE`'s layout, whose SID starts at `SidStart`.
         unsafe {
-            if GetAce(dacl, index, &mut ace) == 0 {
+            if GetAce(acl, index, &mut ace) == 0 {
                 return false;
             }
             let header = &*ace.cast::<ACE_HEADER>();
-            if header.AceType != 0 || header.AceFlags & inherits != inherits {
+            if header.AceType != ace_type || header.AceFlags & inherits != inherits {
                 return false;
             }
-            let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-            (*allowed).Mask & mask == mask
-                && EqualSid((&raw mut (*allowed).SidStart).cast(), sid) != 0
+            let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+            (*entry).Mask & mask == mask && EqualSid((&raw mut (*entry).SidStart).cast(), sid) != 0
         }
     })
+}
+
+/// Labels `dir` and all beneath it Low, actions' level, so that they may
+/// write there: Windows lets nothing write above its own level. Does
+/// nothing where it already is, as setting it walks the whole tree.
+pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
+    let failed = || format!("failed to let bargo's actions write `{}`", dir.display());
+    let name = wide(dir.as_os_str());
+    let low: PSID = LOW.as_ptr().cast_mut().cast();
+    let inheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    // SAFETY: `name` is NUL-terminated; only the label is asked for, which
+    // lies in the SACL.
+    let (sacl, _descriptor) = dacl(|sacl, descriptor| unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            sacl,
+            descriptor,
+        )
+    })
+    .with_context(failed)?;
+    if !sacl.is_null() && covered(sacl, low, NO_WRITE_UP, inheritance, LABEL_ACE) {
+        return Ok(());
+    }
+    // An ACL's header, then one label entry: its own header and mask, then
+    // the SID. `u64`s, for the ACL's alignment.
+    let size = std::mem::size_of::<ACL>() + 8 + LOW.len();
+    let mut buffer = vec![0_u64; size.div_ceil(8)];
+    let label: *mut ACL = buffer.as_mut_ptr().cast();
+    let size = u32::try_from(buffer.len() * 8)?;
+    let flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    // SAFETY: `label` has `size` bytes, room for the one entry added; `low`
+    // is a valid SID, read only.
+    let made = unsafe {
+        InitializeAcl(label, size, ACL_REVISION) != 0
+            && AddMandatoryAce(label, ACL_REVISION, flags, NO_WRITE_UP, low) != 0
+    };
+    if !made {
+        return Err(std::io::Error::last_os_error()).with_context(failed);
+    }
+    // SAFETY: `name` is NUL-terminated and `label` a valid ACL; only the
+    // label is set.
+    let set = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            label,
+        )
+    };
+    if set != 0 {
+        return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
+    }
+    Ok(())
 }
 
 /// A handle `std` made, inherited by the program: only the three given it,
@@ -556,13 +487,14 @@ fn inheritable(handle: HANDLE) -> CargoResult<()> {
     Ok(())
 }
 
-/// Runs `cmd` in `container`, as `cmd.output()` would outside it: stdin
+/// Runs `cmd` in `restriction`, as `cmd.output()` would outside it: stdin
 /// from `NUL`, stdout and stderr collected.
 pub(in crate::compiler::buck) fn output(
-    container: &Container,
+    restriction: &Restriction,
     cmd: &Command,
 ) -> CargoResult<Output> {
-    reach_desktop(container)?;
+    reach_desktop(restriction)?;
+    let token = token(restriction)?;
     let program = cmd.get_program();
     let program = program
         .to_str()
@@ -601,29 +533,18 @@ pub(in crate::compiler::buck) fn output(
         inheritable(handle)?;
     }
 
-    let capabilities = SECURITY_CAPABILITIES {
-        AppContainerSid: container.0,
-        ..Default::default()
-    };
     let mut size = 0;
     // SAFETY: a null list asks only for the size, written to `size`; this
     // first call fails by design.
-    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
     // `u64`s, for the list's alignment.
     let mut buffer = vec![0_u64; size.div_ceil(8)];
     let list: LPPROC_THREAD_ATTRIBUTE_LIST = buffer.as_mut_ptr().cast();
     // SAFETY: `list` has the `size` bytes the first call asked for.
-    if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
         return Err(std::io::Error::last_os_error()).context("failed to start a confined action");
     }
-    let started = start(
-        list,
-        &capabilities,
-        &handles,
-        &mut line,
-        &mut env,
-        cwd.as_deref(),
-    );
+    let started = start(list, &token, &handles, &mut line, &mut env, cwd.as_deref());
     // SAFETY: initialised above; `buffer` outlives it.
     unsafe { DeleteProcThreadAttributeList(list) };
     // The program has its copies; with ours open its pipes would never end.
@@ -655,11 +576,11 @@ pub(in crate::compiler::buck) fn output(
     })
 }
 
-/// Starts the program in the attribute `list`'s container, handing it only
-/// `handles`: stdin, stdout, stderr. Returns its process.
+/// Starts the program with `token`, handing it only `handles`, through the
+/// attribute `list`: stdin, stdout, stderr. Returns its process.
 fn start(
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
-    capabilities: &SECURITY_CAPABILITIES,
+    token: &OwnedHandle,
     handles: &[HANDLE; 3],
     line: &mut [u16],
     env: &mut [u16],
@@ -667,8 +588,8 @@ fn start(
 ) -> CargoResult<OwnedHandle> {
     let set = |attribute: u32, value: *const core::ffi::c_void, size: usize| {
         let attribute = usize::try_from(attribute)?;
-        // SAFETY: `list` is initialised for two attributes; `value` points
-        // to `size` bytes that outlive `CreateProcessW` below.
+        // SAFETY: `list` is initialised for one attribute; `value` points
+        // to `size` bytes that outlive `CreateProcessAsUserW` below.
         let ok = unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -686,11 +607,6 @@ fn start(
         CargoResult::Ok(())
     };
     set(
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        (&raw const *capabilities).cast(),
-        std::mem::size_of::<SECURITY_CAPABILITIES>(),
-    )?;
-    set(
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         handles.as_ptr().cast(),
         std::mem::size_of_val(handles),
@@ -705,12 +621,15 @@ fn start(
     ] = *handles;
     info.lpAttributeList = list;
     let mut process = PROCESS_INFORMATION::default();
-    // SAFETY: `line` and `env` are NUL-terminated and writable as the call
-    // needs; `cwd`, when given, is NUL-terminated; `info` is a complete
-    // `STARTUPINFOEXW` whose attribute list is initialised and set; the
-    // handles it names are inheritable and open.
+    // SAFETY: `token` is a primary token restricted from this process's
+    // own, which needs no privilege to assign; `line` and `env` are
+    // NUL-terminated and writable as the call needs; `cwd`, when given, is
+    // NUL-terminated; `info` is a complete `STARTUPINFOEXW` whose attribute
+    // list is initialised and set; the handles it names are inheritable and
+    // open.
     let created = unsafe {
-        CreateProcessW(
+        CreateProcessAsUserW(
+            token.as_raw_handle(),
             std::ptr::null(),
             line.as_mut_ptr(),
             std::ptr::null(),

@@ -32,9 +32,9 @@ use landlock::{
 };
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
-use super::appcontainer;
 use super::apply::Plan;
+#[cfg(windows)]
+use super::restricted;
 use super::seal;
 use super::seal::Write;
 use crate::util::errors::CargoResult;
@@ -726,13 +726,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     let confinable =
         cfg!(any(target_os = "linux", windows)) || cfg!(target_os = "macos") && sandbox_exec();
-    // An AppContainer reaches loopback only by an administrator's exemption,
-    // so on Windows the crates `cargo fix` fixes, which talk to it, run
-    // unconfined.
+    // Windows lets actions write only their outputs, so there the crates
+    // `cargo fix` fixes, which write the workspace's sources, run unconfined.
     let confined = confinable && !unconfined && !(cfg!(windows) && !fix_ports.is_empty());
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
-    // Windows' are granted on the directories: see `appcontainer`.
+    // Windows' are granted on the directories: see `restricted`.
     let writes = (confined && !cfg!(windows))
         .then(|| write_rules(project, fixing))
         .transpose()?;
@@ -843,6 +842,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let target = target.or_else(|| target_arg(cmd.get_args()));
         msvc_env(project, target.as_deref(), &mut env)?;
     }
+    // Their own temporary directory, the one beside `buck-out` they may write.
+    #[cfg(windows)]
+    if confined {
+        let temp = restricted::temp_dir();
+        let temp = temp.to_str().context("temporary directory is not UTF-8")?;
+        env.retain(|(key, _)| !["TMP", "TEMP"].iter().any(|k| key.eq_ignore_ascii_case(k)));
+        env.extend(["TMP", "TEMP"].map(|key| (key.to_owned(), temp.to_owned())));
+    }
     cmd.envs(env);
     cmd.stdin(Stdio::null());
     // Last: the wrapper itself is confined too, and has written all it
@@ -854,7 +861,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     };
     #[cfg(windows)]
     let output = if confined {
-        appcontainer::output(&appcontainer::open()?, &cmd)
+        restricted::output(&restricted::restriction()?, &cmd)
     } else {
         cmd.output().map_err(Into::into)
     };
