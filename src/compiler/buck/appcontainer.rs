@@ -13,70 +13,54 @@
 //! from the command's own program, arguments, directory and environment.
 
 #[cfg(windows)]
-use std::ffi::OsStr;
-#[cfg(windows)]
-use std::io::Read as _;
-#[cfg(windows)]
-use std::os::windows::ffi::OsStrExt as _;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt as _;
-#[cfg(windows)]
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-#[cfg(windows)]
-use std::os::windows::process::ExitStatusExt as _;
-#[cfg(windows)]
-use std::path::Path;
-#[cfg(windows)]
-use std::process::{Command, ExitStatus, Output};
-
-#[cfg(windows)]
-use anyhow::Context as _;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
-    WAIT_OBJECT_0,
+use {
+    crate::util::errors::CargoResult,
+    anyhow::Context as _,
+    std::ffi::OsStr,
+    std::io::Read as _,
+    std::os::windows::ffi::OsStrExt as _,
+    std::os::windows::fs::OpenOptionsExt as _,
+    std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+    std::os::windows::process::ExitStatusExt as _,
+    std::path::Path,
+    std::process::{Command, ExitStatus, Output},
+    windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+        WAIT_OBJECT_0,
+    },
+    windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    },
+    windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    },
+    windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+        GetAclInformation, InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    },
+    windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
+        WRITE_DAC,
+    },
+    windows_sys::Win32::System::StationsAndDesktops::{
+        DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
+        GetThreadDesktop,
+    },
+    windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
+        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    },
 };
-#[cfg(windows)]
-use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-};
-#[cfg(windows)]
-use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-};
-#[cfg(windows)]
-use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
-    InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SetKernelObjectSecurity, SetSecurityDescriptorDacl,
-};
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
-    WRITE_DAC,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::StationsAndDesktops::{
-    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
-    GetThreadDesktop,
-};
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
-};
-
-#[cfg(windows)]
-use crate::util::errors::CargoResult;
 
 /// The container every confined action of the user's runs in.
 #[cfg(windows)]
