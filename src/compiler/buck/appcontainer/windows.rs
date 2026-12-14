@@ -1,80 +1,65 @@
-//! Confines actions on Windows: each runs in an AppContainer, Windows' own
-//! sandbox for apps, with no capabilities. It then has no network, loopback
-//! included, and reaches only the files whose ACL names its container: what
-//! [`grant`] gave it, read for the build's inputs, write for `buck-out` and
-//! temporary files, as on macOS and Linux. Most of the system (`Windows`,
-//! `Program Files`, where MSVC lives) is readable by every app already.
-//!
-//! The grants stay on the directories after the build: one container,
-//! [`NAME`], for every build of the user's, so they are made once.
-//!
-//! `std::process::Command` cannot start a process in a container yet (its
-//! `raw_attribute` is unstable), so [`output`] starts it as `Command` would,
-//! from the command's own program, arguments, directory and environment.
+//! The Windows half of [`super`]: the container, its grants, and starting
+//! a process in it.
 
-#[cfg(windows)]
-use {
-    crate::util::errors::CargoResult,
-    anyhow::Context as _,
-    std::ffi::OsStr,
-    std::io::Read as _,
-    std::os::windows::ffi::OsStrExt as _,
-    std::os::windows::fs::OpenOptionsExt as _,
-    std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
-    std::os::windows::process::ExitStatusExt as _,
-    std::path::Path,
-    std::process::{Command, ExitStatus, Output},
-    windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
-        WAIT_OBJECT_0,
-    },
-    windows_sys::Win32::Security::Authorization::{
-        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW,
-        SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-    },
-    windows_sys::Win32::Security::Isolation::{
-        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-    },
-    windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
-        GetAclInformation, InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE,
-        PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
-    },
-    windows_sys::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
-        WRITE_DAC,
-    },
-    windows_sys::Win32::System::StationsAndDesktops::{
-        DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
-        GetThreadDesktop,
-    },
-    windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId,
-        GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
-    },
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::process::ExitStatusExt as _;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Output};
+
+use anyhow::Context as _;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
+    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation,
+    InitializeSecurityDescriptor, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
+};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
+    GetThreadDesktop,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
+use super::{command_line, env_block};
+use crate::util::errors::CargoResult;
+
 /// The container every confined action of the user's runs in.
-#[cfg(windows)]
 const NAME: &str = "bargo.actions";
 
 /// `ERROR_ALREADY_EXISTS` as an `HRESULT`.
-#[cfg(windows)]
 const ALREADY_EXISTS: i32 = i32::from_ne_bytes(0x8007_00B7_u32.to_ne_bytes());
 
 /// The container's SID, freed on drop.
-#[cfg(windows)]
-pub(super) struct Container(PSID);
+pub(in crate::compiler::buck) struct Container(PSID);
 
-#[cfg(windows)]
 impl Drop for Container {
     fn drop(&mut self) {
         // SAFETY: the SID came from `CreateAppContainerProfile` or
@@ -84,14 +69,12 @@ impl Drop for Container {
     }
 }
 
-#[cfg(windows)]
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
 /// [`NAME`]'s container, made the first time: a profile under the user's.
-#[cfg(windows)]
-pub(super) fn create() -> CargoResult<Container> {
+pub(in crate::compiler::buck) fn create() -> CargoResult<Container> {
     let name = wide(OsStr::new(NAME));
     let display = wide(OsStr::new("bargo's build actions"));
     let mut sid: PSID = std::ptr::null_mut();
@@ -115,8 +98,7 @@ pub(super) fn create() -> CargoResult<Container> {
 }
 
 /// [`NAME`]'s container, as [`create`] made it.
-#[cfg(windows)]
-pub(super) fn open() -> CargoResult<Container> {
+pub(in crate::compiler::buck) fn open() -> CargoResult<Container> {
     let name = wide(OsStr::new(NAME));
     let mut sid: PSID = std::ptr::null_mut();
     // SAFETY: `name` is NUL-terminated and outlives the call; `sid` is
@@ -132,18 +114,15 @@ pub(super) fn open() -> CargoResult<Container> {
 /// of, as a SID's bytes: revision 1, two parts, authority 15, then 2 and 1.
 /// What the system lets it reach (`Windows`, `Program Files`) bargo never
 /// grants again: as an administrator it would rewrite the system's ACLs.
-#[cfg(windows)]
 static ALL_APPLICATION_PACKAGES: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0];
 
 /// What a container may do beneath a directory.
-#[cfg(windows)]
 #[derive(Clone, Copy)]
-pub(super) enum Access {
+pub(in crate::compiler::buck) enum Access {
     Read,
     Write,
 }
 
-#[cfg(windows)]
 impl Access {
     fn mask(self) -> u32 {
         match self {
@@ -154,10 +133,8 @@ impl Access {
 }
 
 /// Memory `LocalAlloc` gave a security call's result, freed on drop.
-#[cfg(windows)]
 struct Local<T>(*mut T);
 
-#[cfg(windows)]
 impl<T> Drop for Local<T> {
     fn drop(&mut self) {
         // SAFETY: allocated with `LocalAlloc`, by `Get(Named)SecurityInfoW`
@@ -168,7 +145,6 @@ impl<T> Drop for Local<T> {
 
 /// An object's DACL, as `read` fills it (`GetNamedSecurityInfoW` or
 /// `GetSecurityInfoW`: the DACL and the descriptor it lies in).
-#[cfg(windows)]
 fn dacl(
     read: impl FnOnce(*mut *mut ACL, *mut PSECURITY_DESCRIPTOR) -> u32,
 ) -> std::io::Result<(*mut ACL, Local<core::ffi::c_void>)> {
@@ -182,7 +158,6 @@ fn dacl(
 
 /// `dacl` with `container` let do `mask`, `inheritance` saying what beneath
 /// inherits it; `None` where an entry already lets it, with that inheritance.
-#[cfg(windows)]
 fn merged(
     dacl: *const ACL,
     container: &Container,
@@ -218,8 +193,11 @@ fn merged(
 /// Lets `container` do `access` beneath `dir`, its existing contents
 /// included. Does nothing where an inheritable grant already covers it, as
 /// setting one walks the whole tree.
-#[cfg(windows)]
-pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoResult<()> {
+pub(in crate::compiler::buck) fn grant(
+    container: &Container,
+    dir: &Path,
+    access: Access,
+) -> CargoResult<()> {
     let failed = || format!("failed to let bargo's actions reach `{}`", dir.display());
     let name = wide(dir.as_os_str());
     // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
@@ -265,15 +243,18 @@ pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoR
 /// (microsoft/win32-app-isolation#73, no fix from Microsoft). Not the mount
 /// manager, which names a file's drive for `fs::canonicalize`: it refuses
 /// that to every container whatever its ACL, so no grant helps.
-#[cfg(windows)]
-pub(super) const DEVICES: &[(&str, u32)] = &[(r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE)];
+pub(in crate::compiler::buck) const DEVICES: &[(&str, u32)] =
+    &[(r"\\.\NUL", FILE_GENERIC_READ | FILE_GENERIC_WRITE)];
 
 /// Lets `container` use `device` (one of [`DEVICES`]). Only an administrator
 /// may change a device's ACL; for anyone else nothing is done, and a
 /// confined action that needs it fails. Returns whether the container may
 /// use it.
-#[cfg(windows)]
-pub(super) fn grant_device(container: &Container, device: &str, mask: u32) -> CargoResult<bool> {
+pub(in crate::compiler::buck) fn grant_device(
+    container: &Container,
+    device: &str,
+    mask: u32,
+) -> CargoResult<bool> {
     let failed = || format!("failed to let bargo's actions use `{device}`");
     let name = wide(OsStr::new(device));
     // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
@@ -315,8 +296,10 @@ pub(super) fn grant_device(container: &Container, device: &str, mask: u32) -> Ca
 /// gave needs it. Set on the directory alone (`SetKernelObjectSecurity`):
 /// the usual calls would walk all beneath it, a whole drive at `D:\`.
 /// Where the user may not change the directory's ACL, nothing is done.
-#[cfg(windows)]
-pub(super) fn grant_listing(container: &Container, dir: &Path) -> CargoResult<()> {
+pub(in crate::compiler::buck) fn grant_listing(
+    container: &Container,
+    dir: &Path,
+) -> CargoResult<()> {
     let failed = || format!("failed to let bargo's actions list `{}`", dir.display());
     let file = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | WRITE_DAC)
@@ -365,14 +348,12 @@ pub(super) fn grant_listing(container: &Container, dir: &Path) -> CargoResult<()
 /// `WINSTA_*` rights, from `GENERIC_READ` and `GENERIC_EXECUTE`'s mapping
 /// for a window station: enumerate desktops, read attributes, global atoms,
 /// enumerate.
-#[cfg(windows)]
 const WINDOW_STATION_USE: u32 = 0x1 | 0x2 | 0x20 | 0x100;
 
 /// Lets `container` use this process's window station and desktop, as
 /// `user32.dll` must to start in a program: without them `link.exe` fails
 /// at once (`0xc0000142`) under a service, as CI runs builds. Both last
 /// only as long as the session.
-#[cfg(windows)]
 fn reach_desktop(container: &Container) -> CargoResult<()> {
     // SAFETY: both return this process's and thread's own handles, not to
     // be closed; neither can fail for a process with a desktop.
@@ -425,7 +406,6 @@ fn reach_desktop(container: &Container) -> CargoResult<()> {
 
 /// Whether `dacl` already lets `sid` do all of `mask`, inherited as
 /// `inheritance` asks: an allow entry for it with those flags.
-#[cfg(windows)]
 fn covered(dacl: *const ACL, sid: PSID, mask: u32, inheritance: u32) -> bool {
     let inherits =
         u8::try_from(inheritance & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)).unwrap_or(0);
@@ -461,7 +441,6 @@ fn covered(dacl: *const ACL, sid: PSID, mask: u32, inheritance: u32) -> bool {
 
 /// A handle `std` made, inherited by the program: only the three given it,
 /// listed in its attributes.
-#[cfg(windows)]
 fn inheritable(handle: HANDLE) -> CargoResult<()> {
     // SAFETY: `handle` is open, owned by a live `std` value.
     if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
@@ -472,8 +451,10 @@ fn inheritable(handle: HANDLE) -> CargoResult<()> {
 
 /// Runs `cmd` in `container`, as `cmd.output()` would outside it: stdin
 /// from `NUL`, stdout and stderr collected.
-#[cfg(windows)]
-pub(super) fn output(container: &Container, cmd: &Command) -> CargoResult<Output> {
+pub(in crate::compiler::buck) fn output(
+    container: &Container,
+    cmd: &Command,
+) -> CargoResult<Output> {
     reach_desktop(container)?;
     let program = cmd.get_program();
     let program = program
@@ -569,7 +550,6 @@ pub(super) fn output(container: &Container, cmd: &Command) -> CargoResult<Output
 
 /// Starts the program in the attribute `list`'s container, handing it only
 /// `handles`: stdin, stdout, stderr. Returns its process.
-#[cfg(windows)]
 fn start(
     list: LPPROC_THREAD_ATTRIBUTE_LIST,
     capabilities: &SECURITY_CAPABILITIES,
@@ -645,104 +625,4 @@ fn start(
     unsafe { CloseHandle(process.hThread) };
     // SAFETY: a new process handle, owned from here on.
     Ok(unsafe { OwnedHandle::from_raw_handle(process.hProcess) })
-}
-
-/// The command line Windows programs split back into `program` and `args`,
-/// quoted as `std::process::Command` quotes it: the program always, an
-/// argument only when it is empty or holds a space, tab or quote. Inside
-/// quotes, backslashes before a quote, and at the end, are doubled.
-fn command_line(program: &str, args: &[&str]) -> String {
-    let mut line = String::new();
-    quote(&mut line, program, true);
-    for arg in args {
-        line.push(' ');
-        quote(&mut line, arg, false);
-    }
-    line
-}
-
-fn quote(line: &mut String, arg: &str, always: bool) {
-    if !always && !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
-        line.push_str(arg);
-        return;
-    }
-    line.push('"');
-    let mut backslashes = 0;
-    for c in arg.chars() {
-        match c {
-            '\\' => backslashes += 1,
-            '"' => {
-                line.extend(std::iter::repeat_n('\\', backslashes + 1));
-                backslashes = 0;
-            }
-            _ => backslashes = 0,
-        }
-        if c != '\\' {
-            line.push(c);
-        } else {
-            line.push('\\');
-        }
-    }
-    line.extend(std::iter::repeat_n('\\', backslashes));
-    line.push('"');
-}
-
-/// `env` as `CreateProcessW` takes it: `KEY=VALUE` strings, each ended by
-/// NUL, sorted by key case-insensitively as Windows expects, then a NUL.
-fn env_block(env: &[(String, String)]) -> Vec<u16> {
-    let mut sorted: Vec<_> = env.iter().collect();
-    sorted.sort_by_key(|(key, _)| key.to_uppercase());
-    let mut block: Vec<u16> = sorted
-        .iter()
-        .flat_map(|(key, value)| {
-            format!("{key}={value}\0")
-                .encode_utf16()
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    if block.is_empty() {
-        block.push(0);
-    }
-    block.push(0);
-    block
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_command_line_splits_back_into_its_arguments() {
-        let line = command_line(
-            r"C:\Program Files\rust\rustc.exe",
-            &[
-                "--crate-name",
-                "",
-                "a b",
-                r#"say "hi""#,
-                r"C:\dir\",
-                r#"a\"b"#,
-            ],
-        );
-        assert_eq!(
-            line,
-            r#""C:\Program Files\rust\rustc.exe" --crate-name "" "a b" "say \"hi\"" C:\dir\ "a\\\"b""#
-        );
-    }
-
-    #[test]
-    fn a_quoted_argument_keeps_its_trailing_backslashes() {
-        assert_eq!(command_line("p", &[r"a dir\"]), r#""p" "a dir\\""#);
-    }
-
-    #[test]
-    fn an_environment_is_sorted_and_ended_twice() {
-        let env = [
-            ("b".to_owned(), "2".to_owned()),
-            ("A".to_owned(), "1".to_owned()),
-        ];
-        let block = String::from_utf16(&env_block(&env)).unwrap();
-        assert_eq!(block, "A=1\0b=2\0\0");
-        assert_eq!(env_block(&[]), [0, 0]);
-    }
 }
