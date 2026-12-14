@@ -3,6 +3,15 @@
 A drop-in `cargo` that builds with [buck2] and a shared, content-addressed
 cache: same subcommands, same flags, same output.
 
+It aims for a trifecta over vanilla `cargo`:
+
+* **Performance:** what was built once, anywhere, is not built again.
+* **Disk efficiency:** checkouts share one copy of each output, not a
+  `target/` each.
+* **Security:** build scripts and proc macros run confined: no network,
+  and writes only to the build (macOS and Linux today; Windows in
+  progress).
+
 ## Why
 
 bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after
