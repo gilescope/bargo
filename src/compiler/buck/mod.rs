@@ -2039,17 +2039,29 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -
         appcontainer::grant(&container, &rustup, appcontainer::Access::Read)?;
     }
     // The tools a build runs: MinGW's, outside `Program Files`, which every
-    // container reads already. A `bin`'s whole toolchain, as a linker reads
-    // its `lib` beside it (MinGW's `crt2.o`). Each where the user may: not
+    // container reads already. Beside a `bin`, what a linker reads there
+    // (MinGW's `crt2.o` is in `x86_64-w64-mingw32\\lib`), not the whole
+    // parent: `~\\bin`'s is the user's home. Each where the user may: not
     // the system's.
     let path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
-    let tools: BTreeSet<PathBuf> = std::env::split_paths(&path)
-        .filter(|dir| dir.is_dir())
-        .map(|dir| match dir.parent() {
-            Some(toolchain) if dir.ends_with("bin") => toolchain.to_path_buf(),
-            _ => dir,
-        })
-        .collect();
+    let home = home::home_dir();
+    let mut tools = BTreeSet::new();
+    for dir in std::env::split_paths(&path).filter(|dir| dir.is_dir()) {
+        let toolchain = dir.parent().filter(|_| dir.ends_with("bin"));
+        let toolchain = toolchain.filter(|root| Some(*root) != home.as_deref());
+        if let Some(entries) = toolchain.and_then(|root| std::fs::read_dir(root).ok()) {
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let beside = ["lib", "libexec", "include"].contains(&name.as_ref())
+                    || name.ends_with("-mingw32");
+                if beside && entry.path().is_dir() {
+                    tools.insert(entry.path());
+                }
+            }
+        }
+        tools.insert(dir);
+    }
     for dir in tools {
         if let Err(err) = appcontainer::grant(&container, &dir, appcontainer::Access::Read) {
             tracing::debug!("confined actions may not read `{}`: {err:#}", dir.display());
