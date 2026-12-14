@@ -893,6 +893,11 @@ fn confined_script_resolves_its_own_path() {
                     .ancestors()
                     .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at))))
                     .collect();
+                // The mount manager names a file's drive: whether it opens.
+                let denied: Vec<String> = match denied.is_empty() || !cfg!(windows) {{
+                    true => denied,
+                    false => denied.into_iter().chain([format!("mount manager{{}}", opens(std::path::Path::new(r"\\.\MountPointManager")))]).collect(),
+                }};
                 println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
             }}
         "#,
