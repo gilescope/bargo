@@ -361,7 +361,9 @@ const WINDOW_STATION_USE: u32 = 0x1 | 0x2 | 0x20 | 0x100;
 /// Lets `restriction` use this process's window station and desktop, as
 /// `user32.dll` must to start in a program: without them `link.exe` fails
 /// at once (`0xc0000142`) under a service, as CI runs builds. Both last
-/// only as long as the session.
+/// only as long as the session. A service's window station and desktop
+/// carry no label, so read as Medium, which a Low program may not write:
+/// both are labelled Low too.
 fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
     // SAFETY: both return this process's and thread's own handles, not to
     // be closed; neither can fail for a process with a desktop.
@@ -410,6 +412,29 @@ fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
             return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
         }
     }
+    for handle in [station, desktop] {
+        if handle.is_null() {
+            continue;
+        }
+        let failed = || "failed to let bargo's Low actions use the desktop";
+        let mut buffer = low_label(NO_INHERITANCE).with_context(failed)?;
+        // SAFETY: `handle` is a live window object, opened with all access,
+        // and `buffer` a valid ACL; only the label is set.
+        let set = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_WINDOW_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+            )
+        };
+        if set != 0 {
+            return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
+        }
+    }
     Ok(())
 }
 
@@ -447,6 +472,28 @@ fn covered(acl: *const ACL, sid: PSID, mask: u32, inheritance: u32, ace_type: u8
     })
 }
 
+/// A SACL of one entry, labelling an object Low with `flags`' inheritance,
+/// as `u64`s for the ACL's alignment.
+fn low_label(flags: u32) -> CargoResult<Vec<u64>> {
+    // An ACL's header, then one label entry: its own header and mask, then
+    // the SID.
+    let size = std::mem::size_of::<ACL>() + 8 + LOW.len();
+    let mut buffer = vec![0_u64; size.div_ceil(8)];
+    let label: *mut ACL = buffer.as_mut_ptr().cast();
+    let size = u32::try_from(buffer.len() * 8)?;
+    let low: PSID = LOW.as_ptr().cast_mut().cast();
+    // SAFETY: `label` has `size` bytes, room for the one entry added; `low`
+    // is a valid SID, read only.
+    let made = unsafe {
+        InitializeAcl(label, size, ACL_REVISION) != 0
+            && AddMandatoryAce(label, ACL_REVISION, flags, NO_WRITE_UP, low) != 0
+    };
+    if !made {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(buffer)
+}
+
 /// Labels `dir` and all beneath it Low, actions' level, so that they may
 /// write there: Windows lets nothing write above its own level. Does
 /// nothing where it already is, as setting it walks the whole tree.
@@ -473,22 +520,8 @@ pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
     if !sacl.is_null() && covered(sacl, low, NO_WRITE_UP, inheritance, LABEL_ACE) {
         return Ok(());
     }
-    // An ACL's header, then one label entry: its own header and mask, then
-    // the SID. `u64`s, for the ACL's alignment.
-    let size = std::mem::size_of::<ACL>() + 8 + LOW.len();
-    let mut buffer = vec![0_u64; size.div_ceil(8)];
+    let mut buffer = low_label(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).with_context(failed)?;
     let label: *mut ACL = buffer.as_mut_ptr().cast();
-    let size = u32::try_from(buffer.len() * 8)?;
-    let flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-    // SAFETY: `label` has `size` bytes, room for the one entry added; `low`
-    // is a valid SID, read only.
-    let made = unsafe {
-        InitializeAcl(label, size, ACL_REVISION) != 0
-            && AddMandatoryAce(label, ACL_REVISION, flags, NO_WRITE_UP, low) != 0
-    };
-    if !made {
-        return Err(std::io::Error::last_os_error()).with_context(failed);
-    }
     // SAFETY: `name` is NUL-terminated and `label` a valid ACL; only the
     // label is set.
     let set = unsafe {
