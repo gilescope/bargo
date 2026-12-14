@@ -2021,7 +2021,12 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
 fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -> CargoResult<()> {
     let container = appcontainer::create()?;
     for &(device, mask) in appcontainer::DEVICES {
-        appcontainer::grant_device(&container, device, mask)?;
+        if !appcontainer::grant_device(&container, device, mask)? {
+            runner.bcx.gctx.shell().warn(format!(
+                "bargo could not let its confined actions use `{device}`, which only an \
+                 administrator may grant: an action that needs it fails"
+            ))?;
+        }
     }
     let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
     let bargo = exe.parent().context("bargo's binary has no directory")?;
