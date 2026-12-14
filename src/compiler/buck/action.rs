@@ -1121,11 +1121,12 @@ fn allowed(writes: &[Write]) -> Vec<PathBuf> {
 pub(super) enum Unconfined {
     #[cfg_attr(windows, expect(dead_code, reason = "Windows always confines"))]
     Wholly(String),
+    /// With what would confine them fully.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "Landlock alone is partial")
+        not(any(target_os = "linux", windows)),
+        expect(dead_code, reason = "Landlock and Windows alone are partial")
     )]
-    Partly(String),
+    Partly { why: String, help: &'static str },
 }
 
 pub(super) fn unconfinable() -> Option<Unconfined> {
@@ -1137,7 +1138,12 @@ pub(super) fn unconfinable() -> Option<Unconfined> {
     #[cfg(target_os = "linux")]
     let why = landlock_gaps();
     #[cfg(windows)]
-    let why = None;
+    let why = Some(Unconfined::Partly {
+        why: "on Windows bargo confines only their writes: a build script or proc macro \
+              can still read what you can, and use the network"
+            .to_owned(),
+        help: "build in WSL2, where bargo confines them as on Linux",
+    });
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let why = Some(Unconfined::Wholly(
         "bargo confines actions only on macOS, Linux and Windows".to_owned(),
@@ -1178,11 +1184,12 @@ fn landlock_gaps() -> Option<Unconfined> {
         .filter(|(gap, _)| *gap)
         .map(|(_, what)| *what)
         .collect();
-    (!missing.is_empty()).then(|| {
-        Unconfined::Partly(format!(
+    (!missing.is_empty()).then(|| Unconfined::Partly {
+        why: format!(
             "this kernel's Landlock confines writes, but not {}",
             missing.join(", nor ")
-        ))
+        ),
+        help: "a newer kernel confines them fully",
     })
 }
 

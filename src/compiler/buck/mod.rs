@@ -177,6 +177,8 @@ const SHARE_ENV: &str = "BARGO_SHARE_CACHE";
 /// Directory of the local cache whose blobs outputs share (`cas/<hh>/<sha256>`,
 /// uncompressed, as bazbuck-local keeps them). Defaults to bazbuck-local's.
 const CACHE_DIR_ENV: &str = "BARGO_CACHE_DIR";
+/// In the cargo home: that bargo said actions here are only partly confined.
+const PARTLY_SAID: &str = "bargo-partly-confined";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
 
@@ -2173,10 +2175,23 @@ fn write_project(
                      help: build with {CONFINE_ENV}=off to say that is intended, and \
                      silence this"
                 )),
-                Some(action::Unconfined::Partly(why)) => Some(format!(
-                    "actions run only partly confined: {why}\n\
-                     help: a newer kernel confines them fully"
-                )),
+                Some(action::Unconfined::Partly { why, help }) => {
+                    let said = runner
+                        .bcx
+                        .gctx
+                        .cargo_home()
+                        .as_path_unlocked()
+                        .join(PARTLY_SAID);
+                    // Windows' is no news after the first build: said once a machine.
+                    let once = cfg!(windows);
+                    (!once || !said.exists()).then(|| {
+                        if once && let Err(err) = paths::write(&said, why.as_bytes()) {
+                            // Said again next build, then.
+                            tracing::debug!("{err:#}");
+                        }
+                        format!("actions run only partly confined: {why}\nhelp: {help}")
+                    })
+                }
                 None => None,
             };
             if let Some(warning) = warning {
