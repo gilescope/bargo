@@ -2020,6 +2020,8 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
 #[cfg(windows)]
 fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path, exe: &Path) -> CargoResult<()> {
     let container = appcontainer::create()?;
+    // Without it a confined action cannot start a program; see `grant_nul`.
+    appcontainer::grant_nul(&container)?;
     let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
     let bargo = exe.parent().context("bargo's binary has no directory")?;
     let reads = [

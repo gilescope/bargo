@@ -57,7 +57,8 @@ use windows_sys::Win32::Security::{
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -264,6 +265,49 @@ pub(super) fn grant(container: &Container, dir: &Path, access: Access) -> CargoR
         return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
     }
     Ok(())
+}
+
+/// Lets `container` read and write `NUL`, as `std` opens it for a child's
+/// null stdin: Windows denies it to every container, and has no other way
+/// round (microsoft/win32-app-isolation#73). Only an administrator may
+/// change it; for anyone else nothing is done, and a confined action that
+/// starts a program fails. Returns whether the container may use it.
+#[cfg(windows)]
+pub(super) fn grant_nul(container: &Container) -> CargoResult<bool> {
+    let failed = || "failed to let bargo's actions use `NUL`";
+    let name = wide(OsStr::new(r"\\.\NUL"));
+    // SAFETY: `name` is NUL-terminated; only the DACL is asked for.
+    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+            descriptor,
+        )
+    })
+    .with_context(failed)?;
+    let mask = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+    let Some(acl) = merged(dacl, container, mask, NO_INHERITANCE).with_context(failed)? else {
+        return Ok(true);
+    };
+    // SAFETY: `name` is NUL-terminated and `acl` a valid ACL; only the DACL
+    // is set.
+    let set = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl.0,
+            std::ptr::null(),
+        )
+    };
+    Ok(set == 0)
 }
 
 /// Lets `container` list `dir` itself, not what is beneath it. Resolving a
