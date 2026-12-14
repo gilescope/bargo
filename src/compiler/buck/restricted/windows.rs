@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
 use anyhow::Context as _;
+use sha1::{Digest as _, Sha1};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
     WAIT_OBJECT_0,
@@ -19,15 +20,14 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
     TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
-use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
-    AddMandatoryAce, CONTAINER_INHERIT_ACE, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
-    EqualSid, FreeSid, GetAce, GetAclInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
-    NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SID_AND_ATTRIBUTES,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
-    WRITE_RESTRICTED,
+    AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
+    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, InitializeAcl,
+    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
@@ -72,9 +72,8 @@ pub(in crate::compiler::buck) struct Restriction(PSID);
 
 impl Drop for Restriction {
     fn drop(&mut self) {
-        // SAFETY: the SID came from
-        // `DeriveAppContainerSidFromAppContainerName`, whose SIDs are freed
-        // with `FreeSid`, and is freed once, here.
+        // SAFETY: the SID came from `AllocateAndInitializeSid`, whose SIDs
+        // are freed with `FreeSid`, and is freed once, here.
         unsafe { FreeSid(self.0) };
     }
 }
@@ -83,15 +82,41 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-/// [`NAME`]'s SID.
+/// [`NAME`]'s SID, made as Windows makes a service's (`NT SERVICE\<name>`):
+/// S-1-5-80 and the SHA-1 of the upper-case name. Not an AppContainer's
+/// (S-1-15-2), which `CreateRestrictedToken` refuses to restrict a token to.
 pub(in crate::compiler::buck) fn restriction() -> CargoResult<Restriction> {
-    let name = wide(OsStr::new(NAME));
+    let name: Vec<u8> = NAME
+        .to_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let hash = Sha1::digest(&name);
+    let part = |i: usize| u32::from_le_bytes(hash[i * 4..i * 4 + 4].try_into().unwrap());
+    let nt = SID_IDENTIFIER_AUTHORITY {
+        Value: [0, 0, 0, 0, 0, 5],
+    };
     let mut sid: PSID = std::ptr::null_mut();
-    // SAFETY: `name` is NUL-terminated and outlives the call; `sid` is
-    // written on success.
-    let derived = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
-    if derived != 0 {
-        anyhow::bail!("failed to derive bargo's actions' SID: HRESULT {derived:#x}");
+    // SAFETY: `nt` outlives the call; `sid` is written on success, and freed
+    // with `FreeSid` as the function requires.
+    let made = unsafe {
+        AllocateAndInitializeSid(
+            &nt,
+            6,
+            80,
+            part(0),
+            part(1),
+            part(2),
+            part(3),
+            part(4),
+            0,
+            0,
+            &mut sid,
+        )
+    };
+    if made == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("failed to make bargo's actions' SID");
     }
     Ok(Restriction(sid))
 }
