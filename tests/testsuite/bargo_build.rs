@@ -790,9 +790,10 @@ fn landlock_gap() -> Option<&'static str> {
     None
 }
 
-/// Whether bargo warns here that actions run unconfined, wholly or in part.
+/// Whether bargo warns here that actions run unconfined, wholly or in part:
+/// on Windows, where only writes are confined, once per machine.
 fn unconfinable_here() -> bool {
-    !cfg!(any(target_os = "macos", target_os = "linux", windows)) || landlock_gap().is_some()
+    !cfg!(any(target_os = "macos", target_os = "linux")) || landlock_gap().is_some()
 }
 
 /// What a confined [`tries_to_get_out`] gets: nothing, but on Windows the
@@ -1068,6 +1069,31 @@ fn build_that_cannot_confine_warns() {
     buck(&p, "build")
         .env("BARGO_CONFINE", "off")
         .with_stderr_does_not_contain("[..]unconfined[..]")
+        .run();
+}
+
+/// On Windows, where only actions' writes are confined, bargo says so once
+/// per machine, and where to build for more.
+#[cargo_test]
+fn windows_says_once_that_only_writes_are_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    if !cfg!(windows) {
+        eprintln!("skipping: only writes are confined on Windows alone");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_stderr_contains("[WARNING] actions run only partly confined: [..]writes[..]")
+        .with_stderr_contains("[..]WSL2[..]")
+        .run();
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]partly confined[..]")
         .run();
 }
 
