@@ -2094,6 +2094,103 @@ fn pipelining_is_on_by_default() {
     assert_eq!(metas(&p), 0, "`BARGO_PIPELINE=off` still pipelined");
 }
 
+/// A library compiled against metadata waits for no dependency's code
+/// generation, indirect ones included: as `--extern`, the `-L dependency=`
+/// directories it searches are the metadata actions'.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelined_library_waits_for_no_dependency_s_codegen() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "top", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("base/src/lib.rs", "pub fn n() -> u32 { 2 }")
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "top/Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file("top/src/lib.rs", "pub fn n() -> u32 { mid::n() + 1 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                top = { path = "../top" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", top::n()); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("7\n").run();
+
+    let graph: serde_json::Value =
+        serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+    let units = graph["units"].as_array().unwrap();
+    let names: Vec<&str> = units.iter().map(|u| u["name"].as_str().unwrap()).collect();
+    let pipelined = |dep: &str| names.contains(&format!("{dep}-meta").as_str());
+    for unit in units {
+        let name = unit["name"].as_str().unwrap();
+        // Libraries alone: a binary links, and needs every rlib.
+        if !name.starts_with("top-top-") {
+            continue;
+        }
+        let deps = unit["deps"].as_array().unwrap();
+        let full: Vec<&str> = deps
+            .iter()
+            .map(|d| d.as_str().unwrap())
+            .filter(|d| pipelined(d))
+            .collect();
+        assert!(
+            full.is_empty(),
+            "`{name}` waits for code generation of {full:?}"
+        );
+    }
+}
+
 /// `check` builds metadata alone: nothing is handed off, and no code is
 /// generated once its actions have ended.
 #[cargo_test]

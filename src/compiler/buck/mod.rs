@@ -1191,6 +1191,7 @@ fn export(
             prefix,
             own: name,
             metas: &metas,
+            metadata_only: !unit.requires_upstream_objects(),
             deps: Vec::new(),
         };
 
@@ -1723,6 +1724,10 @@ struct Rewriter<'a> {
     own: &'a str,
     /// Libraries with a metadata-only action, and its name.
     metas: &'a BTreeMap<&'a str, String>,
+    /// Whether the unit links no upstream objects, so needs its
+    /// dependencies' metadata alone: their directories it searches are then
+    /// the metadata actions', as are the `.rmeta` files it names.
+    metadata_only: bool,
     /// Units whose output directory the command names, in order of first use.
     deps: Vec<&'a str>,
 }
@@ -1751,13 +1756,21 @@ impl<'a> Rewriter<'a> {
                         parts.push(json!(literal));
                     }
                     // A `.rmeta` comes from the metadata-only action, if
-                    // the library has one; anything else from the full one.
+                    // the library has one, as does the directory itself
+                    // (`-L dependency=`) for a unit that needs only
+                    // metadata; anything else from the full one.
                     let file = after.strip_prefix(std::path::is_separator).and_then(|f| {
                         f.split(|c| matches!(c, ',' | ':') || std::path::is_separator(c))
                             .next()
                     });
-                    let meta = file.filter(|f| f.ends_with(".rmeta") && dir.inside.is_none());
-                    let meta = meta.and_then(|_| self.metas.get(dir.unit));
+                    let wanted = match file {
+                        Some(file) => file.ends_with(".rmeta"),
+                        None => self.metadata_only,
+                    };
+                    // Never its own: the two actions share one command.
+                    let other = dir.unit != self.own;
+                    let meta = (wanted && other && dir.inside.is_none()).then_some(());
+                    let meta = meta.and_then(|()| self.metas.get(dir.unit));
                     let unit = meta.map_or(dir.unit, String::as_str);
                     parts.push(json!(self.reference(unit)));
                     literal = dir.inside.map(|sub| format!("/{sub}")).unwrap_or_default();
