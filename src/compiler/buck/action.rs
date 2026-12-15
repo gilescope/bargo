@@ -1530,17 +1530,17 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
     ] {
         hash.update(part).update(b"\0");
     }
-    let mut placeheld = Vec::new();
+    let mut with_placeholders = Vec::new();
     for entry in files.iter().filter(|e| e.file_type().is_file()) {
         if let Some(text) = named(entry.path())? {
             let relative = entry.path().strip_prefix(out_dir)?;
             hash.update(relative.as_os_str().as_encoded_bytes())
                 .update(b"\0");
             hash.update(text.as_bytes()).update(b"\0");
-            placeheld.push((entry.path(), text));
+            with_placeholders.push((entry.path(), text));
         }
     }
-    if placeheld.is_empty() {
+    if with_placeholders.is_empty() {
         return Ok(None);
     }
     let dirs = Path::new(&roots.project).join(OUT_DIRS);
@@ -1559,7 +1559,7 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
         let here = making.join(relative);
         if entry.file_type().is_dir() {
             paths::create_dir_all(&here)?;
-        } else if let Some((_, text)) = placeheld.iter().find(|(p, _)| *p == entry.path()) {
+        } else if let Some((_, text)) = with_placeholders.iter().find(|(p, _)| *p == entry.path()) {
             paths::write(&here, root_text(text, view_str, roots))?;
         } else {
             // Windows allows symlinks only with developer mode or as admin.
