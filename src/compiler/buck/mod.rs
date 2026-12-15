@@ -33,6 +33,8 @@ mod doc;
 #[cfg(unix)]
 mod handoff;
 mod lockfile;
+#[cfg(unix)]
+mod priority;
 mod report;
 mod seal;
 #[cfg(unix)]
@@ -433,10 +435,9 @@ fn build(
                 .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
                 || uplifted.contains(name)
         };
-        let generation = graph["generation"].as_str().unwrap_or_default();
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
-        let outputs = match run_buck2(runner, project, generation, &targets, full)? {
+        let outputs = match run_buck2(runner, project, &graph, &targets, full)? {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -656,7 +657,7 @@ fn learn_reads(
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
-    generation: &str,
+    graph: &Value,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
 ) -> CargoResult<Round> {
@@ -664,6 +665,7 @@ fn run_buck2(
     let report = root.join(".bargo/report.json");
     // One per line in an argfile: thousands of targets overflow Windows'
     // 32 KiB command line (os error 206).
+    let generation = graph["generation"].as_str().unwrap_or_default();
     let mut wanted = vec![format!("root//:{GENERATION}{generation}")];
     wanted.extend(targets.iter().map(|name| format!("root//:{name}[stderr]")));
     wanted.extend(
@@ -675,6 +677,26 @@ fn run_buck2(
     let argfile = root.join(".bargo/targets.args");
     paths::write(&argfile, wanted.join("\n") + "\n")?;
     let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
+    let jobs = runner.bcx.jobs();
+    let jobserver = Jobserver::new(root, jobs)?;
+    #[cfg(unix)]
+    let _broker = match &jobserver {
+        Some(jobserver) => {
+            let priorities = priority::priorities(graph);
+            Some(priority::Broker::start(root, &jobserver.path, priorities)?)
+        }
+        None => None,
+    };
+    // With a jobserver buck2 starts many more actions than there are jobs,
+    // as a rule all it has ready, and those waiting for a token run in
+    // cargo's order, not buck2's (see `priority`). A waiting action is a
+    // sleeping process of about 3.5 MB, hence the cap. On midnight-node with
+    // 16 jobs: 435 s with 16 slots, 422 s with 256, 405 s with 1024.
+    let threads = if jobserver.is_some() {
+        jobs.saturating_mul(64).clamp(jobs, 1024)
+    } else {
+        jobs
+    };
     let mut buck2 = Command::new("buck2");
     buck2
         .args(buck2_args.split_whitespace())
@@ -684,7 +706,7 @@ fn run_buck2(
         .arg(&report)
         .arg("--event-log")
         .arg(report::EVENT_LOG)
-        .arg(format!("--num-threads={}", runner.bcx.jobs()))
+        .arg(format!("--num-threads={threads}"))
         .arg("@.bargo/targets.args")
         .current_dir(root);
     // A running daemon learns of the graph bargo just wrote from the file
@@ -699,7 +721,6 @@ fn run_buck2(
         "symbolic link loop about",
         "Too many levels of symbolic links",
     ];
-    let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
     #[cfg(unix)]
     let _handoffs = handoff::Build::start(root)?;
     let mut tries = 0;

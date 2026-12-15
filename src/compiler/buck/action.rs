@@ -200,16 +200,24 @@ struct Token {
 }
 
 impl Token {
-    /// Waits for a token, if the build has a jobserver.
-    fn take(pipe: &Path) -> CargoResult<Option<Token>> {
-        if !cfg!(unix) || !pipe.exists() {
+    /// Waits for a token, if the build has a jobserver: until no waiting
+    /// unit outranks `unit` (see [`super::priority`]).
+    fn take(project: &Path, unit: Option<&str>) -> CargoResult<Option<Token>> {
+        let path = project.join(JOBSERVER);
+        if !cfg!(unix) || !path.exists() {
             return Ok(None);
         }
         let mut pipe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(pipe)
-            .with_context(|| format!("failed to open the jobserver `{}`", pipe.display()))?;
+            .open(&path)
+            .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
+        #[cfg(unix)]
+        if let Some(unit) = unit
+            && let Some(byte) = super::priority::take(project, unit)?
+        {
+            return Ok(Some(Token { pipe, byte }));
+        }
         let mut byte = [0];
         std::io::Read::read_exact(&mut pipe, &mut byte).context("failed to take a job token")?;
         Ok(Some(Token {
@@ -878,8 +886,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 .filter_map(|key| Some((*key, std::env::var_os(key)?))),
         );
     }
-    let jobserver = Path::new(project).join(JOBSERVER);
-    let token = Token::take(&jobserver)?;
+    let unit = unit.map(String::as_str);
+    let token = Token::take(Path::new(project), unit)?;
     let running = now();
     if let Some(token) = &token {
         // Not in the action's command: set as the action runs.
@@ -928,7 +936,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let _ = file.write_all(line.as_bytes());
         }
     };
-    let ran = run_tool(&mut cmd, &out, project, handoff.as_ref(), token, &jobserver);
+    let ran = run_tool(&mut cmd, &out, project, handoff.as_ref(), token, unit);
     let Some((mut output, show)) = ran.with_context(|| format!("failed to run `{program}`"))?
     else {
         timing();
@@ -1043,7 +1051,7 @@ fn run_tool(
     project: &str,
     handoff: Option<&super::handoff::Handoff>,
     token: Option<Token>,
-    jobserver: &Path,
+    unit: Option<&str>,
 ) -> CargoResult<Option<(std::process::Output, bool)>> {
     use super::handoff::Handed;
     let Some(handoff) = handoff else {
@@ -1052,7 +1060,7 @@ fn run_tool(
         return Ok(Some((output, true)));
     };
     let take = || -> CargoResult<Option<(Token, String)>> {
-        let Some(token) = Token::take(jobserver)? else {
+        let Some(token) = Token::take(Path::new(project), unit)? else {
             return Ok(None);
         };
         let makeflags = token.makeflags()?;
@@ -1073,7 +1081,7 @@ fn run_tool(
     _project: &str,
     _handoff: Option<&std::convert::Infallible>,
     token: Option<Token>,
-    _jobserver: &Path,
+    _unit: Option<&str>,
 ) -> CargoResult<Option<(std::process::Output, bool)>> {
     let output = cmd.output()?;
     drop(token);
