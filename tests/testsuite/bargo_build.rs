@@ -2073,6 +2073,27 @@ fn pipelined_library_compiles_once() {
     assert!(left.is_empty(), "hand-off slots left behind: {left:?}");
 }
 
+/// Pipelining is on unless `BARGO_PIPELINE=off`, as cargo pipelines.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelining_is_on_by_default() {
+    require_buck!();
+    let p = pipelined_workspace(nonce() % 1_000_000_000).build();
+    let metas = |p: &Project| {
+        let graph: serde_json::Value =
+            serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+        let units = graph["units"].as_array().unwrap().clone();
+        let names = units.iter().map(|u| u["name"].as_str().unwrap().to_owned());
+        names.filter(|name| name.ends_with("-meta")).count()
+    };
+
+    buck(&p, "build").run();
+    assert_ne!(metas(&p), 0, "no library was pipelined by default");
+
+    buck(&p, "build").env("BARGO_PIPELINE", "off").run();
+    assert_eq!(metas(&p), 0, "`BARGO_PIPELINE=off` still pipelined");
+}
+
 /// `check` builds metadata alone: nothing is handed off, and no code is
 /// generated once its actions have ended.
 #[cargo_test]

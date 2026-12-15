@@ -156,8 +156,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    Before, the metadata action ran its own with `-Zno-codegen`.
 const EPOCH: u32 = 8;
 /// Starts the name of the target that identifies a unit graph.
-/// Set to `on` to compile a library's dependents before its code generation
-/// ends, as cargo does: see [`handoff`]. Off by default. Unix only.
+/// `on`, the default, compiles a library's dependents before its code
+/// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
+/// Unix only.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
@@ -1121,13 +1122,21 @@ fn export(
     // Libraries some dependents need only the metadata of, by the name of the
     // action that ends at it. Those dependents need not wait for code
     // generation: cargo's pipelining, one rustc shared by two actions.
-    let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
-    if pipeline && !cfg!(unix) {
-        gctx.shell().warn(format!(
-            "{PIPELINE_ENV}=on is ignored: pipelining needs a Unix system"
-        ))?;
-    }
-    let pipeline = pipeline && cfg!(unix);
+    let pipeline = match gctx.get_env(PIPELINE_ENV).ok() {
+        None => cfg!(unix),
+        Some("off") => false,
+        Some("on") if !cfg!(unix) => {
+            let warning = format!("{PIPELINE_ENV}=on is ignored: pipelining needs a Unix system");
+            gctx.shell().warn(warning)?;
+            false
+        }
+        Some("on") => true,
+        Some(other) => bail!(
+            "{PIPELINE_ENV}={other} is not a setting\n\
+             help: use `on`, the default, or `off` to compile a library's dependents \
+             only once its code is generated"
+        ),
+    };
     let drop_lib_objects = !gctx.get_env(LIB_OBJECTS_ENV).is_ok_and(|v| v == "keep");
     let metas: BTreeMap<&str, String> = known
         .iter()
