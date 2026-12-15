@@ -1859,6 +1859,8 @@ fn build_script_shares_the_build_jobserver() {
     p.process(p.bin("shares")).with_stdout_data("yes\n").run();
 }
 
+// Pipelining is Unix only.
+#[cfg(unix)]
 #[cargo_test]
 fn library_dependents_compile_against_metadata_only() {
     require_buck!();
@@ -2091,6 +2093,8 @@ fn pipelined_check_starts_no_codegen() {
     assert!(rlibs.is_empty(), "`check` generated code: {rlibs:?}");
 }
 
+// Pipelining is Unix only.
+#[cfg(unix)]
 #[cargo_test]
 fn pipelined_library_whose_generated_code_names_out_dir_links() {
     require_buck!();
