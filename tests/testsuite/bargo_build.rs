@@ -1931,8 +1931,23 @@ fn library_dependents_compile_against_metadata_only() {
         .iter()
         .find(|u| name(u).starts_with("base-") && name(u).ends_with("-meta"))
         .unwrap_or_else(|| panic!("no metadata action for `base`: {}", unit("base-base-")));
+    // One rustc for both: the metadata action hands it on, still generating
+    // code, so no unstable flag, and no `RUSTC_BOOTSTRAP` to allow one.
     let emits = |u: &serde_json::Value| u["args"].to_string();
-    assert!(emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    assert!(!emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    assert_eq!(
+        base_meta["handoff"],
+        base_meta["name"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches("-meta"),
+        "{base_meta}"
+    );
+    assert_eq!(base_meta["handoff_meta"], true, "{base_meta}");
+    assert!(
+        base_meta["env"].get("RUSTC_BOOTSTRAP").is_none(),
+        "{base_meta}"
+    );
     let meta_name = base_meta["name"].as_str().unwrap();
     let mid = unit("mid-mid-");
     let deps: Vec<&str> = mid["deps"]
@@ -1946,6 +1961,392 @@ fn library_dependents_compile_against_metadata_only() {
         [meta_name],
         "`mid` should depend on `base`'s metadata only"
     );
+}
+
+/// A workspace of `base`, `mid` on it and `app` on `mid`, whose sources
+/// carry `nonce`, so that nothing an earlier run cached is reused.
+fn pipelined_workspace(nonce: u128) -> cargo_test_support::ProjectBuilder {
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            &format!("pub fn n() -> u128 {{ {nonce} }}"),
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u128 { base::n() + 1 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+}
+
+/// What is left in the hand-off directory, where a pipelined library's
+/// rustc finishes after its metadata action has ended.
+fn handoff_leftovers(p: &Project) -> Vec<std::path::PathBuf> {
+    let dir = p.root().join("target/bargo/buck-out/bargo-handoff");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// As under cargo, a pipelined library is compiled once: the action its
+/// dependents wait for ends at its metadata, and the action that links it
+/// takes the rest from the same rustc.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelined_library_compiles_once() {
+    require_buck!();
+    let nonce = nonce() % 1_000_000_000;
+    let p = pipelined_workspace(nonce).build();
+    // Logs each crate rustc compiles. Unconfined, to write outside buck-out.
+    let log = p.root().join("rustc.log");
+    let wrapper = p.root().join("log-rustc");
+    let script = format!(
+        "#!/bin/sh\n\
+         prev=\nfor arg; do\n\
+           [ \"$prev\" = --crate-name ] && echo \"$arg\" >> '{}'\n\
+           prev=$arg\n\
+         done\n\
+         exec \"$@\"\n",
+        log.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    buck(&p, "build")
+        .env("BARGO_PIPELINE", "on")
+        .env("BARGO_CONFINE", "off")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{}\n", nonce + 1))
+        .run();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    let base = log.lines().filter(|name| *name == "base").count();
+    assert_eq!(base, 1, "`base` should be compiled once:\n{log}");
+    let left = handoff_leftovers(&p);
+    assert!(left.is_empty(), "hand-off slots left behind: {left:?}");
+}
+
+/// `check` builds metadata alone: nothing is handed off, and no code is
+/// generated once its actions have ended.
+#[cargo_test]
+fn pipelined_check_starts_no_codegen() {
+    require_buck!();
+    let p = pipelined_workspace(nonce() % 1_000_000_000).build();
+
+    buck(&p, "check").env("BARGO_PIPELINE", "on").run();
+
+    let left = handoff_leftovers(&p);
+    assert!(left.is_empty(), "`check` handed off: {left:?}");
+    let rlibs: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    assert!(rlibs.is_empty(), "`check` generated code: {rlibs:?}");
+}
+
+#[cargo_test]
+fn pipelined_library_whose_generated_code_names_out_dir_links() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        // As cranelift-assembler-x64 does: generated code that names a file
+        // beside it by its path in `OUT_DIR`.
+        .file(
+            "base/build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(
+                        format!("{out}/files.rs"),
+                        format!("pub const FILES: &[&str] = &[\"{out}/files.rs\"];"),
+                    )
+                    .unwrap();
+                }
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/files.rs"));
+                pub fn n() -> usize { FILES.len() * 2 }
+            "#,
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> usize { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{} {}", mid::n(), base::FILES[0].ends_with("/files.rs")); }"#,
+        )
+        .build();
+
+    // `mid` compiles against `base`'s metadata-only twin and `app` links
+    // `base`'s full build: both must see `OUT_DIR` at one path, or their
+    // crate hashes differ and rustc refuses the pair.
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6 true\n").run();
+}
+
+#[cargo_test]
+fn pipelined_library_using_const_random_links() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["const-random-macro", "base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "const-random-macro/Cargo.toml",
+            r#"
+                [package]
+                name = "const-random-macro"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        // As const-random-macro does: seeded when it is compiled, else
+        // random in every compile that calls it.
+        .file(
+            "const-random-macro/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn const_random(_: TokenStream) -> TokenStream {
+                    let value: u128 = match option_env!("CONST_RANDOM_SEED") {
+                        Some(seed) => seed.bytes().map(u128::from).sum(),
+                        None => std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos(),
+                    };
+                    format!("{value}u128").parse().unwrap()
+                }
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                const-random-macro = { path = "../const-random-macro" }
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            r#"
+                pub const TAG: u128 = const_random_macro::const_random!();
+                pub fn n() -> u128 { TAG % 1 + 2 }
+            "#,
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u128 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    // `base`'s two actions each expand `const_random!`: unseeded, they
+    // disagree, and `mid`, compiled against one, cannot link with the other.
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6\n").run();
+    // The seed is this machine's own: some crates key hashers with it.
+    #[cfg(unix)]
+    {
+        let seed = paths::home().join(".cargo/bargo-const-random-seed");
+        let mode = std::fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "`{}`", seed.display());
+    }
+}
+
+#[cargo_test]
+fn pipelining_does_not_allow_features_on_stable() {
+    require_buck!();
+    if cargo_test_support::is_nightly() {
+        // A nightly toolchain allows `#![feature]`, under cargo too.
+        eprintln!("skipped: on a nightly toolchain `#![feature]` is allowed");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            "#![feature(rustc_attrs)]\npub fn n() -> u32 { 2 }",
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    // bargo needs `RUSTC_BOOTSTRAP` for its own `-Z` flag; the crate must
+    // not get nightly features from it, as cargo on stable gives none.
+    buck(&p, "build")
+        .env("BARGO_PIPELINE", "on")
+        .with_status(101)
+        .with_stderr_contains("[..]rustc_attrs[..]")
+        .run();
 }
 
 #[cargo_test]
@@ -2633,12 +3034,14 @@ fn script_output_naming_its_checkout_is_used_from_another() {
 fn git(dir: &std::path::Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
-        // Not the machine's own hooks and signing.
+        // Not the machine's own hooks, signing and ignored files.
         .args([
             "-c",
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
         ])
         .args(args)
         .current_dir(dir)

@@ -62,6 +62,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args.append("--drop-objects")
     if ctx.attrs.package != None:
         args += ["--package", ctx.attrs.package]
+    if ctx.attrs.handoff != None:
+        args += ["--handoff", ctx.attrs.handoff]
+    if ctx.attrs.handoff_meta:
+        args.append("--handoff-meta")
     for port in ctx.attrs.fix_ports:
         args += ["--fix-port", str(port)]
     for parts in ctx.attrs.script_outputs:
@@ -130,6 +134,11 @@ bargo_unit = rule(
         # proxy reports to: set by bargo for the units it fixes, never from
         # a unit's environment, which a repository's `[env]` adds to.
         "fix_ports": attrs.list(attrs.int(), default = []),
+        # A pipelined library's two actions share one rustc, which the first
+        # of them to run starts and both take their outputs from: named by
+        # the library's unit. The metadata action ends at its `.rmeta`.
+        "handoff": attrs.option(attrs.string(), default = None),
+        "handoff_meta": attrs.bool(default = False),
         # The package's directory, for a crate of the workspace: what it
         # reads outside it is reported.
         "package": attrs.option(attrs.string(), default = None),
@@ -171,6 +180,8 @@ def bargo_units(graph):
             strict = unit.get("strict", False),
             drop_objects = unit.get("drop_objects", False),
             fix_ports = unit.get("fix_ports", []),
+            handoff = unit.get("handoff"),
+            handoff_meta = unit.get("handoff_meta", False),
             package = unit.get("package"),
             visibility = ["PUBLIC"],
         )

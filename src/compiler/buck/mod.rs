@@ -30,6 +30,8 @@
 pub mod action;
 mod apply;
 mod doc;
+#[cfg(unix)]
+mod handoff;
 mod lockfile;
 mod report;
 mod seal;
@@ -147,10 +149,15 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    Before, `DEP_*_ROOT` could name buck2's scratch directory for the run.
 /// 6. A path spelled as a string literal (each `\` doubled, on Windows) is
 ///    saved with a placeholder too. Before, it kept the scratch directory.
-const EPOCH: u32 = 6;
+/// 7. A script's `OUT_DIR`, with this checkout's paths put back, is at one
+///    path for every action. Before, each action had its own, so a pipelined
+///    library's two actions could disagree on its crate hash.
+/// 8. A pipelined library's two actions share one rustc (`--handoff`).
+///    Before, the metadata action ran its own with `-Zno-codegen`.
+const EPOCH: u32 = 8;
 /// Starts the name of the target that identifies a unit graph.
 /// Set to `on` to compile a library's dependents before its code generation
-/// ends. Off by default: see [`metadata_only`] for what it costs.
+/// ends, as cargo does: see [`handoff`]. Off by default. Unix only.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
@@ -690,6 +697,8 @@ fn run_buck2(
         "Too many levels of symbolic links",
     ];
     let _jobserver = Jobserver::new(root, runner.bcx.jobs())?;
+    #[cfg(unix)]
+    let _handoffs = handoff::Build::start(root)?;
     let mut tries = 0;
     let mut retried_expired = false;
     let output = loop {
@@ -1110,9 +1119,15 @@ fn export(
         .collect();
 
     // Libraries some dependents need only the metadata of, by the name of the
-    // action that emits it alone. Those dependents need not wait for code
-    // generation: cargo's pipelining, as two actions.
+    // action that ends at it. Those dependents need not wait for code
+    // generation: cargo's pipelining, one rustc shared by two actions.
     let pipeline = gctx.get_env(PIPELINE_ENV).is_ok_and(|v| v == "on");
+    if pipeline && !cfg!(unix) {
+        gctx.shell().warn(format!(
+            "{PIPELINE_ENV}=on is ignored: pipelining needs a Unix system"
+        ))?;
+    }
+    let pipeline = pipeline && cfg!(unix);
     let drop_lib_objects = !gctx.get_env(LIB_OBJECTS_ENV).is_ok_and(|v| v == "keep");
     let metas: BTreeMap<&str, String> = known
         .iter()
@@ -1217,6 +1232,12 @@ fn export(
         }
 
         let mut env = base_env.clone();
+        if !script && unit.pkg.name() == "const-random-macro" {
+            env.insert(
+                CONST_RANDOM_SEED.to_owned(),
+                json!([const_random_seed(gctx)?]),
+            );
+        }
         for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
             if let Ok(value) = gctx.get_env(key) {
                 env.insert(key.to_owned(), json!([value]));
@@ -1413,10 +1434,8 @@ fn export(
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
-            // In the crate hash: both actions need it, or dependents compiled
-            // against the metadata would not link with the library.
-            full["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
-            exported.push(metadata_only(&full, meta)?);
+            full["handoff"] = json!(name);
+            exported.push(metadata_only(&full, meta));
         }
         exported.push(full);
     }
@@ -1474,24 +1493,15 @@ fn cargo_remapped(cmd: &ProcessBuilder, path: &str) -> Option<String> {
     remapped
 }
 
-/// The twin of a library's action that generates no code, named `name`.
-///
-/// Its `.rmeta` is what dependents compile against. `--emit=metadata` alone
-/// would leave out the MIR that generic and inline items need downstream, so
-/// it emits everything cargo's command does and skips code generation with
-/// `-Zno-codegen`, as buck2's own Rust rules do. That flag is unstable, hence
-/// `RUSTC_BOOTSTRAP`, which the full action must share: it changes the crate
-/// hash, and dependents compiled against this metadata link with that library.
-///
-/// The cost: such a library may use `#![feature]` on a stable toolchain,
-/// which cargo would refuse. Hence opt-in, with `BARGO_PIPELINE=on`.
-fn metadata_only(full: &Value, name: &str) -> CargoResult<Value> {
+/// The twin of a library's action that ends at its `.rmeta`, named `name`,
+/// which dependents compile against. It runs the same rustc command and
+/// shares that rustc with the full action (see [`handoff`]), so the library
+/// is compiled once and both have the one crate hash.
+fn metadata_only(full: &Value, name: &str) -> Value {
     let mut meta = full.clone();
     meta["name"] = json!(name);
-    let args = meta["args"].as_array_mut().context("unit without args")?;
-    args.push(json!(["-Zno-codegen"]));
-    meta["env"]["RUSTC_BOOTSTRAP"] = json!(["1"]);
-    Ok(meta)
+    meta["handoff_meta"] = json!(true);
+    meta
 }
 
 /// The command cargo would run for `unit`, and the [`Plan`] for adding what
@@ -1908,6 +1918,49 @@ fn sharing(
         None => return Ok(None),
     };
     Ok(dir.join("cas").is_dir().then_some((dir, mode)))
+}
+
+/// What `const-random-macro` seeds its values with when it is compiled.
+/// Unseeded, every compile that calls it draws new ones, and a pipelined
+/// library's two actions would disagree on its crate hash.
+const CONST_RANDOM_SEED: &str = "CONST_RANDOM_SEED";
+
+/// The seed for [`CONST_RANDOM_SEED`]: the user's, else this machine's own,
+/// made once, readable by its owner alone. Not a fixed one: some crates key
+/// hashers with `const_random!` (ahash's `compile-time-rng`), and a seed
+/// every bargo shared would make those keys public.
+fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
+    if let Ok(seed) = gctx.get_env(CONST_RANDOM_SEED) {
+        return Ok(seed.to_owned());
+    }
+    let path = gctx
+        .cargo_home()
+        .as_path_unlocked()
+        .join("bargo-const-random-seed");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let seed = match options.open(&path) {
+        Ok(mut file) => {
+            let seed = hex::encode(rand::random::<[u8; 32]>());
+            std::io::Write::write_all(&mut file, seed.as_bytes())
+                .and_then(|()| file.sync_all())
+                .with_context(|| format!("failed to write `{}`", path.display()))?;
+            seed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => paths::read(&path)?,
+        Err(e) => return Err(e).with_context(|| format!("failed to make `{}`", path.display())),
+    };
+    let seed = seed.trim().to_owned();
+    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
+             help: remove it, and bargo will make a new one",
+            path.display()
+        );
+    }
+    Ok(seed)
 }
 
 /// Where the cache is and how to reach it.
