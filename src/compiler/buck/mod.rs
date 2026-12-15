@@ -154,7 +154,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    library's two actions could disagree on its crate hash.
 /// 8. A pipelined library's two actions share one rustc (`--handoff`).
 ///    Before, the metadata action ran its own with `-Zno-codegen`.
-const EPOCH: u32 = 8;
+/// 9. An executable's `.dSYM` is made by the wrapper, with `dsymutil`'s
+///    parallel linker. Before, rustc made it (`packed`).
+const EPOCH: u32 = 9;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -1207,6 +1209,8 @@ fn export(
                 .short_name(&unit.kind)
                 .contains("-apple-");
         let mut args = Vec::new();
+        // Cargo's default, with debug info, which leaves it in the objects.
+        let mut unpacked = false;
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1223,12 +1227,7 @@ fn export(
                 if value.starts_with("incremental=") {
                     continue;
                 }
-                let value = match value {
-                    "split-debuginfo=unpacked" if debug_info == AppleDebugInfo::Packed => {
-                        "split-debuginfo=packed"
-                    }
-                    value => value,
-                };
+                unpacked |= value == "split-debuginfo=unpacked";
                 args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
             }
@@ -1436,6 +1435,7 @@ fn export(
             "doc": doc,
             "pages": doc.then(|| unit.target.crate_name()),
             "drop_objects": objects_dropped,
+            "dsym": unpacked && debug_info == AppleDebugInfo::Packed,
             "fix_ports": if fixing { fix_ports.as_slice() } else { &[] },
             "package": package_dir,
             "seed": seed,
@@ -2234,10 +2234,10 @@ enum AppleDebugInfo {
     /// Linked: its objects are named relative to where the action ran, so no
     /// checkout's path is in an output that is cached.
     Relative,
-    /// An executable: as [`Self::Relative`], and with a `.dSYM` of its own
-    /// (`packed`). One from the cache then needs neither the checkout that
-    /// linked it nor its dependencies' objects to be debugged. Cargo's
-    /// default is `unpacked`, which an explicit `unpacked` cannot be told from.
+    /// An executable: as [`Self::Relative`], and with a `.dSYM` of its own,
+    /// which the wrapper makes (`--dsym`). One from the cache then needs
+    /// neither the checkout that linked it nor its dependencies' objects to
+    /// be debugged. Not rustc's `packed`: its `dsymutil` runs single-threaded.
     Packed,
 }
 
