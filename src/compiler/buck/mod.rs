@@ -2169,6 +2169,8 @@ fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResul
             ))?;
         }
     }
+    // Held while bargo runs, which is as long as the build's actions do.
+    std::mem::forget(restricted::rustc_errors()?);
     let temp = restricted::temp_dir();
     paths::create_dir_all(&temp)?;
     for dir in [project.join("buck-out"), temp] {

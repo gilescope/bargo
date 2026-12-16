@@ -39,12 +39,12 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateSemaphoreW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetCurrentThreadId, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateSemaphoreW,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::{command_line, env_block};
@@ -606,6 +606,52 @@ pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
     Ok(())
 }
 
+/// A named object `create` makes, with `attributes` that let actions use it:
+/// the owner, the user, and `RESTRICTED`, which an action's token is
+/// restricted to, may do all; labelled Low, so a Low token may write it.
+fn shared(create: impl FnOnce(*const SECURITY_ATTRIBUTES) -> HANDLE) -> CargoResult<OwnedHandle> {
+    let sddl = wide(OsStr::new("D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)"));
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory from
+    // `LocalAlloc`, freed by `Local` below; the size is not asked for.
+    let parsed = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if parsed == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let _descriptor = Local(descriptor);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let handle = create(&attributes);
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: a new handle, owned from here on.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// The mutex every rustc takes to print its errors whole, made for the
+/// build so that confined rustcs open it rather than make it: their token
+/// may not make a named object (`failed to create global mutex named
+/// rustc_errors`). Hold it until the build ends. One made by a rustc outside
+/// bargo's actions, still running, is kept as it is.
+pub(in crate::compiler::buck) fn rustc_errors() -> CargoResult<OwnedHandle> {
+    let name = wide(OsStr::new("rustc_errors"));
+    // SAFETY: `attributes` and the descriptor it names outlive the call;
+    // `name` is NUL-terminated.
+    shared(|attributes| unsafe { CreateMutexW(attributes, 0, name.as_ptr()) })
+        .context("failed to make rustc's error mutex for bargo's actions")
+}
+
 /// A jobserver for one action: a named semaphore its Low, write-restricted
 /// token may use. Without one rustc makes its own, which such a token may
 /// not create (`failed to create jobserver: Access is denied`). Lives as
@@ -621,42 +667,14 @@ impl Jobs {
         static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!("bargo-jobs-{}-{made}", std::process::id());
-        // The owner, the user, and `RESTRICTED`, which the action's token is
-        // restricted to, may do all; labelled Low, so a Low token may write.
-        let sddl = wide(OsStr::new("D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)"));
-        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory from
-        // `LocalAlloc`, freed by `Local` below; the size is not asked for.
-        let parsed = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            )
-        };
-        if parsed == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(err).context("failed to describe a jobserver for an action");
-        }
-        let _descriptor = Local(descriptor);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
         let tokens = i32::try_from(tokens)?;
         let wide_name = wide(OsStr::new(&name));
         // SAFETY: `attributes` and the descriptor it names outlive the call;
-        // `wide_name` is NUL-terminated; a null result is an error.
-        let semaphore =
-            unsafe { CreateSemaphoreW(&attributes, tokens, tokens, wide_name.as_ptr()) };
-        if semaphore.is_null() {
-            let err = std::io::Error::last_os_error();
-            return Err(err).context("failed to make a jobserver for an action");
-        }
-        // SAFETY: a new handle, owned from here on.
-        let semaphore = unsafe { OwnedHandle::from_raw_handle(semaphore) };
+        // `wide_name` is NUL-terminated.
+        let semaphore = shared(|attributes| unsafe {
+            CreateSemaphoreW(attributes, tokens, tokens, wide_name.as_ptr())
+        })
+        .context("failed to make a jobserver for an action")?;
         Ok(Jobs {
             _semaphore: semaphore,
             name,
