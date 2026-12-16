@@ -573,6 +573,35 @@ const UPWARD: &[&str] = &[
     "rust-toolchain.toml",
 ];
 
+/// Whether `path` is one of the [`UPWARD`] lookups, as `../`s from the
+/// workspace: learned by an older bargo, now given by [`upward_reads`].
+fn is_upward(path: &str) -> bool {
+    let rest = path.trim_start_matches("../");
+    rest.len() != path.len() && UPWARD.contains(&rest)
+}
+
+/// Every [`UPWARD`] lookup above `ws` and what is there, for a sealed
+/// script's key: any script that runs cargo makes them. Not learned, as how
+/// deep a checkout sits is its own. A `.cargo` directory counts only as
+/// there or not, as cargo only checks for it: its listing changes as tools
+/// write to `~/.cargo`, and the files read in it are keyed themselves.
+fn upward_reads(ws: &Path) -> CargoResult<Vec<String>> {
+    let mut reads = Vec::new();
+    for (up, dir) in ws.ancestors().skip(1).enumerate() {
+        let ups = "../".repeat(up + 1);
+        for name in UPWARD {
+            let path = dir.join(name);
+            let at = match *name {
+                ".cargo" if path.is_dir() => "dir".to_owned(),
+                ".cargo" => "absent".to_owned(),
+                _ => identity(&path)?,
+            };
+            reads.push(format!("{}/{ups}{name}={at}", action::ROOT));
+        }
+    }
+    Ok(reads)
+}
+
 /// `path` as `../`s from `ws` when it is one of the [`UPWARD`] lookups in a
 /// directory above it: what is there depends on where the checkout is, not
 /// on the machine, and absolute it would be in the key of a project elsewhere
@@ -1071,6 +1100,8 @@ fn export(
         .into_keys()
         .collect();
     let mut out_dirs = Vec::new();
+    // The same for every script: looked at once.
+    let above = upward_reads(runner.bcx.ws.root())?;
     for (name, unit) in units {
         if overridden.contains(name.as_str()) {
             continue;
@@ -1343,7 +1374,14 @@ fn export(
             };
             reads.push(format!("{dir}={at}"));
         }
+        if sealed {
+            reads.extend(above.iter().cloned());
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            if is_upward(path) {
+                // Given above, for this checkout's depth.
+                continue;
+            }
             let name = Path::new(path).file_name().and_then(|name| name.to_str());
             // Recorded before they were given.
             if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name))

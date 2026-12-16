@@ -1341,10 +1341,12 @@ fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
 }
 
 /// cargo and rustup look for configuration in every directory above the
-/// workspace. Those reads are recorded relative to it, so a project elsewhere
-/// with packages of the same names never has them in its key.
+/// workspace. Every script's key holds those lookups, relative to the
+/// workspace, without learning them: learned, they would name how deep one
+/// checkout sits, and a project elsewhere with packages of the same names
+/// would have them in its key.
 #[cargo_test]
-fn reads_above_the_workspace_are_recorded_relative_to_it() {
+fn reads_above_the_workspace_are_keyed_without_learning() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -1368,10 +1370,15 @@ fn reads_above_the_workspace_are_recorded_relative_to_it() {
     };
     let one = looks_up("one/ws");
     buck(&one, "build")
-        .with_stderr_contains("[..]Learned build script of `up` reads `../.cargo/config.toml`[..]")
+        .with_stderr_does_not_contain("[..]Learned[..]")
         .run();
-    let lock = std::fs::read_to_string(one.root().join("Bargo.lock")).unwrap();
-    assert!(lock.contains("\"../.cargo/config.toml\""), "{lock}");
+    one.process(one.bin("up")).with_stdout_data("false\n").run();
+    // Keyed on it, though never learned: its script runs again.
+    let config = one.root().join("../.cargo/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "# nothing\n").unwrap();
+    buck(&one, "build").run();
+    one.process(one.bin("up")).with_stdout_data("true\n").run();
 
     let two = looks_up("two/ws");
     buck(&two, "build -v")
@@ -2703,11 +2710,8 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     git(&a.root(), &["add", "."]);
     git(&a.root(), &["commit", "-q", "-m", "first"]);
     buck(&a, "build").run();
-    // What the build learned about the workspace, committed as a project would.
-    git(&a.root(), &["add", "Bargo.lock"]);
-    git(&a.root(), &["commit", "-q", "-m", "learned"]);
-    buck(&a, "build").run();
 
+    // What `a` learned reaches the clone through this machine's record.
     let b = paths::root().join("b");
     git(&paths::root(), &["clone", "-q", "a", "b"]);
     let b = Project::from_template(&b);
