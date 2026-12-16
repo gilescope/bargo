@@ -160,7 +160,8 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    Before, the metadata action ran its own with `-Zno-codegen`.
 /// 9. An executable's `.dSYM` is made by the wrapper, with `dsymutil`'s
 ///    parallel linker. Before, rustc made it (`packed`).
-const EPOCH: u32 = 9;
+/// 10. rustc's dep-info names the checkout by placeholder. Before, by path.
+const EPOCH: u32 = 10;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.

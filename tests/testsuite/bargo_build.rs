@@ -307,6 +307,27 @@ fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
     );
 }
 
+/// rustc's dep-info names its outputs and sources by absolute path. Kept as
+/// written, a crate compiled again in another checkout (after a cache miss)
+/// differs from the cached one, and so does every dependent's key.
+#[cargo_test]
+fn dep_info_kept_does_not_name_the_checkout() {
+    require_buck!();
+    let p = workspace("depinfo", "42").build();
+    buck(&p, "build").run();
+
+    let root = p.root();
+    let root = root.to_str().unwrap();
+    let named: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo/buck-out/v2/art"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "d"))
+        .filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(root)))
+        .map(|e| e.path().display().to_string())
+        .collect();
+    assert!(named.is_empty(), "dep-info naming {root}: {named:#?}");
+}
+
 /// The object files rustc leaves beside a library on macOS hold nothing
 /// its rlib does not: binaries name the rlib's members, and an executable
 /// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
