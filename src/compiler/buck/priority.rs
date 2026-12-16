@@ -81,24 +81,50 @@ pub(super) fn priorities(graph: &Value, costs: &BTreeMap<String, u64>) -> BTreeM
     names.iter().map(|n| (*n).to_owned()).zip(longest).collect()
 }
 
-/// A unit's name, its crate's root file and its package's directory.
-pub(super) type Root = (String, PathBuf, PathBuf);
+/// A unit's name, its crate's root file, its package's directory and the key
+/// of its time in [`super::durations`].
+pub(super) type Root = (String, PathBuf, PathBuf, String);
 
-/// What each unit costs to build, estimated by the size of its crate's
-/// source: closer than cargo's one cost for all, and known before the first
-/// build.
-pub(super) fn costs(roots: &[Root]) -> BTreeMap<String, u64> {
+/// What each unit costs to build, in milliseconds: its time on this machine
+/// (`times`, in seconds, by key), or else its crate's source size at the
+/// rate the timed units show; in bytes when none was timed. Either is
+/// closer than cargo's one cost for all.
+pub(super) fn costs(roots: &[Root], times: &BTreeMap<String, f64>) -> BTreeMap<String, u64> {
     let start = std::time::Instant::now();
     let mut sizes = BTreeMap::new();
-    let mut costs = BTreeMap::new();
-    for (name, root, package) in roots {
-        let size = *sizes
-            .entry(root)
-            .or_insert_with(|| source_size(root, package));
-        costs.insert(name.clone(), size);
-    }
+    let sized: Vec<(&Root, u64)> = roots
+        .iter()
+        .map(|root| {
+            let (_, path, package, _) = root;
+            let size = *sizes
+                .entry(path)
+                .or_insert_with(|| source_size(path, package));
+            (root, size)
+        })
+        .collect();
     let took = start.elapsed();
-    tracing::debug!("costs of {} crate roots estimated in {took:?}", sizes.len());
+    tracing::debug!("sizes of {} crate roots read in {took:?}", sizes.len());
+    // Seconds a byte, from the units both timed and sized, so that the rest
+    // are estimated in the same unit as the timed.
+    let (secs, bytes) = sized
+        .iter()
+        .filter_map(|((_, _, _, key), size)| Some((*times.get(key)?, *size)))
+        .filter(|(_, size)| *size > 0)
+        .fold((0.0, 0), |(secs, bytes), (s, b)| (secs + s, bytes + b));
+    let rate = (bytes > 0).then(|| secs / bytes as f64);
+    let ms = |secs: f64| (secs * 1000.0).round() as u64;
+    let mut costs = BTreeMap::new();
+    for ((name, _, _, key), size) in sized {
+        let cost = match (times.get(key), rate) {
+            (Some(secs), _) => ms(*secs),
+            (None, Some(rate)) => ms(size as f64 * rate),
+            (None, None) => size,
+        };
+        costs.insert(name.clone(), cost);
+        if let Some(secs) = times.get(&format!("{key}{}", super::durations::META_KEY)) {
+            costs.insert(format!("{name}{META}"), ms(*secs));
+        }
+    }
     costs
 }
 
@@ -364,6 +390,37 @@ mod tests {
         let got = priorities(&graph, &BTreeMap::new());
         let want = BTreeMap::from([("base".to_owned(), 2), ("top".to_owned(), 1)]);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_recorded_time_replaces_the_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().to_owned();
+        let crate_of = |name: &str, len: usize| {
+            let root = package.join(name).join("lib.rs");
+            std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+            std::fs::write(&root, vec![b' '; len]).unwrap();
+            let key = format!("k{name}");
+            (name.to_owned(), root, package.clone(), key)
+        };
+        let roots = [crate_of("a", 100), crate_of("b", 100), crate_of("c", 50)];
+        // Seconds by key: `a` and its metadata twin were timed.
+        let times = BTreeMap::from([
+            ("ka".to_owned(), 2.0),
+            (format!("ka{}", super::super::durations::META_KEY), 0.5),
+        ]);
+        let got = costs(&roots, &times);
+        // In milliseconds; the others at `a`'s rate, 20 ms a byte.
+        let want = BTreeMap::from([
+            ("a".to_owned(), 2000),
+            ("a-meta".to_owned(), 500),
+            ("b".to_owned(), 2000),
+            ("c".to_owned(), 1000),
+        ]);
+        assert_eq!(got, want);
+        // Nothing timed: bytes, as before.
+        let bytes = costs(&roots, &BTreeMap::new());
+        assert_eq!(bytes["c"], 50);
     }
 
     #[test]

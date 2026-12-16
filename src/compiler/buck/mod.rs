@@ -30,6 +30,7 @@
 pub mod action;
 mod apply;
 mod doc;
+mod durations;
 #[cfg(unix)]
 mod handoff;
 mod lockfile;
@@ -419,9 +420,7 @@ fn build(
     loop {
         let graph = export(runner, &units, &all, &overridden, &lock, &docs)?;
         write_project(runner, project, cache.as_ref(), &graph)?;
-        if let Some(recorder) = &recorder {
-            recorder.ready()?;
-        }
+        recorder.ready()?;
         let failed = project.join(action::FAILED);
         if failed.exists() {
             paths::remove_dir_all(&failed)?;
@@ -554,9 +553,7 @@ fn build(
             writeln!(gctx.shell().out(), "{msg}")?;
         }
     }
-    if let Some(recorder) = recorder {
-        recorder.finish(runner, &units)?;
-    }
+    recorder.finish(runner, &units)?;
     print_fixes(runner, fixed)?;
     Ok(reported.unused)
 }
@@ -657,7 +654,13 @@ fn learn_reads(
 fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
     let root = |(name, unit): (&String, &&Unit)| {
         let path = unit.target.src_path().path()?;
-        Some((name.clone(), path.to_owned(), unit.pkg.root().to_owned()))
+        let key = durations::key(unit);
+        Some((
+            name.clone(),
+            path.to_owned(),
+            unit.pkg.root().to_owned(),
+            key,
+        ))
     };
     units.iter().filter_map(root).collect()
 }
@@ -696,7 +699,11 @@ fn run_buck2(
             // Found on the broker's thread, while buck2 starts: some 0.4 s
             // of reading directories for midnight-node's 1427 crates.
             let (graph, roots) = (graph.clone(), roots(units));
-            let priorities = move || priority::priorities(&graph, &priority::costs(&roots));
+            let record = gctx.cargo_home().as_path_unlocked().join(durations::FILE);
+            let priorities = move || {
+                let costs = priority::costs(&roots, &durations::read(&record));
+                priority::priorities(&graph, &costs)
+            };
             Some(priority::Broker::start(root, &jobserver.path, priorities)?)
         }
         None => None,

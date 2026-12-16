@@ -140,6 +140,30 @@ fn builds_workspace_and_runs() {
 }
 
 #[cargo_test]
+fn build_records_how_long_each_unit_took() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+
+    // No shared cache: from it nothing would run, so nothing be timed.
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+
+    let record = paths::home().join(".cargo/bargo-durations.toml");
+    let text = std::fs::read_to_string(&record).expect("a record of build times");
+    for key in ["util util lib Build dev", "app app bin Build dev"] {
+        assert!(
+            text.contains(&format!("[unit.\"{key}\"]")),
+            "no `{key}` in:\n{text}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&record).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the record is readable by others");
+    }
+}
+
+#[cargo_test]
 fn second_checkout_hits_cache() {
     require_buck!();
     // The same sources in two directories: the second must compile nothing.
