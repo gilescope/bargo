@@ -1585,6 +1585,32 @@ fn build_script_read_outside_the_workspace_is_learned() {
     );
 }
 
+/// A path above the workspace is this machine's, not the workspace's: it
+/// is learned as the path it is, not as `../` from the workspace, which
+/// would name another file in a checkout elsewhere.
+#[cargo_test]
+fn build_script_read_above_the_workspace_is_learned_as_this_machine_s() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    std::fs::write(paths::root().join("above.txt"), "above\n").unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../above.txt")).unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("above", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    let above = paths::root().join("above.txt").canonicalize().unwrap();
+    assert!(learned.contains(&format!("{above:?}")), "{learned}");
+    assert!(!learned.contains("\"../above.txt\""), "{learned}");
+}
+
 #[cargo_test]
 fn build_script_reads_of_downloaded_sources_are_not_learned() {
     if let Some(reason) = seal_skip_reason() {
