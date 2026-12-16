@@ -24,13 +24,14 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation,
-    InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenDefaultDacl, TokenGroups,
-    TokenIntegrityLevel, WRITE_RESTRICTED,
+    DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid, FreeSid, GetAce, GetAclInformation,
+    GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenDefaultDacl, TokenGroups, TokenImpersonation,
+    TokenIntegrityLevel, TokenSessionId, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
@@ -46,8 +47,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, MUTEX_ALL_ACCESS,
     MUTEX_MODIFY_STATE, OpenMutexW, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::{command_line, env_block};
@@ -139,6 +140,12 @@ pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
 /// its logon session, which files' ACLs seldom name and Low cannot write.
 /// It reads as the user does, and reaches the network.
 fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
+    token_with(restriction, true, true)
+}
+
+/// [`token`], write-restricted only if `restrict` and Low only if `low`:
+/// the probe compares them.
+fn token_with(restriction: &Restriction, restrict: bool, low: bool) -> CargoResult<OwnedHandle> {
     let failed = "failed to make a restricted token for an action";
     let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     let mut own: HANDLE = std::ptr::null_mut();
@@ -161,6 +168,8 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
             Attributes: 0,
         })
         .collect();
+    let sids = if restrict { sids } else { Vec::new() };
+    let flags = if restrict { WRITE_RESTRICTED } else { 0 };
     let count = u32::try_from(sids.len())?;
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `own` is open with TOKEN_DUPLICATE; no SIDs disabled nor
@@ -169,7 +178,7 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     let made = unsafe {
         CreateRestrictedToken(
             own.as_raw_handle(),
-            WRITE_RESTRICTED,
+            flags,
             0,
             std::ptr::null(),
             0,
@@ -187,6 +196,9 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     }
     // SAFETY: a new handle, owned from here on.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    if !low {
+        return Ok(token);
+    }
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
             Sid: LOW.as_ptr().cast_mut().cast(),
@@ -210,7 +222,9 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
             .context("SetTokenInformation refused the Low level")
             .context(failed);
     }
-    own_objects(&token, restriction).context(failed)?;
+    if restrict {
+        own_objects(&token, restriction).context(failed)?;
+    }
     Ok(token)
 }
 
@@ -907,14 +921,20 @@ pub(in crate::compiler::buck) const PROBE: &str = "__bargo-probe";
 /// objects its token may make and open, printed one per line. What Windows
 /// refuses there is otherwise known only from the tool's own message.
 pub(in crate::compiler::buck) fn probe() -> CargoResult<i32> {
+    std::io::Write::write_all(&mut std::io::stderr(), probe_lines().as_bytes())?;
+    Ok(0)
+}
+
+/// What this thread's token may make and open, one line each.
+fn probe_lines() -> String {
     let mut lines = String::new();
     let mut try_handle = |what: &str, handle: HANDLE| {
         // SAFETY: reads this thread's last error, nothing more.
         let code = unsafe { GetLastError() };
         if handle.is_null() {
-            lines.push_str(&format!("{what}: refused, error {code}\n"));
+            lines.push_str(&format!("  {what}: refused, error {code}\n"));
         } else {
-            lines.push_str(&format!("{what}: ok (last error {code})\n"));
+            lines.push_str(&format!("  {what}: ok (last error {code})\n"));
             // SAFETY: a new handle of ours, closed once.
             unsafe { CloseHandle(handle) };
         }
@@ -945,31 +965,70 @@ pub(in crate::compiler::buck) fn probe() -> CargoResult<i32> {
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_w.as_ptr()) };
         try_handle(&format!("create mutex {name}"), handle);
     }
-    std::io::Write::write_all(&mut std::io::stderr(), lines.as_bytes())?;
-    Ok(0)
+    lines
 }
 
-/// What [`probe`] prints, run under `restriction` as an action is, for a
-/// failed action's stderr.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the wrapper runs without a `GlobalContext`; the probe gets its environment"
-)]
+/// What [`probe`] finds under each of the tokens an action could run with,
+/// tried on a thread impersonating it, for a failed action's stderr: a
+/// confined program that loads `user32.dll`, as bargo does, cannot even
+/// start (`0xc0000142`).
 pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<u8> {
-    let report = std::env::current_exe()
-        .map_err(anyhow::Error::from)
-        .and_then(|exe| {
-            let mut cmd = Command::new(exe);
-            cmd.arg(PROBE).envs(std::env::vars_os());
-            output(restriction, &cmd)
-        });
-    match report {
-        Ok(out) => [
-            format!("\nbargo's probe of the action's token ({}):\n", out.status).as_bytes(),
-            &out.stdout,
-            &out.stderr,
-        ]
-        .concat(),
-        Err(err) => format!("\nbargo's probe of the action's token failed: {err:#}\n").into_bytes(),
+    let mut report = String::from("\nbargo's probe of the action's token:\n");
+    let session = (|| -> CargoResult<u32> {
+        let mut own: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: a new handle, owned from here on.
+        let own = unsafe { OwnedHandle::from_raw_handle(own) };
+        let info = token_info(&own, TokenSessionId)?;
+        Ok(u32::try_from(info[0] & 0xffff_ffff)?)
+    })();
+    report.push_str(&format!("session: {session:?}\n"));
+    for (name, restrict, low) in [
+        ("Low, write-restricted", true, true),
+        ("write-restricted", true, false),
+        ("Low", false, true),
+    ] {
+        report.push_str(&format!("as {name}:\n"));
+        let lines = token_with(restriction, restrict, low).and_then(|token| impersonating(&token));
+        match lines {
+            Ok(lines) => report.push_str(&lines),
+            Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
+        }
     }
+    report.into_bytes()
+}
+
+/// [`probe`]'s lines, from a new thread impersonating `token`.
+fn impersonating(token: &OwnedHandle) -> CargoResult<String> {
+    let mut copy: HANDLE = std::ptr::null_mut();
+    // SAFETY: `token` is a primary token of ours; `copy` receives a new
+    // impersonation token.
+    let made = unsafe {
+        DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_IMPERSONATE | TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut copy,
+        )
+    };
+    if made == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: a new handle, owned from here on.
+    let copy = unsafe { OwnedHandle::from_raw_handle(copy) };
+    std::thread::spawn(move || -> CargoResult<String> {
+        // SAFETY: sets only this new thread's token, to a live impersonation
+        // token; the thread ends after the probe, taking it with it.
+        if unsafe { SetThreadToken(std::ptr::null(), copy.as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(probe_lines())
+    })
+    .join()
+    .map_err(|_| anyhow::format_err!("the probe panicked"))?
 }
