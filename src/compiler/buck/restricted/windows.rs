@@ -31,9 +31,9 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SecurityImpersonation, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenRestrictedSids,
-    TokenSessionId, WRITE_RESTRICTED,
+    TokenSessionId, TokenUser, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
@@ -661,11 +661,53 @@ pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
     Ok(())
 }
 
+/// This process's user's SID, as a string.
+fn user_sid() -> CargoResult<String> {
+    let mut own: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to read bargo's token");
+    }
+    // SAFETY: a new handle, owned from here on.
+    let own = unsafe { OwnedHandle::from_raw_handle(own) };
+    let info = token_info(&own, TokenUser)?;
+    // SAFETY: filled by `token_info` with a `TOKEN_USER` whose SID lies in
+    // `info`, read while it lives.
+    let sid = unsafe { (*info.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    sid_string(sid).context("failed to name bargo's user")
+}
+
+/// `sid` as a string (`S-1-5-...`).
+fn sid_string(sid: PSID) -> Option<String> {
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is a valid SID; `text` receives a string from
+    // `LocalAlloc`, freed by `Local`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    let _text = Local(text);
+    Some(wide_string(text))
+}
+
 /// A named object `create` makes, with `attributes` that let actions use it:
 /// the owner, the user, and `RESTRICTED`, which an action's token is
 /// restricted to, may do all; labelled Low, so a Low token may write it.
 fn shared(create: impl FnOnce(*const SECURITY_ATTRIBUTES) -> HANDLE) -> CargoResult<OwnedHandle> {
-    let sddl = wide(OsStr::new("D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)"));
+    // The user by name, not `OWNER RIGHTS` (OW): with that, a write-restricted
+    // token was refused even SYNCHRONIZE on such an object.
+    let user = user_sid()?;
+    shared_as(
+        &format!("D:(A;;GA;;;{user})(A;;GA;;;RC)S:(ML;;NW;;;LW)"),
+        create,
+    )
+}
+
+/// [`shared`] with the descriptor `sddl`.
+fn shared_as(
+    sddl: &str,
+    create: impl FnOnce(*const SECURITY_ATTRIBUTES) -> HANDLE,
+) -> CargoResult<OwnedHandle> {
+    let sddl = wide(OsStr::new(sddl));
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory from
     // `LocalAlloc`, freed by `Local` below; the size is not asked for.
@@ -1019,18 +1061,52 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
             report.push_str(&format!("action token {name}: {sids:?}\n"));
         }
     }
+    // Mutexes with each descriptor, held while every token tries them.
+    let user = user_sid().unwrap_or_default();
+    let mut held = Vec::new();
+    let mut tried = Vec::new();
+    for (key, sddl) in [
+        ("OW", "D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)".to_owned()),
+        (
+            "user",
+            format!("D:(A;;GA;;;{user})(A;;GA;;;RC)S:(ML;;NW;;;LW)"),
+        ),
+        (
+            "everyone",
+            "D:(A;;GA;;;WD)(A;;GA;;;RC)S:(ML;;NW;;;LW)".to_owned(),
+        ),
+        ("unlabelled", format!("D:(A;;GA;;;{user})(A;;GA;;;RC)")),
+        ("null DACL", "D:NO_ACCESS_CONTROLS:(ML;;NW;;;LW)".to_owned()),
+    ] {
+        let name = format!("bargo-sd-{}-{}", key.replace(' ', "-"), std::process::id());
+        let wide_name = wide(OsStr::new(&name));
+        // SAFETY: `attributes` and its descriptor outlive the call; the name
+        // is NUL-terminated.
+        let made = shared_as(&sddl, |attributes| unsafe {
+            CreateMutexW(attributes, 0, wide_name.as_ptr())
+        });
+        match made {
+            Ok(handle) => {
+                held.push(handle);
+                tried.push((key, name));
+            }
+            Err(err) => report.push_str(&format!("could not make the {key} mutex: {err:#}\n")),
+        }
+    }
     for (name, restrict, low) in [
         ("Low, write-restricted", true, true),
         ("write-restricted", true, false),
         ("Low", false, true),
     ] {
         report.push_str(&format!("as {name}:\n"));
-        let lines = token_with(restriction, restrict, low).and_then(|token| impersonating(&token));
+        let lines =
+            token_with(restriction, restrict, low).and_then(|token| impersonating(&token, &tried));
         match lines {
             Ok(lines) => report.push_str(&lines),
             Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
         }
     }
+    drop(held);
     report.into_bytes()
 }
 
@@ -1113,20 +1189,18 @@ fn sid_strings(info: &[u64]) -> Vec<String> {
     entries
         .into_iter()
         .map(|entry| {
-            let mut text: *mut u16 = std::ptr::null_mut();
-            // SAFETY: `entry.Sid` is a valid SID; `text` receives a string
-            // from `LocalAlloc`, freed by `Local`.
-            if unsafe { ConvertSidToStringSidW(entry.Sid, &mut text) } == 0 {
-                return "?".to_owned();
-            }
-            let _text = Local(text);
-            format!("{}:{:#x}", wide_string(text), entry.Attributes)
+            let sid = sid_string(entry.Sid).unwrap_or_else(|| "?".to_owned());
+            format!("{sid}:{:#x}", entry.Attributes)
         })
         .collect()
 }
 
 /// [`probe`]'s lines, from a new thread impersonating `token`.
-fn impersonating(token: &OwnedHandle) -> CargoResult<String> {
+fn impersonating(token: &OwnedHandle, tried: &[(&str, String)]) -> CargoResult<String> {
+    let tried: Vec<(String, String)> = tried
+        .iter()
+        .map(|(key, name)| ((*key).to_owned(), name.clone()))
+        .collect();
     let mut copy: HANDLE = std::ptr::null_mut();
     // SAFETY: `token` is a primary token of ours; `copy` receives a new
     // impersonation token.
@@ -1151,7 +1225,21 @@ fn impersonating(token: &OwnedHandle) -> CargoResult<String> {
         if unsafe { SetThreadToken(std::ptr::null(), copy.as_raw_handle()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(probe_lines())
+        let mut lines = probe_lines();
+        for (key, name) in tried {
+            let name = wide(OsStr::new(&name));
+            // SAFETY: `name` is NUL-terminated.
+            let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+            let opened = if handle.is_null() {
+                format!("refused, {}", std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a new handle of ours, closed once.
+                unsafe { CloseHandle(handle) };
+                "ok".to_owned()
+            };
+            lines.push_str(&format!("  open the {key} mutex SYNCHRONIZE: {opened}\n"));
+        }
+        Ok(lines)
     })
     .join()
     .map_err(|_| anyhow::format_err!("the probe panicked"))?
