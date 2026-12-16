@@ -188,7 +188,7 @@ pub(super) const STATUS: &str = "status";
 pub(super) const STDOUT_LINE: &str = "$bargo_stdout";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
-fn now() -> f64 {
+pub(super) fn now() -> f64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0.0, |d| d.as_secs_f64())
 }
@@ -924,7 +924,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         None => false,
     };
     let timing = || {
-        let Some(unit) = unit else {
+        // A library's full action only collects what rustc made: the
+        // supervisor times rustc for it.
+        let collected = handoff.is_some() && !handoff_meta;
+        let Some(unit) = unit.filter(|_| !collected) else {
             return;
         };
         let line = format!("{unit}\t{started}\t{running}\t{}\n", now());

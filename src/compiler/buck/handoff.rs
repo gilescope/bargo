@@ -351,6 +351,7 @@ pub(super) fn supervise(args: impl Iterator<Item = OsString>) -> CargoResult<i32
     let program = next("a program")?;
     let rest: Vec<OsString> = args.collect();
 
+    let started = super::action::now();
     let (status, stdout, stderr) =
         run_rustc(&slot, &project, &program, &rest).unwrap_or_else(|e| {
             let program = program.to_string_lossy();
@@ -358,6 +359,18 @@ pub(super) fn supervise(args: impl Iterator<Item = OsString>) -> CargoResult<i32
             // As a process that exited 1.
             (1 << 8, Vec::new(), error.into_bytes())
         });
+    // For the library's full action, which only collects the result: all of
+    // rustc, from its start, as dependents that need its code wait for all.
+    if let Some(unit) = slot.file_name().and_then(|n| n.to_str()) {
+        let line = format!("{unit}\t{started}\t{started}\t{}\n", super::action::now());
+        let timings = std::fs::OpenOptions::new()
+            .append(true)
+            .open(project.join(super::action::TIMINGS));
+        // Gone with the build; a lost line only thins the record.
+        if let Ok(mut timings) = timings {
+            let _ = timings.write_all(line.as_bytes());
+        }
+    }
     let _ = paths::write(slot.join(STDOUT), &stdout);
     let _ = paths::write(slot.join(STDERR), &stderr);
     // Last: what the actions wait for.
@@ -454,6 +467,38 @@ mod tests {
         paths::create_dir_all(&handoff.slot).unwrap();
         let lock = File::create(handoff.slot.join(LOCK)).unwrap();
         (dir, handoff, lock)
+    }
+
+    #[test]
+    fn supervisor_times_the_whole_compile_for_the_full_unit() {
+        let (dir, handoff, _lock) = slot(false);
+        let project = dir.path();
+        // Held, as by the build: else the supervisor ends rustc at once.
+        paths::create_dir_all(project.join("buck-out")).unwrap();
+        let build = File::create(project.join(BUILD_LOCK)).unwrap();
+        flock::lock_exclusive(&build).unwrap();
+        let timings = project.join(super::super::action::TIMINGS);
+        std::fs::write(&timings, "").unwrap();
+        let args = [
+            handoff.slot.as_os_str(),
+            project.as_os_str(),
+            "-".as_ref(),
+            "--".as_ref(),
+            "sh".as_ref(),
+            "-c".as_ref(),
+            "sleep 0.3".as_ref(),
+        ];
+        supervise(args.into_iter().map(OsString::from)).unwrap();
+        let text = std::fs::read_to_string(&timings).unwrap();
+        let fields: Vec<&str> = text.trim_end().split('\t').collect();
+        let [unit, started, running, ended] = fields[..] else {
+            panic!("no timing line for the unit in {text:?}");
+        };
+        assert_eq!(unit, "lib");
+        let secs = |f: &str| f.parse::<f64>().unwrap();
+        // Its dependents wait for all of rustc, not only its code generation.
+        assert_eq!(started, running);
+        assert!(secs(ended) - secs(running) >= 0.3, "{text:?}");
     }
 
     #[test]
