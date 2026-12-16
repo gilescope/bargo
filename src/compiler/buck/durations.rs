@@ -63,6 +63,7 @@ fn merge(record: &mut BTreeMap<String, Entry>, new: BTreeMap<String, f64>, now: 
 
 /// Each key's time, in seconds, from the record at `path`: none if it is
 /// missing or unreadable, as the next build writes it again.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn read(path: &Path) -> BTreeMap<String, f64> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let record: Record = toml::from_str(&text).unwrap_or_default();

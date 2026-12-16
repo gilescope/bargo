@@ -202,6 +202,7 @@ struct Token {
 impl Token {
     /// Waits for a token, if the build has a jobserver: until no waiting
     /// unit outranks `unit` (see [`super::priority`]).
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn take(project: &Path, unit: Option<&str>) -> CargoResult<Option<Token>> {
         let path = project.join(JOBSERVER);
         if !cfg!(unix) || !path.exists() {
@@ -760,7 +761,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given.extend(tmp);
         // A listed repository stands for its commit: what is under it, git's
         // to read as it likes, is covered.
-        let git = format!("{root}/{}", super::lockfile::GIT_DIR);
+        let git = format!("{root}/{}", super::learned::GIT_DIR);
         if reads.contains(&git) {
             given.push(git);
         }
@@ -1642,7 +1643,22 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
                 .with_context(|| format!("failed to link `{}`", here.display()))?;
         }
     }
-    if let Err(error) = std::fs::rename(&making, &view) {
+    let mut renamed = std::fs::rename(&making, &view);
+    // Windows refuses a rename while something, a virus scanner or the
+    // indexer, has a file in the directory open; a moment later it allows it.
+    for _ in 0..20 {
+        match &renamed {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if view.is_dir() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                renamed = std::fs::rename(&making, &view);
+            }
+            _ => break,
+        }
+    }
+    if let Err(error) = renamed {
         // The other action of the pair made it first: the same, from the same.
         paths::remove_dir_all(&making)?;
         if !view.is_dir() {
