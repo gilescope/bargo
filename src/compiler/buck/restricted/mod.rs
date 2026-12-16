@@ -17,7 +17,9 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::{DEVICES, grant, grant_device, label_low, output, restriction, temp_dir};
+pub(super) use windows::{
+    DEVICES, Jobs, grant, grant_device, label_low, output, restriction, temp_dir,
+};
 
 /// The command line Windows programs split back into `program` and `args`,
 /// quoted as `std::process::Command` quotes it: the program always, an

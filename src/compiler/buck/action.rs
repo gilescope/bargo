@@ -912,13 +912,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let unit = unit.map(String::as_str);
     let token = Token::take(Path::new(project), unit)?;
     let running = now();
-    // A container cannot open the job queue's semaphore, a named object
-    // outside it: rustc would warn and run without it.
-    let token_shared = !(cfg!(windows) && confined);
-    if let Some(token) = token.as_ref().filter(|_| token_shared) {
-        // Not in the action's command: set as the action runs.
+    // Not in the action's command: set as the action runs.
+    let makeflags = token.as_ref().map(Token::makeflags).transpose()?;
+    // Windows builds have no jobserver (see `Jobserver::new`), and a confined
+    // action may not make the one rustc would make itself.
+    #[cfg(windows)]
+    let (makeflags, _jobs) = if confined {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let jobs = restricted::Jobs::new(u32::try_from(cpus - 1)?)?;
+        (Some(jobs.makeflags()), Some(jobs))
+    } else {
+        (makeflags, None)
+    };
+    if let Some(makeflags) = makeflags {
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
-        env.push(("CARGO_MAKEFLAGS".to_owned(), token.makeflags()?));
+        env.push(("CARGO_MAKEFLAGS".to_owned(), makeflags));
     }
     if script {
         // A script that runs `$CARGO` builds on the job queue: as a buck2

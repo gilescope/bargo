@@ -16,18 +16,20 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
-    SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
+    SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
     DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, InitializeAcl,
     LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WRITE_RESTRICTED,
+    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
@@ -37,7 +39,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateSemaphoreW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetCurrentThreadId, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -539,6 +541,69 @@ pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
         return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
     }
     Ok(())
+}
+
+/// A jobserver for one action: a named semaphore its Low, write-restricted
+/// token may use. Without one rustc makes its own, which such a token may
+/// not create (`failed to create jobserver: Access is denied`). Lives as
+/// long as this value.
+pub(in crate::compiler::buck) struct Jobs {
+    _semaphore: OwnedHandle,
+    name: String,
+}
+
+impl Jobs {
+    /// `tokens` jobs beyond the one each process holds implicitly.
+    pub(in crate::compiler::buck) fn new(tokens: u32) -> CargoResult<Jobs> {
+        static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("bargo-jobs-{}-{made}", std::process::id());
+        // The owner, the user, and `RESTRICTED`, which the action's token is
+        // restricted to, may do all; labelled Low, so a Low token may write.
+        let sddl = wide(OsStr::new("D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)"));
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `descriptor` receives memory from
+        // `LocalAlloc`, freed by `Local` below; the size is not asked for.
+        let parsed = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if parsed == 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(err).context("failed to describe a jobserver for an action");
+        }
+        let _descriptor = Local(descriptor);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())?,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let tokens = i32::try_from(tokens)?;
+        let wide_name = wide(OsStr::new(&name));
+        // SAFETY: `attributes` and the descriptor it names outlive the call;
+        // `wide_name` is NUL-terminated; a null result is an error.
+        let semaphore =
+            unsafe { CreateSemaphoreW(&attributes, tokens, tokens, wide_name.as_ptr()) };
+        if semaphore.is_null() {
+            let err = std::io::Error::last_os_error();
+            return Err(err).context("failed to make a jobserver for an action");
+        }
+        // SAFETY: a new handle, owned from here on.
+        let semaphore = unsafe { OwnedHandle::from_raw_handle(semaphore) };
+        Ok(Jobs {
+            _semaphore: semaphore,
+            name,
+        })
+    }
+
+    /// `CARGO_MAKEFLAGS` naming it, as cargo's does on Windows.
+    pub(in crate::compiler::buck) fn makeflags(&self) -> String {
+        format!("-j --jobserver-fds={0} --jobserver-auth={0}", self.name)
+    }
 }
 
 /// A handle `std` made, inherited by the program: only the three given it,
