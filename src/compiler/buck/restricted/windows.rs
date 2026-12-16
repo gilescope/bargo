@@ -18,8 +18,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
     GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -487,36 +487,44 @@ fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
     let desktop: HANDLE = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
     let desktop_use = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE;
     for (handle, mask) in [(station, WINDOW_STATION_USE), (desktop, desktop_use)] {
-        if handle.is_null() {
-            continue;
+        if !handle.is_null() {
+            let mask = mask | READ_CONTROL;
+            open_to(handle, SE_WINDOW_OBJECT, restriction, mask)
+                .context("failed to let bargo's actions use the desktop")?;
         }
-        let failed = || "failed to let bargo's actions use the desktop";
-        // SAFETY: `handle` is a live window object; only the DACL is asked
-        // for.
-        let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_WINDOW_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null_mut(),
-                descriptor,
-            )
-        })
-        .with_context(failed)?;
-        let mask = mask | READ_CONTROL;
-        let Some(acl) = merged(dacl, restriction, mask, NO_INHERITANCE).with_context(failed)?
-        else {
-            continue;
-        };
-        // SAFETY: `handle` is a live window object and `acl` a valid ACL;
+    }
+    Ok(())
+}
+
+/// Lets `restriction` do `mask` to the object `handle` (of `kind`), and
+/// labels it Low, so that a Low token may write it.
+fn open_to(
+    handle: HANDLE,
+    kind: SE_OBJECT_TYPE,
+    restriction: &Restriction,
+    mask: u32,
+) -> std::io::Result<()> {
+    // SAFETY: `handle` is a live object of `kind`; only the DACL is asked
+    // for.
+    let (dacl, _descriptor) = dacl(|dacl, descriptor| unsafe {
+        GetSecurityInfo(
+            handle,
+            kind,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+            descriptor,
+        )
+    })?;
+    if let Some(acl) = merged(dacl, restriction, mask, NO_INHERITANCE)? {
+        // SAFETY: `handle` is a live object of `kind` and `acl` a valid ACL;
         // only the DACL is set.
         let set = unsafe {
             SetSecurityInfo(
                 handle,
-                SE_WINDOW_OBJECT,
+                kind,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -525,33 +533,27 @@ fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
             )
         };
         if set != 0 {
-            return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
+            return Err(std::io::Error::from_raw_os_error(set.cast_signed()));
         }
     }
-    for handle in [station, desktop] {
-        if handle.is_null() {
-            continue;
-        }
-        let failed = || "failed to let bargo's Low actions use the desktop";
-        let mut buffer = low_label(NO_INHERITANCE).with_context(failed)?;
-        // SAFETY: `handle` is a live window object, opened with all access,
-        // and `buffer` a valid ACL; only the label is set.
-        let set = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_WINDOW_OBJECT,
-                LABEL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                buffer.as_mut_ptr().cast(),
-            )
-        };
-        if set != 0 {
-            return Err(std::io::Error::from_raw_os_error(set.cast_signed())).with_context(failed);
-        }
+    let mut buffer = low_label(NO_INHERITANCE).map_err(std::io::Error::other)?;
+    // SAFETY: `handle` is a live object of `kind`, and `buffer` a valid ACL;
+    // only the label is set.
+    let set = unsafe {
+        SetSecurityInfo(
+            handle,
+            kind,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            buffer.as_mut_ptr().cast(),
+        )
+    };
+    match set {
+        0 => Ok(()),
+        err => Err(std::io::Error::from_raw_os_error(err.cast_signed())),
     }
-    Ok(())
 }
 
 /// Whether `acl` already has an entry of `ace_type` for `sid` with all of
@@ -690,17 +692,29 @@ fn shared(create: impl FnOnce(*const SECURITY_ATTRIBUTES) -> HANDLE) -> CargoRes
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// The mutex every rustc takes to print its errors whole, made for the
-/// build so that confined rustcs open it rather than make it: their token
-/// may not make a named object (`failed to create global mutex named
-/// rustc_errors`). Hold it until the build ends. One made by a rustc outside
-/// bargo's actions, still running, is kept as it is.
-pub(in crate::compiler::buck) fn rustc_errors() -> CargoResult<OwnedHandle> {
+/// The mutex every rustc takes to print its errors whole, made or opened
+/// for the build and opened to `restriction`, so that confined rustcs may
+/// take it: one made by any rustc outside bargo's actions names only the
+/// user and the system, and a write-restricted token may not even open it
+/// (`failed to create global mutex named rustc_errors`). Hold it until the
+/// build ends.
+pub(in crate::compiler::buck) fn rustc_errors(
+    restriction: &Restriction,
+) -> CargoResult<OwnedHandle> {
+    let failed = "failed to let bargo's actions take rustc's error mutex";
     let name = wide(OsStr::new("rustc_errors"));
     // SAFETY: `attributes` and the descriptor it names outlive the call;
     // `name` is NUL-terminated.
-    shared(|attributes| unsafe { CreateMutexW(attributes, 0, name.as_ptr()) })
-        .context("failed to make rustc's error mutex for bargo's actions")
+    let mutex = shared(|attributes| unsafe { CreateMutexW(attributes, 0, name.as_ptr()) })
+        .context(failed)?;
+    open_to(
+        mutex.as_raw_handle(),
+        SE_KERNEL_OBJECT,
+        restriction,
+        MUTEX_ALL_ACCESS,
+    )
+    .context(failed)?;
+    Ok(mutex)
 }
 
 /// A jobserver for one action: a named semaphore its Low, write-restricted
