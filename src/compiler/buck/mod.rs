@@ -437,7 +437,7 @@ fn build(
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
-        let outputs = match run_buck2(runner, project, &graph, &targets, full)? {
+        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full)? {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -652,12 +652,32 @@ fn learn_reads(
     Ok(())
 }
 
+/// What each unit costs to build, estimated by the size of its crate's
+/// source: closer than cargo's one cost for all, and known before the first
+/// build.
+#[cfg(unix)]
+fn costs(units: &BTreeMap<String, &Unit>) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    let mut costs = BTreeMap::new();
+    for (name, unit) in units {
+        let Some(root) = unit.target.src_path().path() else {
+            continue;
+        };
+        let size = *sizes
+            .entry(root)
+            .or_insert_with(|| priority::source_size(root, unit.pkg.root()));
+        costs.insert(name.clone(), size);
+    }
+    costs
+}
+
 /// Runs `buck2 build` for `targets` and returns each one's output directory,
 /// relative to buck2's project, `root`.
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
     graph: &Value,
+    units: &BTreeMap<String, &Unit>,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
 ) -> CargoResult<Round> {
@@ -682,14 +702,14 @@ fn run_buck2(
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
-            let priorities = priority::priorities(graph);
+            let priorities = priority::priorities(graph, &costs(units));
             Some(priority::Broker::start(root, &jobserver.path, priorities)?)
         }
         None => None,
     };
     // With a jobserver buck2 starts many more actions than there are jobs,
     // as a rule all it has ready, and those waiting for a token run in
-    // cargo's order, not buck2's (see `priority`). A waiting action is a
+    // bargo's order, not buck2's (see `priority`). A waiting action is a
     // sleeping process of about 3.5 MB, hence the cap. On midnight-node with
     // 16 jobs: 435 s with 16 slots, 422 s with 256, 405 s with 1024.
     let threads = if jobserver.is_some() {

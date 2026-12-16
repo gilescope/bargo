@@ -1,5 +1,5 @@
-//! Hands out jobserver tokens as cargo's job queue does: a unit that more
-//! units wait for, directly or not, runs first.
+//! Hands out jobserver tokens to the waiting unit that heads the longest
+//! chain of work still to do, each unit's cost estimated by its source.
 //!
 //! buck2 starts ready actions first come, first served, as many as it has
 //! slots. bargo gives it many more slots than there are jobs, so that every
@@ -22,6 +22,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use serde_json::Value;
 
+use super::META;
 use crate::CargoResult;
 
 /// Holds the path of the broker's socket. The socket itself lives in a
@@ -29,9 +30,11 @@ use crate::CargoResult;
 /// bytes long.
 pub(super) const BROKER: &str = "buck-out/bargo-broker";
 
-/// Each unit's priority, as cargo's: one for itself and one for each unit
-/// that depends on it, directly or not.
-pub(super) fn priorities(graph: &Value) -> BTreeMap<String, u32> {
+/// Each unit's priority: its cost and the costs of the longest chain of
+/// units after it. cargo's counts the units after it instead, all costing
+/// the same, so a short unit heading a long chain waits behind one that
+/// many short ones follow.
+pub(super) fn priorities(graph: &Value, costs: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let units = graph["units"]
         .as_array()
         .map(Vec::as_slice)
@@ -48,23 +51,67 @@ pub(super) fn priorities(graph: &Value) -> BTreeMap<String, u32> {
             dependents[*dep].push(i);
         }
     }
-    // Marked with the unit being counted, so never cleared.
-    let mut seen = vec![usize::MAX; names.len()];
-    let mut stack = Vec::new();
-    let mut out = BTreeMap::new();
-    for (i, name) in names.iter().enumerate() {
-        let mut count = 0;
-        stack.push(i);
-        while let Some(at) = stack.pop() {
-            if seen[at] != i {
-                seen[at] = i;
-                count += 1;
-                stack.extend(&dependents[at]);
+    // A library's metadata twin is compiled from the same source.
+    let cost = |name: &str| {
+        let own = costs.get(name);
+        let twin = || costs.get(name.strip_suffix(META)?);
+        own.or_else(twin).copied().unwrap_or(1).max(1)
+    };
+    // Depth first after each unit; `entered` keeps a cycle, which buck2
+    // would refuse anyway, from looping here.
+    let mut entered = vec![false; names.len()];
+    let mut longest: Vec<Option<u64>> = vec![None; names.len()];
+    for start in 0..names.len() {
+        let mut stack = vec![(start, false)];
+        while let Some((at, expanded)) = stack.pop() {
+            if longest[at].is_some() {
+                continue;
+            }
+            if expanded {
+                let after = dependents[at].iter().filter_map(|d| longest[*d]).max();
+                longest[at] = Some(cost(names[at]).saturating_add(after.unwrap_or(0)));
+            } else if !entered[at] {
+                entered[at] = true;
+                stack.push((at, true));
+                stack.extend(dependents[at].iter().map(|d| (*d, false)));
             }
         }
-        out.insert((*name).to_owned(), count);
     }
-    out
+    let longest = longest.into_iter().map(Option::unwrap_or_default);
+    names.iter().map(|n| (*n).to_owned()).zip(longest).collect()
+}
+
+/// What compiling the crate whose root is `root` costs, in bytes of Rust:
+/// those in the root's directory and below, but not another package's or a
+/// build's. A root in `package`'s own directory, as `build.rs` is, sits
+/// beside every other target's directory, so counts alone.
+pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
+    let Some(dir) = root.parent().filter(|dir| *dir != package) else {
+        return std::fs::metadata(root).map_or(0, |m| m.len());
+    };
+    let mut size = 0;
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // Not followed: a link may lead anywhere.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let other = path.join("Cargo.toml").exists();
+                if !other && entry.file_name() != "target" {
+                    dirs.push(path);
+                }
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
+                size += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    size
 }
 
 /// Gives the build's jobserver tokens out by priority, for as long as it lives.
@@ -79,13 +126,13 @@ pub(super) struct Broker {
 
 struct Shared {
     /// Waiters, highest priority first, then first come.
-    queue: Mutex<BTreeMap<(Reverse<u32>, u64), UnixStream>>,
+    queue: Mutex<BTreeMap<(Reverse<u64>, u64), UnixStream>>,
     waiter: Condvar,
     stop: AtomicBool,
 }
 
 impl Shared {
-    fn queue(&self) -> MutexGuard<'_, BTreeMap<(Reverse<u32>, u64), UnixStream>> {
+    fn queue(&self) -> MutexGuard<'_, BTreeMap<(Reverse<u64>, u64), UnixStream>> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -95,7 +142,7 @@ impl Broker {
     pub(super) fn start(
         project: &Path,
         pipe: &Path,
-        priorities: BTreeMap<String, u32>,
+        priorities: BTreeMap<String, u64>,
     ) -> CargoResult<Broker> {
         let dir = tempfile::Builder::new()
             .prefix("bargo")
@@ -155,7 +202,7 @@ impl Drop for Broker {
 }
 
 /// Queues each unit that asks for a token, by its priority.
-fn accept(listener: &UnixListener, shared: &Shared, priorities: &BTreeMap<String, u32>) {
+fn accept(listener: &UnixListener, shared: &Shared, priorities: &BTreeMap<String, u64>) {
     for (arrival, stream) in (0u64..).zip(listener.incoming()) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -232,21 +279,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_unit_more_wait_for_comes_first() {
+    fn the_longest_remaining_path_comes_first() {
+        // cargo's count puts `wide`, with three units after it, before
+        // `head`, with one; but the one after `head` is the longest.
         let graph = serde_json::json!({"units": [
-            {"name": "leaf", "deps": []},
-            {"name": "base", "deps": []},
-            {"name": "mid", "deps": ["base"]},
-            {"name": "top", "deps": ["mid", "base"]},
+            {"name": "wide", "deps": []},
+            {"name": "a", "deps": ["wide"]},
+            {"name": "b", "deps": ["wide"]},
+            {"name": "c", "deps": ["wide"]},
+            {"name": "head", "deps": []},
+            {"name": "long-meta", "deps": ["head"]},
+            {"name": "long", "deps": ["head"]},
+            {"name": "top", "deps": ["long-meta", "a"]},
         ]});
-        let got = priorities(&graph);
+        let costs = BTreeMap::from([
+            ("wide".to_owned(), 1),
+            ("a".to_owned(), 2),
+            ("b".to_owned(), 3),
+            ("c".to_owned(), 4),
+            ("head".to_owned(), 1),
+            ("long".to_owned(), 100),
+            ("top".to_owned(), 10),
+        ]);
+        let got = priorities(&graph, &costs);
         let want = BTreeMap::from([
-            ("base".to_owned(), 3),
-            ("leaf".to_owned(), 1),
-            ("mid".to_owned(), 2),
-            ("top".to_owned(), 1),
+            ("a".to_owned(), 12),
+            ("b".to_owned(), 3),
+            ("c".to_owned(), 4),
+            // Its twin's cost: the metadata comes from the same source.
+            ("head".to_owned(), 111),
+            ("long".to_owned(), 100),
+            ("long-meta".to_owned(), 110),
+            ("top".to_owned(), 10),
+            ("wide".to_owned(), 13),
         ]);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_unit_of_unknown_cost_costs_one() {
+        let graph = serde_json::json!({"units": [
+            {"name": "base", "deps": []},
+            {"name": "top", "deps": ["base"]},
+        ]});
+        let got = priorities(&graph, &BTreeMap::new());
+        let want = BTreeMap::from([("base".to_owned(), 2), ("top".to_owned(), 1)]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_crate_costs_the_rust_source_beside_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path();
+        let write = |path: &str, len: usize| {
+            let path = package.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![b' '; len]).unwrap();
+        };
+        write("Cargo.toml", 1000);
+        write("build.rs", 7);
+        write("src/lib.rs", 100);
+        write("src/m/x.rs", 50);
+        write("src/notes.md", 1000);
+        // Another package's, and build products: not this crate's.
+        write("src/nested/Cargo.toml", 10);
+        write("src/nested/src/lib.rs", 1000);
+        write("src/target/debug/build/out.rs", 1000);
+        let size = |root: &str| source_size(&package.join(root), package);
+        assert_eq!(size("src/lib.rs"), 150);
+        // A root in the package's directory, beside its other targets'
+        // directories: itself alone.
+        assert_eq!(size("build.rs"), 7);
+        assert_eq!(size("missing/main.rs"), 0);
     }
 
     #[test]
