@@ -18,7 +18,8 @@
 mod windows;
 #[cfg(windows)]
 pub(super) use windows::{
-    DEVICES, Jobs, grant, grant_device, label_low, output, restriction, rustc_errors, temp_dir,
+    DEVICES, Jobs, PROBE, grant, grant_device, label_low, output, probe, probe_report, restriction,
+    rustc_errors, temp_dir,
 };
 
 /// The command line Windows programs split back into `program` and `args`,

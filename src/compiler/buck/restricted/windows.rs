@@ -32,7 +32,8 @@ use windows_sys::Win32::Security::{
     TokenDefaultDacl, TokenIntegrityLevel, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
+    DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
@@ -42,9 +43,10 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateSemaphoreW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, MUTEX_ALL_ACCESS,
+    MUTEX_MODIFY_STATE, OpenMutexW, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 use super::{command_line, env_block};
@@ -861,4 +863,78 @@ fn start(
     unsafe { CloseHandle(process.hThread) };
     // SAFETY: a new process handle, owned from here on.
     Ok(unsafe { OwnedHandle::from_raw_handle(process.hProcess) })
+}
+
+/// The hidden subcommand [`probe`] answers to.
+pub(in crate::compiler::buck) const PROBE: &str = "__bargo-probe";
+
+/// A diagnostic, run confined after a confined action fails: which named
+/// objects its token may make and open, printed one per line. What Windows
+/// refuses there is otherwise known only from the tool's own message.
+pub(in crate::compiler::buck) fn probe() -> CargoResult<i32> {
+    let mut lines = String::new();
+    let mut try_handle = |what: &str, handle: HANDLE| {
+        // SAFETY: reads this thread's last error, nothing more.
+        let code = unsafe { GetLastError() };
+        if handle.is_null() {
+            lines.push_str(&format!("{what}: refused, error {code}\n"));
+        } else {
+            lines.push_str(&format!("{what}: ok (last error {code})\n"));
+            // SAFETY: a new handle of ours, closed once.
+            unsafe { CloseHandle(handle) };
+        }
+    };
+    let shared = wide(OsStr::new("rustc_errors"));
+    for (name, access) in [
+        ("SYNCHRONIZE", SYNCHRONIZE),
+        ("MUTEX_MODIFY_STATE", MUTEX_MODIFY_STATE),
+        ("READ_CONTROL", READ_CONTROL),
+        ("WRITE_DAC", WRITE_DAC),
+        ("WRITE_OWNER", WRITE_OWNER),
+        ("DELETE", DELETE),
+        ("MUTEX_ALL_ACCESS", MUTEX_ALL_ACCESS),
+    ] {
+        // SAFETY: `shared` is NUL-terminated.
+        let handle = unsafe { OpenMutexW(access, 0, shared.as_ptr()) };
+        try_handle(&format!("open rustc_errors {name}"), handle);
+    }
+    // SAFETY: no attributes; `shared` is NUL-terminated.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, shared.as_ptr()) };
+    try_handle("create rustc_errors", handle);
+    // SAFETY: no attributes, no name.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, std::ptr::null()) };
+    try_handle("create unnamed mutex", handle);
+    for name in ["bargo-probe", r"Local\bargo-probe", r"Global\bargo-probe"] {
+        let name_w = wide(OsStr::new(&format!("{name}-{}", std::process::id())));
+        // SAFETY: no attributes; `name_w` is NUL-terminated.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_w.as_ptr()) };
+        try_handle(&format!("create mutex {name}"), handle);
+    }
+    std::io::Write::write_all(&mut std::io::stderr(), lines.as_bytes())?;
+    Ok(0)
+}
+
+/// What [`probe`] prints, run under `restriction` as an action is, for a
+/// failed action's stderr.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext`; the probe gets its environment"
+)]
+pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<u8> {
+    let report = std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|exe| {
+            let mut cmd = Command::new(exe);
+            cmd.arg(PROBE).envs(std::env::vars_os());
+            output(restriction, &cmd)
+        });
+    match report {
+        Ok(out) => [
+            b"\nbargo's probe of the action's token:\n".as_slice(),
+            &out.stdout,
+            &out.stderr,
+        ]
+        .concat(),
+        Err(err) => format!("\nbargo's probe of the action's token failed: {err:#}\n").into_bytes(),
+    }
 }
