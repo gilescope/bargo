@@ -523,6 +523,7 @@ fn build(
             };
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
+        recorder.record(runner, &units, &failures)?;
         reported = report::report(
             runner,
             project,

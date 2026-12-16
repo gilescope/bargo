@@ -164,6 +164,34 @@ fn build_records_how_long_each_unit_took() {
 }
 
 #[cargo_test]
+fn failed_build_still_records_what_ran() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+    // `app` fails to compile, after `util` has built.
+    p.change_file("app/src/main.rs", "fn main() { not_a_number }");
+
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .with_status(101)
+        .with_stderr_contains("[..]not_a_number[..]")
+        .run();
+
+    let record = paths::home().join(".cargo/bargo-durations.toml");
+    let text = std::fs::read_to_string(&record).expect("a record of build times");
+    let key = "util util lib Build dev";
+    assert!(
+        text.contains(&format!("[unit.\"{key}\"]")),
+        "no `{key}` in:\n{text}"
+    );
+    // Ended at its first error: its time is not its build's.
+    let failed = "app app bin Build dev";
+    assert!(
+        !text.contains(failed),
+        "`{failed}`, which failed, in:\n{text}"
+    );
+}
+
+#[cargo_test]
 fn second_checkout_hits_cache() {
     require_buck!();
     // The same sources in two directories: the second must compile nothing.

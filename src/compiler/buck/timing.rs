@@ -70,6 +70,45 @@ impl Recorder {
         Ok(())
     }
 
+    /// Puts each tool's time, from its token to its end, in this machine's
+    /// record ([`durations`]): before a failure is reported, so a build that
+    /// fails late still keeps what it measured. Not that of a unit in
+    /// `failed`, which ended at its first error.
+    pub(super) fn record<T>(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        units: &BTreeMap<String, &Unit>,
+        failed: &BTreeMap<String, T>,
+    ) -> CargoResult<()> {
+        let gctx = runner.bcx.gctx;
+        let text = std::fs::read_to_string(&self.file).unwrap_or_default();
+        // A unit run twice, because a script learned something, keeps its last run.
+        let mut ran = BTreeMap::new();
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            let name = fields.next().unwrap_or_default();
+            let times: Vec<f64> = fields.filter_map(|f| f.parse().ok()).collect();
+            let [_, running, ended] = times[..] else {
+                continue;
+            };
+            let (full, meta) = name.strip_suffix(META).map_or((name, false), |f| (f, true));
+            if failed.contains_key(name) || failed.contains_key(full) {
+                continue;
+            }
+            let Some(unit) = units.get(full) else {
+                continue;
+            };
+            let suffix = if meta { durations::META_KEY } else { "" };
+            ran.insert(format!("{}{suffix}", durations::key(unit)), ended - running);
+        }
+        if let Err(e) = durations::record(gctx, ran) {
+            // It only orders the next build's work.
+            gctx.shell()
+                .warn(format!("failed to record how long units took: {e:#}"))?;
+        }
+        Ok(())
+    }
+
     /// Logs every unit that ran, and writes the report.
     pub(super) fn finish(
         mut self,
@@ -96,23 +135,6 @@ impl Recorder {
             if let [started, running, ended] = times[..] {
                 runs.insert(name, [started - begun, running - begun, ended - begun]);
             }
-        }
-        // Each tool's time from its token to its end, not counting its wait.
-        let mut ran = BTreeMap::new();
-        for (name, [_, running, ended]) in &runs {
-            let (full, meta) = name
-                .strip_suffix(META)
-                .map_or((*name, false), |f| (f, true));
-            let Some(unit) = units.get(full) else {
-                continue;
-            };
-            let suffix = if meta { durations::META_KEY } else { "" };
-            ran.insert(format!("{}{suffix}", durations::key(unit)), ended - running);
-        }
-        if let Err(e) = durations::record(gctx, ran) {
-            // It only orders the next build's work.
-            gctx.shell()
-                .warn(format!("failed to record how long units took: {e:#}"))?;
         }
         let Some(logger) = runner.bcx.logger else {
             return Ok(());
