@@ -996,6 +996,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             return Ok(1);
         }
     }
+    unroot_dep_info(&out, &roots)?;
     if !output.status.success()
         && show
         && let Some(unit) = &unit
@@ -1530,6 +1531,24 @@ fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
         };
         if roots.named_in(text) {
             paths::write(entry.path(), unroot_text(text, out_dir, roots))?;
+        }
+    }
+    Ok(())
+}
+
+/// rustc's dep-info in `out`, with the checkout's paths as placeholders. It
+/// names outputs and sources by absolute path: kept as written, a crate built
+/// again in another checkout differs from the cached one, and so does every
+/// dependent's key. Read only in the action, by [`outside_package`], before.
+fn unroot_dep_info(out: &Path, roots: &Roots) -> CargoResult<()> {
+    for entry in std::fs::read_dir(out)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") || !path.is_file() {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        if roots.named_in(&text) {
+            paths::write(&path, roots.unroot_str(&text))?;
         }
     }
     Ok(())
