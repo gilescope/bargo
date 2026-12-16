@@ -1,4 +1,5 @@
-//! `--timings` for the buck2 backend.
+//! `--timings` for the buck2 backend, and each unit's time for
+//! [`durations`], recorded on every build.
 //!
 //! cargo's report is drawn from events its job queue logs as units start and
 //! finish. Here buck2 runs the units, so each action records its own times
@@ -24,13 +25,15 @@ use anyhow::Context as _;
 use super::META;
 use super::Unit;
 use super::action;
+use super::durations;
 use crate::compiler::BuildRunner;
 use crate::compiler::timings::Timings;
 use crate::util::cpu::State;
 use crate::util::errors::CargoResult;
 use crate::util::log_message::LogMessage;
 
-/// Collects what is needed for the report while buck2 runs.
+/// Collects each unit's times while buck2 runs, and with `--timings` what
+/// else the report needs.
 pub(super) struct Recorder {
     file: PathBuf,
     stop: Arc<AtomicBool>,
@@ -38,25 +41,22 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    /// Starts recording, if `--timings` was passed.
-    pub(super) fn start(runner: &BuildRunner<'_, '_>, root: &Path) -> CargoResult<Option<Self>> {
-        if runner.bcx.logger.is_none() {
-            return Ok(None);
-        }
+    /// Starts recording; the machine's CPU use too if `--timings` was passed.
+    pub(super) fn start(runner: &BuildRunner<'_, '_>, root: &Path) -> CargoResult<Self> {
         let file = root.join(action::TIMINGS);
         // Left by a build that was killed.
         let _ = std::fs::remove_file(&file);
         let stop = Arc::new(AtomicBool::new(false));
         let start = runner.bcx.gctx.invocation_instant();
-        let sampler = std::thread::spawn({
+        let sampler = runner.bcx.logger.is_some().then(|| {
             let stop = Arc::clone(&stop);
-            move || sample_cpu(start, &stop)
+            std::thread::spawn(move || sample_cpu(start, &stop))
         });
-        Ok(Some(Recorder {
+        Ok(Recorder {
             file,
             stop,
-            sampler: Some(sampler),
-        }))
+            sampler,
+        })
     }
 
     /// Makes the file actions record into, once `buck-out` exists. Kept
@@ -70,6 +70,45 @@ impl Recorder {
         Ok(())
     }
 
+    /// Puts each tool's time, from its token to its end, in this machine's
+    /// record ([`durations`]): before a failure is reported, so a build that
+    /// fails late still keeps what it measured. Not that of a unit in
+    /// `failed`, which ended at its first error.
+    pub(super) fn record<T>(
+        &self,
+        runner: &BuildRunner<'_, '_>,
+        units: &BTreeMap<String, &Unit>,
+        failed: &BTreeMap<String, T>,
+    ) -> CargoResult<()> {
+        let gctx = runner.bcx.gctx;
+        let text = std::fs::read_to_string(&self.file).unwrap_or_default();
+        // A unit run twice, because a script learned something, keeps its last run.
+        let mut ran = BTreeMap::new();
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            let name = fields.next().unwrap_or_default();
+            let times: Vec<f64> = fields.filter_map(|f| f.parse().ok()).collect();
+            let [_, running, ended] = times[..] else {
+                continue;
+            };
+            let (full, meta) = name.strip_suffix(META).map_or((name, false), |f| (f, true));
+            if failed.contains_key(name) || failed.contains_key(full) {
+                continue;
+            }
+            let Some(unit) = units.get(full) else {
+                continue;
+            };
+            let suffix = if meta { durations::META_KEY } else { "" };
+            ran.insert(format!("{}{suffix}", durations::key(unit)), ended - running);
+        }
+        if let Err(e) = durations::record(gctx, ran) {
+            // It only orders the next build's work.
+            gctx.shell()
+                .warn(format!("failed to record how long units took: {e:#}"))?;
+        }
+        Ok(())
+    }
+
     /// Logs every unit that ran, and writes the report.
     pub(super) fn finish(
         mut self,
@@ -80,9 +119,6 @@ impl Recorder {
         let cpu = self.sampler.take().and_then(|s| s.join().ok());
         let text = std::fs::read_to_string(&self.file)?;
         let _ = std::fs::remove_file(&self.file);
-        let Some(logger) = runner.bcx.logger else {
-            return Ok(());
-        };
 
         // Times are wall-clock in the actions and relative to the start of
         // this bargo in the report.
@@ -100,6 +136,9 @@ impl Recorder {
                 runs.insert(name, [started - begun, running - begun, ended - begun]);
             }
         }
+        let Some(logger) = runner.bcx.logger else {
+            return Ok(());
+        };
         let index = |name: &str| units.get(name).map(|unit| runner.bcx.unit_to_index[*unit]);
         let mut events = Vec::new();
         for (name, [started, running, ended]) in &runs {

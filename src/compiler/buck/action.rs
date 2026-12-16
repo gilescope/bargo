@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use cargo_util::Sha256;
 use cargo_util::paths;
 use cargo_util::{ProcessBuilder, ProcessError};
 #[cfg(target_os = "linux")]
@@ -192,6 +193,9 @@ pub(super) const TIMINGS: &str = "buck-out/bargo-timings.tsv";
 /// action, so they cannot come back the way a successful action's do. bargo
 /// empties it before each build; failures are not cached.
 pub(super) const FAILED: &str = "buck-out/bargo-failed";
+/// Build scripts' `OUT_DIR`s with this checkout's paths put back, relative to
+/// buck2's project: see [`out_dir_view`].
+const OUT_DIRS: &str = "buck-out/bargo-out-dirs";
 /// Suffixes of the files in [`FAILED`] for each failed unit.
 pub(super) const STDOUT: &str = "stdout";
 pub(super) const STDERR: &str = "stderr";
@@ -200,7 +204,7 @@ pub(super) const STATUS: &str = "status";
 pub(super) const STDOUT_LINE: &str = "$bargo_stdout";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
-fn now() -> f64 {
+pub(super) fn now() -> f64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0.0, |d| d.as_secs_f64())
 }
@@ -212,16 +216,25 @@ struct Token {
 }
 
 impl Token {
-    /// Waits for a token, if the build has a jobserver.
-    fn take(pipe: &Path) -> CargoResult<Option<Token>> {
-        if !cfg!(unix) || !pipe.exists() {
+    /// Waits for a token, if the build has a jobserver: until no waiting
+    /// unit outranks `unit` (see [`super::priority`]).
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn take(project: &Path, unit: Option<&str>) -> CargoResult<Option<Token>> {
+        let path = project.join(JOBSERVER);
+        if !cfg!(unix) || !path.exists() {
             return Ok(None);
         }
         let mut pipe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(pipe)
-            .with_context(|| format!("failed to open the jobserver `{}`", pipe.display()))?;
+            .open(&path)
+            .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
+        #[cfg(unix)]
+        if let Some(unit) = unit
+            && let Some(byte) = super::priority::take(project, unit)?
+        {
+            return Ok(Some(Token { pipe, byte }));
+        }
         let mut byte = [0];
         std::io::Read::read_exact(&mut pipe, &mut byte).context("failed to take a job token")?;
         Ok(Some(Token {
@@ -247,6 +260,16 @@ impl Token {
     #[cfg(not(unix))]
     fn makeflags(&self) -> CargoResult<String> {
         unreachable!("no jobserver token off unix")
+    }
+}
+
+impl Token {
+    /// Gives the token up without giving it back: another process will.
+    #[cfg(unix)]
+    fn keep(self) -> u8 {
+        let byte = self.byte;
+        std::mem::forget(self);
+        byte
     }
 }
 
@@ -286,6 +309,8 @@ pub fn dispatch() {
     let result = match args.first().and_then(|a| a.to_str()) {
         Some(SUBCOMMAND) => main(args.into_iter().skip(1)),
         Some(EXEC) => exec(args.into_iter().skip(1)),
+        #[cfg(unix)]
+        Some(super::handoff::SUBCOMMAND) => super::handoff::supervise(args.into_iter().skip(1)),
         _ if Path::new(&invoked)
             .file_stem()
             .is_some_and(|s| s == "cargo") =>
@@ -485,6 +510,60 @@ fn outside_package(
     Ok(found.into_iter().collect())
 }
 
+/// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, where
+/// rustc ran, as the executable names its objects relative to it. With
+/// `dsymutil`'s parallel linker, where it has one: three times as fast on a
+/// big binary as rustc's `packed`, whose `dsymutil` is single-threaded, and
+/// as reproducible.
+fn make_dsyms(out: &Path, cwd: &Path, path: Option<&std::ffi::OsStr>) -> CargoResult<()> {
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let exe = entry?.path();
+        if exe.extension().is_some() || !is_executable(&exe) {
+            continue;
+        }
+        let mut dsym = exe.clone().into_os_string();
+        dsym.push(".dSYM");
+        let run = |extra: &[&str]| {
+            let mut cmd = Command::new("dsymutil");
+            cmd.args(extra)
+                .arg(&exe)
+                .arg("-o")
+                .arg(&dsym)
+                .current_dir(cwd);
+            cmd.envs(path.map(|path| ("PATH", path)));
+            cmd.output()
+                .with_context(|| format!("failed to run `dsymutil` on `{}`", exe.display()))
+        };
+        let mut made = run(&["--linker=parallel"])?;
+        if !made.status.success() {
+            // An older `dsymutil`, without the parallel linker.
+            made = run(&[])?;
+        }
+        if !made.status.success() {
+            bail!(
+                "`dsymutil` failed on `{}`: {}\n\
+                 help: `split-debuginfo = \"packed\"` in the profile has rustc run it instead",
+                exe.display(),
+                String::from_utf8_lossy(&made.stderr).trim()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &Path) -> bool {
+    false
+}
+
 /// Deletes the object files rustc leaves beside a library on macOS
 /// (`-C split-debuginfo=unpacked`). The rlib holds the same objects, which
 /// is what a binary's debug map names; an executable brings a `.dSYM`.
@@ -543,8 +622,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut pages = None;
     let mut linked = Vec::new();
     let mut objects_dropped = false;
+    let mut dsym = false;
     let mut package = None;
     let mut fix_ports: Vec<u16> = Vec::new();
+    let mut handoff = None;
+    let mut handoff_meta = false;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -590,7 +672,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--pages") => pages = args.next(),
             Some("--linked") => linked.extend(args.next()),
             Some("--drop-objects") => objects_dropped = true,
+            Some("--dsym") => dsym = true,
             Some("--package") => package = args.next().map(|dir| expand(dir)),
+            Some("--handoff") => handoff = args.next(),
+            Some("--handoff-meta") => handoff_meta = true,
             Some("--fix-port") => {
                 let port = args.next().context("--fix-port needs a port")?;
                 fix_ports.push(port.parse().context("--fix-port is not a port")?);
@@ -692,7 +777,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given.extend(tmp);
         // A listed repository stands for its commit: what is under it, git's
         // to read as it likes, is covered.
-        let git = format!("{root}/{}", super::lockfile::GIT_DIR);
+        let git = format!("{root}/{}", super::learned::GIT_DIR);
         if reads.contains(&git) {
             given.push(git);
         }
@@ -758,7 +843,28 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
         cmd.arg(&program);
     }
-    let mut all: Vec<OsString> = args.map(|a| expand(a).into()).collect();
+    #[cfg(unix)]
+    let handoff = handoff.map(|unit| super::handoff::Handoff::new(project, unit, handoff_meta));
+    #[cfg(not(unix))]
+    let handoff: Option<std::convert::Infallible> = {
+        anyhow::ensure!(
+            handoff.is_none() && !handoff_meta,
+            "`--handoff` needs a Unix system"
+        );
+        None
+    };
+    // rustc writes where the other action finds it, and copies from there.
+    #[cfg(unix)]
+    let into_slot = handoff
+        .as_ref()
+        .map(|h| (out.display().to_string(), h.out()));
+    #[cfg(not(unix))]
+    let into_slot: Option<(String, PathBuf)> = None;
+    let into_slot = |arg: String| match &into_slot {
+        Some((from, to)) => arg.replace(from, &to.display().to_string()),
+        None => arg,
+    };
+    let mut all: Vec<OsString> = args.map(|a| into_slot(expand(a)).into()).collect();
     all.extend(extra_args);
     if !script {
         // Keeps the checkout's absolute paths out of debuginfo and `file!()`.
@@ -803,8 +909,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 .filter_map(|key| Some((*key, std::env::var_os(key)?))),
         );
     }
-    let jobserver = Path::new(project).join(JOBSERVER);
-    let token = Token::take(&jobserver)?;
+    let unit = unit.map(String::as_str);
+    let token = Token::take(Path::new(project), unit)?;
     let running = now();
     // A container cannot open the job queue's semaphore, a named object
     // outside it: rustc would warn and run without it.
@@ -859,15 +965,39 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         Some(writes) => landlock(writes, &fix_ports)? != RulesetStatus::NotEnforced,
         None => false,
     };
+    let timing = || {
+        // A library's full action only collects what rustc made: the
+        // supervisor times rustc for it.
+        let collected = handoff.is_some() && !handoff_meta;
+        let Some(unit) = unit.filter(|_| !collected) else {
+            return;
+        };
+        let line = format!("{unit}\t{started}\t{running}\t{}\n", now());
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(Path::new(project).join(TIMINGS));
+        // Absent unless timings were asked for; a lost line only thins the report.
+        if let Ok(mut file) = file {
+            let _ = file.write_all(line.as_bytes());
+        }
+    };
     #[cfg(windows)]
-    let output = if confined {
-        restricted::output(&restricted::restriction()?, &cmd)
+    let ran = if confined {
+        let output = restricted::output(&restricted::restriction()?, &cmd);
+        drop(token);
+        output.map(|output| Some((output, true)))
     } else {
-        cmd.output().map_err(Into::into)
+        run_tool(&mut cmd, &out, project, handoff.as_ref(), token, unit)
     };
     #[cfg(not(windows))]
-    let output = cmd.output();
-    let mut output = output.with_context(|| format!("failed to run `{program}`"))?;
+    let ran = run_tool(&mut cmd, &out, project, handoff.as_ref(), token, unit);
+    let Some((mut output, show)) = ran.with_context(|| format!("failed to run `{program}`"))?
+    else {
+        timing();
+        // Its diagnostics are the full action's to show and save.
+        write(&stderr, b"")?;
+        return Ok(0);
+    };
     let denied = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         DENIALS.iter().any(|denial| text.contains(denial))
@@ -877,17 +1007,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     if confined && failed && (denied(&output.stderr) || denied(&output.stdout)) {
         output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
     }
-    drop(token);
-    if let Some(unit) = unit {
-        let line = format!("{unit}\t{started}\t{running}\t{}\n", now());
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(Path::new(project).join(TIMINGS));
-        // Absent unless timings were asked for; a lost line only thins the report.
-        if let Ok(mut file) = file {
-            let _ = file.write_all(line.as_bytes());
-        }
-    }
+    timing();
 
     if let (Some(unit), Some(log)) = (sealed, &witness_log) {
         let seen = seal::witnessed(Path::new(log));
@@ -927,12 +1047,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             return Ok(1);
         }
     }
+    unroot_dep_info(&out, &roots)?;
     if !output.status.success()
+        && show
         && let Some(unit) = &unit
     {
         save_failure(project, unit, &output)?;
     }
     if objects_dropped && output.status.success() {
+        drop_objects(&out)?;
+    }
+    if dsym && output.status.success() {
+        let at = Path::new(cwd.as_deref().unwrap_or(root));
+        let path = cmd.get_envs().find(|(key, _)| *key == "PATH");
+        make_dsyms(&out, at, path.and_then(|(_, path)| path))?;
+        // In the `.dSYM` now, which a binary from the cache brings.
         drop_objects(&out)?;
     }
     if let Some(crate_name) = pages.filter(|_| output.status.success()) {
@@ -958,7 +1087,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
         write(&stderr, &output.stderr)?;
     } else {
-        show_diagnostics(&output.stderr)?;
+        if show {
+            show_diagnostics(&output.stderr)?;
+        }
         write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
     }
     Ok(output.status.code().unwrap_or(1))
@@ -1005,6 +1136,54 @@ fn msvc_env(
         }
     }
     Ok(())
+}
+
+/// Runs `cmd`, or with a hand-off shares its rustc with the library's other
+/// action: what it printed and whether to show it, or `None` when this is
+/// the metadata action and its `.rmeta` is in `out`. `token` is given back
+/// once the tool has ended, or goes with a rustc that outlives the action.
+#[cfg(unix)]
+fn run_tool(
+    cmd: &mut Command,
+    out: &Path,
+    project: &str,
+    handoff: Option<&super::handoff::Handoff>,
+    token: Option<Token>,
+    unit: Option<&str>,
+) -> CargoResult<Option<(std::process::Output, bool)>> {
+    use super::handoff::Handed;
+    let Some(handoff) = handoff else {
+        let output = cmd.output()?;
+        drop(token);
+        return Ok(Some((output, true)));
+    };
+    let take = || -> CargoResult<Option<(Token, String)>> {
+        let Some(token) = Token::take(Path::new(project), unit)? else {
+            return Ok(None);
+        };
+        let makeflags = token.makeflags()?;
+        Ok(Some((token, makeflags)))
+    };
+    Ok(
+        match handoff.run(cmd, out, project, token, take, Token::keep)? {
+            Handed::Metadata => None,
+            Handed::Ended { output, show } => Some((output, show)),
+        },
+    )
+}
+
+#[cfg(not(unix))]
+fn run_tool(
+    cmd: &mut Command,
+    _out: &Path,
+    _project: &str,
+    _handoff: Option<&std::convert::Infallible>,
+    token: Option<Token>,
+    _unit: Option<&str>,
+) -> CargoResult<Option<(std::process::Output, bool)>> {
+    let output = cmd.output()?;
+    drop(token);
+    Ok(Some((output, true)))
 }
 
 /// What a denied program prints, in English: macOS's sandbox denies with
@@ -1464,6 +1643,24 @@ fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
     Ok(())
 }
 
+/// rustc's dep-info in `out`, with the checkout's paths as placeholders. It
+/// names outputs and sources by absolute path: kept as written, a crate built
+/// again in another checkout differs from the cached one, and so does every
+/// dependent's key. Read only in the action, by [`outside_package`], before.
+fn unroot_dep_info(out: &Path, roots: &Roots) -> CargoResult<()> {
+    for entry in std::fs::read_dir(out)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") || !path.is_file() {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        if roots.named_in(&text) {
+            paths::write(&path, roots.unroot_str(&text))?;
+        }
+    }
+    Ok(())
+}
+
 /// Larger files are left as they are: generated code is small.
 const MAX_TEXT: u64 = 4 << 20;
 
@@ -1502,53 +1699,95 @@ fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
 
 /// A script's `OUT_DIR` as this checkout sees it: if a file in it names
 /// [`ROOT`] or [`OUT_DIR`], a copy of the directory with the paths put back in
-/// those files (`OUT_DIR` as the copy itself) and links to the rest, under
-/// buck2's scratch directory. `None` if no file needs it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
-)]
+/// those files (`OUT_DIR` as the copy itself) and links to the rest. `None`
+/// if no file needs it.
+///
+/// The copy is in [`OUT_DIRS`], named by what it is made from, so that both
+/// of a pipelined library's actions see `OUT_DIR` at one path: a path in
+/// generated code is in the crate's hash, and a dependent compiled against
+/// one action's metadata must link with the other's library. Made once,
+/// whole, by renaming it into place, so the two may race to make it.
 fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
-    // Relative to buck2's project, where the wrapper runs.
-    let scratch = std::env::var_os("BUCK_SCRATCH_PATH");
-    let view = scratch.map(|scratch| Path::new(&roots.project).join(scratch).join("out_dir"));
-    let view_str = view.as_deref().and_then(Path::to_str).unwrap_or_default();
     let named = |path: &Path| -> CargoResult<Option<String>> {
         if std::fs::metadata(path)?.len() > MAX_TEXT {
             return Ok(None);
         }
         let bytes = paths::read_bytes(path)?;
-        let text = std::str::from_utf8(&bytes).ok();
         // Every placeholder, escaped or not, starts so.
-        Ok(text
-            .filter(|t| t.contains("@BARGO_"))
-            .map(|t| root_text(t, view_str, roots)))
+        Ok(String::from_utf8(bytes)
+            .ok()
+            .filter(|t| t.contains("@BARGO_")))
     };
-    let files: Vec<_> = walkdir::WalkDir::new(out_dir)
+    let mut files: Vec<_> = walkdir::WalkDir::new(out_dir)
         .into_iter()
         .collect::<Result<_, _>>()?;
-    let mut rewritten = Vec::new();
+    files.sort_by(|a, b| a.path().cmp(b.path()));
+    let mut hash = Sha256::new();
+    for part in [
+        out_dir.as_os_str().as_encoded_bytes(),
+        roots.project.as_bytes(),
+        roots.workspace.as_bytes(),
+    ] {
+        hash.update(part).update(b"\0");
+    }
+    let mut with_placeholders = Vec::new();
     for entry in files.iter().filter(|e| e.file_type().is_file()) {
         if let Some(text) = named(entry.path())? {
-            rewritten.push((entry.path(), text));
+            let relative = entry.path().strip_prefix(out_dir)?;
+            hash.update(relative.as_os_str().as_encoded_bytes())
+                .update(b"\0");
+            hash.update(text.as_bytes()).update(b"\0");
+            with_placeholders.push((entry.path(), text));
         }
     }
-    if rewritten.is_empty() {
+    if with_placeholders.is_empty() {
         return Ok(None);
     }
-    let view = view.context("BUCK_SCRATCH_PATH is not set")?;
+    let dirs = Path::new(&roots.project).join(OUT_DIRS);
+    let name = hash.finish_hex();
+    let view = dirs.join(&name);
+    if view.is_dir() {
+        return Ok(Some(view));
+    }
+    let view_str = view.to_str().context("path is not UTF-8")?;
+    let making = dirs.join(format!("{name}.{}", std::process::id()));
+    if making.exists() {
+        paths::remove_dir_all(&making)?;
+    }
     for entry in &files {
         let relative = entry.path().strip_prefix(out_dir)?;
-        let here = view.join(relative);
+        let here = making.join(relative);
         if entry.file_type().is_dir() {
             paths::create_dir_all(&here)?;
-        } else if let Some((_, text)) = rewritten.iter().find(|(p, _)| *p == entry.path()) {
-            paths::write(&here, text)?;
+        } else if let Some((_, text)) = with_placeholders.iter().find(|(p, _)| *p == entry.path()) {
+            paths::write(&here, root_text(text, view_str, roots))?;
         } else {
             // Windows allows symlinks only with developer mode or as admin.
             super::symlink_file(entry.path(), &here)
                 .or_else(|_| std::fs::copy(entry.path(), &here).map(drop))
                 .with_context(|| format!("failed to link `{}`", here.display()))?;
+        }
+    }
+    let mut renamed = std::fs::rename(&making, &view);
+    // Windows refuses a rename while something, a virus scanner or the
+    // indexer, has a file in the directory open; a moment later it allows it.
+    for _ in 0..20 {
+        match &renamed {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if view.is_dir() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                renamed = std::fs::rename(&making, &view);
+            }
+            _ => break,
+        }
+    }
+    if let Err(error) = renamed {
+        // The other action of the pair made it first: the same, from the same.
+        paths::remove_dir_all(&making)?;
+        if !view.is_dir() {
+            return Err(error).with_context(|| format!("failed to make `{}`", view.display()));
         }
     }
     Ok(Some(view))
