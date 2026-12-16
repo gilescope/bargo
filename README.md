@@ -18,7 +18,9 @@ So bargo leaves `rustc` alone and fixes the build instead:
   paths, so five agents in five checkouts of one project share one cache.
 * Results are reused across checkouts, branches and machines through a
   remote cache (bazel-remote, or any REAPI server).
-* Nothing is written into the workspace but `Bargo.lock`.
+* Nothing is written into the workspace: what build scripts were learned
+  to read is kept in the target directory, and shared between checkouts
+  on this machine by each package's source.
 
 [buck2]: https://buck2.build/
 

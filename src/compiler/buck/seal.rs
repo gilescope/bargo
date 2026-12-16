@@ -4,7 +4,7 @@
 //! when its result is stale. bargo watches instead: a script runs with a
 //! [witness](WITNESS_LIB) loaded into it that writes down every path it, and
 //! what it starts, looks at. A path outside what every script is
-//! [given] is recorded in `Bargo.lock`, and what is at that path - a
+//! [given] is [learned](super::learned), and what is at that path - a
 //! file's hash, a directory's entry names, or nothing - joins the script's
 //! cache key. Looking and not finding counts: a result cached without it would
 //! still be served after the file had appeared.

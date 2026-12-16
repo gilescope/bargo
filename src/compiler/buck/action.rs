@@ -676,7 +676,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         given.extend(tmp);
         // A listed repository stands for its commit: what is under it, git's
         // to read as it likes, is covered.
-        let git = format!("{root}/{}", super::lockfile::GIT_DIR);
+        let git = format!("{root}/{}", super::learned::GIT_DIR);
         if reads.contains(&git) {
             given.push(git);
         }
