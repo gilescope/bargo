@@ -12,8 +12,8 @@ use std::process::{Command, ExitStatus, Output};
 use anyhow::Context as _;
 use sha1::{Digest as _, Sha1};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
-    WAIT_OBJECT_0,
+    CloseHandle, GENERIC_ALL, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, LocalFree,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
@@ -24,12 +24,12 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, InitializeAcl,
-    LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation,
+    InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
-    WRITE_RESTRICTED,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenDefaultDacl, TokenIntegrityLevel, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
@@ -198,7 +198,70 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
             .context("SetTokenInformation refused the Low level")
             .context(failed);
     }
+    own_objects(&token, restriction).context(failed)?;
     Ok(token)
+}
+
+/// Lets `token`'s programs use what they make: a new mutex, semaphore or
+/// other named object takes the token's default DACL, which names only the
+/// user and the system, so a write-restricted token was refused its own new
+/// object (rustc's `rustc_errors` mutex). Its default DACL now also grants
+/// `restriction`, as Chromium's sandbox grants its restricted SID.
+fn own_objects(token: &OwnedHandle, restriction: &Restriction) -> CargoResult<()> {
+    let mut size = 0;
+    // SAFETY: a null buffer asks only for the size, written to `size`; this
+    // first call fails by design.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    // `u64`s, for the structure's and its ACL's alignment.
+    let mut buffer = vec![0_u64; usize::try_from(size)?.div_ceil(8).max(1)];
+    let length = u32::try_from(buffer.len() * 8)?;
+    // SAFETY: `buffer` has room for `length` bytes, at least the `size` asked
+    // for; it is filled with a `TOKEN_DEFAULT_DACL` whose ACL lies within it.
+    let read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut size,
+        )
+    };
+    if read == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("GetTokenInformation refused the default DACL");
+    }
+    // SAFETY: filled above with a `TOKEN_DEFAULT_DACL`, read while `buffer`
+    // lives.
+    let dacl = unsafe { (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+    let Some(acl) = merged(dacl, restriction, GENERIC_ALL, NO_INHERITANCE)? else {
+        return Ok(());
+    };
+    let new = TOKEN_DEFAULT_DACL { DefaultDacl: acl.0 };
+    let size = u32::try_from(std::mem::size_of::<TOKEN_DEFAULT_DACL>())?;
+    // SAFETY: `token` is a new primary token of ours, opened with
+    // TOKEN_ADJUST_DEFAULT; `new` names a valid ACL that outlives the call,
+    // which copies it.
+    let set = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            (&raw const new).cast(),
+            size,
+        )
+    };
+    if set == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("SetTokenInformation refused the default DACL");
+    }
+    Ok(())
 }
 
 /// Memory `LocalAlloc` gave a security call's result, freed on drop.
