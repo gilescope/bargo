@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
     GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
     SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -24,14 +25,15 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-    DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid, FreeSid, GetAce, GetAclInformation,
-    GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-    SID_IDENTIFIER_AUTHORITY, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SecurityImpersonation,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
-    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenDefaultDacl, TokenGroups, TokenImpersonation,
-    TokenIntegrityLevel, TokenSessionId, WRITE_RESTRICTED,
+    DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid, FreeSid, GROUP_SECURITY_INFORMATION,
+    GetAce, GetAclInformation, GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
+    NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SecurityImpersonation, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenRestrictedSids,
+    TokenSessionId, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
@@ -973,6 +975,13 @@ fn probe_lines() -> String {
     // SAFETY: no attributes, no name.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, std::ptr::null()) };
     try_handle("create unnamed mutex", handle);
+    let own = wide(OsStr::new(&format!("bargo-own-{}", std::process::id())));
+    // SAFETY: no attributes; `own` is NUL-terminated.
+    let made = unsafe { CreateMutexW(std::ptr::null(), 0, own.as_ptr()) };
+    // SAFETY: `own` is NUL-terminated.
+    let opened = unsafe { OpenMutexW(SYNCHRONIZE, 0, own.as_ptr()) };
+    try_handle("open a mutex this token made", opened);
+    try_handle("make that mutex", made);
     for name in ["bargo-probe", r"Local\bargo-probe", r"Global\bargo-probe"] {
         let name_w = wide(OsStr::new(&format!("{name}-{}", std::process::id())));
         // SAFETY: no attributes; `name_w` is NUL-terminated.
@@ -1000,6 +1009,16 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
         Ok(u32::try_from(info[0] & 0xffff_ffff)?)
     })();
     report.push_str(&format!("session: {session:?}\n"));
+    report.push_str(&format!("rustc_errors: {}\n", described("rustc_errors")));
+    if let Ok(token) = token(restriction) {
+        for (class, name) in [
+            (TokenRestrictedSids, "restricted to"),
+            (TokenGroups, "groups"),
+        ] {
+            let sids = token_info(&token, class).map(|info| sid_strings(&info));
+            report.push_str(&format!("action token {name}: {sids:?}\n"));
+        }
+    }
     for (name, restrict, low) in [
         ("Low, write-restricted", true, true),
         ("write-restricted", true, false),
@@ -1013,6 +1032,97 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
         }
     }
     report.into_bytes()
+}
+
+/// The mutex `name`'s owner, group, DACL and label, as SDDL, or why not.
+fn described(name: &str) -> String {
+    let name = wide(OsStr::new(name));
+    // SAFETY: `name` is NUL-terminated; a null result is an error.
+    let handle = unsafe { OpenMutexW(READ_CONTROL, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return format!("not opened: {}", std::io::Error::last_os_error());
+    }
+    // SAFETY: a new handle, owned from here on.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let what = OWNER_SECURITY_INFORMATION
+        | GROUP_SECURITY_INFORMATION
+        | DACL_SECURITY_INFORMATION
+        | LABEL_SECURITY_INFORMATION;
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `handle` is a live mutex opened with READ_CONTROL; the
+    // descriptor is allocated with `LocalAlloc`, freed by `Local`.
+    let read = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            what,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if read != 0 {
+        return format!(
+            "not read: {}",
+            std::io::Error::from_raw_os_error(read.cast_signed())
+        );
+    }
+    let _descriptor = Local(descriptor);
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `descriptor` is valid; `text` receives a NUL-terminated string
+    // from `LocalAlloc`, freed by `Local`; its length is not asked for.
+    let made = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            what,
+            &mut text,
+            std::ptr::null_mut(),
+        )
+    };
+    if made == 0 {
+        return format!("not described: {}", std::io::Error::last_os_error());
+    }
+    let _text = Local(text);
+    wide_string(text)
+}
+
+/// The NUL-terminated wide string at `text`.
+fn wide_string(text: *const u16) -> String {
+    // SAFETY: `text` is a live NUL-terminated string; read up to the NUL.
+    let units = unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        std::slice::from_raw_parts(text, len)
+    };
+    String::from_utf16_lossy(units)
+}
+
+/// The SIDs in `info`, a `TOKEN_GROUPS` from [`token_info`], as strings
+/// with their attributes.
+fn sid_strings(info: &[u64]) -> Vec<String> {
+    let groups: *const TOKEN_GROUPS = info.as_ptr().cast();
+    // SAFETY: `info` holds a `TOKEN_GROUPS` of `GroupCount` entries laid out
+    // from `Groups`, each naming a SID within the same buffer.
+    let entries: Vec<SID_AND_ATTRIBUTES> = unsafe {
+        let count = usize::try_from((*groups).GroupCount).unwrap_or(0);
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..count).map(|i| *first.add(i)).collect()
+    };
+    entries
+        .into_iter()
+        .map(|entry| {
+            let mut text: *mut u16 = std::ptr::null_mut();
+            // SAFETY: `entry.Sid` is a valid SID; `text` receives a string
+            // from `LocalAlloc`, freed by `Local`.
+            if unsafe { ConvertSidToStringSidW(entry.Sid, &mut text) } == 0 {
+                return "?".to_owned();
+            }
+            let _text = Local(text);
+            format!("{}:{:#x}", wide_string(text), entry.Attributes)
+        })
+        .collect()
 }
 
 /// [`probe`]'s lines, from a new thread impersonating `token`.
