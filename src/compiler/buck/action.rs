@@ -202,6 +202,7 @@ struct Token {
 impl Token {
     /// Waits for a token, if the build has a jobserver: until no waiting
     /// unit outranks `unit` (see [`super::priority`]).
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn take(project: &Path, unit: Option<&str>) -> CargoResult<Option<Token>> {
         let path = project.join(JOBSERVER);
         if !cfg!(unix) || !path.exists() {

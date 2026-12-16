@@ -694,6 +694,7 @@ fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
 
 /// Runs `buck2 build` for `targets` and returns each one's output directory,
 /// relative to buck2's project, `root`.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,

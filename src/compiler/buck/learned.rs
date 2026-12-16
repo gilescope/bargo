@@ -301,7 +301,8 @@ impl Learned {
         // Readable by its owner alone, as git never checks a file out: see [`planted`].
         #[cfg(unix)]
         std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to restrict `{}`", self.path.display()))
+            .with_context(|| format!("failed to restrict `{}`", self.path.display()))?;
+        Ok(())
     }
 
     /// Puts `packages` in [`RECORD`] at this commit, replacing what was
