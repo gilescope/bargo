@@ -81,14 +81,52 @@ pub(super) fn priorities(graph: &Value, costs: &BTreeMap<String, u64>) -> BTreeM
     names.iter().map(|n| (*n).to_owned()).zip(longest).collect()
 }
 
-/// What compiling the crate whose root is `root` costs, in bytes of Rust:
-/// those in the root's directory and below, but not another package's or a
-/// build's. A root in `package`'s own directory, as `build.rs` is, sits
-/// beside every other target's directory, so counts alone.
+/// A unit's name, its crate's root file and its package's directory.
+pub(super) type Root = (String, PathBuf, PathBuf);
+
+/// What each unit costs to build, estimated by the size of its crate's
+/// source: closer than cargo's one cost for all, and known before the first
+/// build.
+pub(super) fn costs(roots: &[Root]) -> BTreeMap<String, u64> {
+    let start = std::time::Instant::now();
+    let mut sizes = BTreeMap::new();
+    let mut costs = BTreeMap::new();
+    for (name, root, package) in roots {
+        let size = *sizes
+            .entry(root)
+            .or_insert_with(|| source_size(root, package));
+        costs.insert(name.clone(), size);
+    }
+    let took = start.elapsed();
+    tracing::debug!("costs of {} crate roots estimated in {took:?}", sizes.len());
+    costs
+}
+
+/// What compiling the crate whose root is `root` costs, in bytes of Rust.
+/// A `lib.rs` or `main.rs` counts its directory and below, but not `bin/`,
+/// another package's or a build's; any other root, as `src/bin/a.rs` or
+/// `tests/x.rs`, counts itself and its own directory (`src/bin/a/`), as its
+/// neighbours are other crates. A root in `package`'s own directory, as
+/// `build.rs` is, counts alone.
 pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
+    let file = || std::fs::metadata(root).map_or(0, |m| m.len());
     let Some(dir) = root.parent().filter(|dir| *dir != package) else {
-        return std::fs::metadata(root).map_or(0, |m| m.len());
+        return file();
     };
+    let name = root.file_name().and_then(|n| n.to_str());
+    if !matches!(name, Some("lib.rs" | "main.rs")) {
+        let own = root
+            .file_stem()
+            .map_or(0, |stem| rust_bytes(&dir.join(stem)));
+        return file() + own;
+    }
+    rust_bytes(dir)
+}
+
+/// Bytes of Rust in `dir` and below, but not in `bin/`, `target/` or
+/// another package. A link to a file counts; one to a directory is not
+/// followed, as it may lead anywhere.
+fn rust_bytes(dir: &Path) -> u64 {
     let mut size = 0;
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -96,18 +134,18 @@ pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
-            // Not followed: a link may lead anywhere.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
             if kind.is_dir() {
-                let other = path.join("Cargo.toml").exists();
-                if !other && entry.file_name() != "target" {
+                let skip = matches!(entry.file_name().to_str(), Some("bin" | "target"));
+                if !skip && !path.join("Cargo.toml").exists() {
                     dirs.push(path);
                 }
-            } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
-                size += entry.metadata().map_or(0, |m| m.len());
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let meta = std::fs::metadata(&path);
+                size += meta.ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
             }
         }
     }
@@ -142,7 +180,7 @@ impl Broker {
     pub(super) fn start(
         project: &Path,
         pipe: &Path,
-        priorities: BTreeMap<String, u64>,
+        priorities: impl FnOnce() -> BTreeMap<String, u64> + Send + 'static,
     ) -> CargoResult<Broker> {
         let dir = tempfile::Builder::new()
             .prefix("bargo")
@@ -165,7 +203,8 @@ impl Broker {
             stop: AtomicBool::new(false),
         });
         let accepting = Arc::clone(&shared);
-        std::thread::spawn(move || accept(&listener, &accepting, &priorities));
+        // Those that come first wait in the socket's backlog meanwhile.
+        std::thread::spawn(move || accept(&listener, &accepting, &priorities()));
         let giving = Arc::clone(&shared);
         std::thread::spawn(move || give(reader, &giving));
         let record = project.join(BROKER);
@@ -345,8 +384,20 @@ mod tests {
         write("src/nested/Cargo.toml", 10);
         write("src/nested/src/lib.rs", 1000);
         write("src/target/debug/build/out.rs", 1000);
+        // Other targets' roots, each its own crate.
+        write("src/bin/a.rs", 20);
+        write("src/bin/a/helper.rs", 5);
+        write("src/bin/b.rs", 1000);
+        write("tests/x.rs", 3);
+        write("tests/y.rs", 1000);
+        // A module that is a link, as generated source may be.
+        write("gen/real.rs", 30);
+        std::os::unix::fs::symlink(package.join("gen/real.rs"), package.join("src/m/gen.rs"))
+            .unwrap();
         let size = |root: &str| source_size(&package.join(root), package);
-        assert_eq!(size("src/lib.rs"), 150);
+        assert_eq!(size("src/lib.rs"), 180);
+        assert_eq!(size("src/bin/a.rs"), 25);
+        assert_eq!(size("tests/x.rs"), 3);
         // A root in the package's directory, beside its other targets'
         // directories: itself alone.
         assert_eq!(size("build.rs"), 7);
@@ -375,7 +426,7 @@ mod tests {
             ("high".to_owned(), 9),
             ("mid".to_owned(), 5),
         ]);
-        let broker = Broker::start(dir.path(), &pipe, priorities).unwrap();
+        let broker = Broker::start(dir.path(), &pipe, move || priorities).unwrap();
 
         let (sent, got) = std::sync::mpsc::channel();
         for unit in ["low", "high", "mid"] {

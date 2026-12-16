@@ -652,23 +652,14 @@ fn learn_reads(
     Ok(())
 }
 
-/// What each unit costs to build, estimated by the size of its crate's
-/// source: closer than cargo's one cost for all, and known before the first
-/// build.
+/// Each unit's crate root and package directory, for [`priority::costs`].
 #[cfg(unix)]
-fn costs(units: &BTreeMap<String, &Unit>) -> BTreeMap<String, u64> {
-    let mut sizes = BTreeMap::new();
-    let mut costs = BTreeMap::new();
-    for (name, unit) in units {
-        let Some(root) = unit.target.src_path().path() else {
-            continue;
-        };
-        let size = *sizes
-            .entry(root)
-            .or_insert_with(|| priority::source_size(root, unit.pkg.root()));
-        costs.insert(name.clone(), size);
-    }
-    costs
+fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
+    let root = |(name, unit): (&String, &&Unit)| {
+        let path = unit.target.src_path().path()?;
+        Some((name.clone(), path.to_owned(), unit.pkg.root().to_owned()))
+    };
+    units.iter().filter_map(root).collect()
 }
 
 /// Runs `buck2 build` for `targets` and returns each one's output directory,
@@ -702,7 +693,10 @@ fn run_buck2(
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
-            let priorities = priority::priorities(graph, &costs(units));
+            // Found on the broker's thread, while buck2 starts: some 0.4 s
+            // of reading directories for midnight-node's 1427 crates.
+            let (graph, roots) = (graph.clone(), roots(units));
+            let priorities = move || priority::priorities(&graph, &priority::costs(&roots));
             Some(priority::Broker::start(root, &jobserver.path, priorities)?)
         }
         None => None,
