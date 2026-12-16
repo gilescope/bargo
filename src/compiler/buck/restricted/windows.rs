@@ -28,8 +28,9 @@ use windows_sys::Win32::Security::{
     InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TokenDefaultDacl, TokenIntegrityLevel, WRITE_RESTRICTED,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenDefaultDacl, TokenGroups,
+    TokenIntegrityLevel, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
@@ -134,7 +135,8 @@ pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
 /// The token an action runs with: the user's, at Low integrity, so it may
 /// write nothing labelled above Low (most of the user's files) nor reach
 /// into the user's other processes, and write-restricted, so it may write
-/// only where an ACL also names `restriction` ([`grant`]) or `RESTRICTED`.
+/// only where an ACL also names `restriction` ([`grant`]), `RESTRICTED` or
+/// its logon session, which files' ACLs seldom name and Low cannot write.
 /// It reads as the user does, and reaches the network.
 fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     let failed = "failed to make a restricted token for an action";
@@ -146,11 +148,19 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     }
     // SAFETY: a new handle, owned from here on.
     let own = unsafe { OwnedHandle::from_raw_handle(own) };
-    let sids =
-        [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()].map(|sid| SID_AND_ATTRIBUTES {
+    // The logon SID too, as Chromium's sandbox restricts its tokens to it:
+    // a session's named objects are made in a directory that grants it,
+    // and nothing else this token is restricted to (`rustc_errors`).
+    let groups = token_info(&own, TokenGroups).context(failed)?;
+    let logon = logon_sid(&groups);
+    let sids: Vec<_> = [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()]
+        .into_iter()
+        .chain(logon)
+        .map(|sid| SID_AND_ATTRIBUTES {
             Sid: sid,
             Attributes: 0,
-        });
+        })
+        .collect();
     let count = u32::try_from(sids.len())?;
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `own` is open with TOKEN_DUPLICATE; no SIDs disabled nor
@@ -210,38 +220,9 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
 /// object (rustc's `rustc_errors` mutex). Its default DACL now also grants
 /// `restriction`, as Chromium's sandbox grants its restricted SID.
 fn own_objects(token: &OwnedHandle, restriction: &Restriction) -> CargoResult<()> {
-    let mut size = 0;
-    // SAFETY: a null buffer asks only for the size, written to `size`; this
-    // first call fails by design.
-    unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenDefaultDacl,
-            std::ptr::null_mut(),
-            0,
-            &mut size,
-        )
-    };
-    // `u64`s, for the structure's and its ACL's alignment.
-    let mut buffer = vec![0_u64; usize::try_from(size)?.div_ceil(8).max(1)];
-    let length = u32::try_from(buffer.len() * 8)?;
-    // SAFETY: `buffer` has room for `length` bytes, at least the `size` asked
-    // for; it is filled with a `TOKEN_DEFAULT_DACL` whose ACL lies within it.
-    let read = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenDefaultDacl,
-            buffer.as_mut_ptr().cast(),
-            length,
-            &mut size,
-        )
-    };
-    if read == 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(err).context("GetTokenInformation refused the default DACL");
-    }
-    // SAFETY: filled above with a `TOKEN_DEFAULT_DACL`, read while `buffer`
-    // lives.
+    let buffer = token_info(token, TokenDefaultDacl)?;
+    // SAFETY: filled by `token_info` with a `TOKEN_DEFAULT_DACL`, read while
+    // `buffer` lives.
     let dacl = unsafe { (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
     let Some(acl) = merged(dacl, restriction, GENERIC_ALL, NO_INHERITANCE)? else {
         return Ok(());
@@ -264,6 +245,60 @@ fn own_objects(token: &OwnedHandle, restriction: &Restriction) -> CargoResult<()
         return Err(err).context("SetTokenInformation refused the default DACL");
     }
     Ok(())
+}
+
+/// `class` of `token`'s information, as `u64`s for its alignment: the
+/// structure first, what it points to after it.
+fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> CargoResult<Vec<u64>> {
+    let mut size = 0;
+    // SAFETY: a null buffer asks only for the size, written to `size`; this
+    // first call fails by design.
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    let mut buffer = vec![0_u64; usize::try_from(size)?.div_ceil(8).max(1)];
+    let length = u32::try_from(buffer.len() * 8)?;
+    // SAFETY: `buffer` has room for `length` bytes, at least the `size`
+    // asked for.
+    let read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut size,
+        )
+    };
+    if read == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(err).context("GetTokenInformation refused");
+    }
+    Ok(buffer)
+}
+
+/// `SE_GROUP_LOGON_ID`: the group that is the logon session's SID.
+const GROUP_LOGON_ID: u32 = 0xC000_0000;
+
+/// The logon session's SID among `groups` (`TokenGroups` from
+/// [`token_info`]), pointing into it.
+fn logon_sid(groups: &[u64]) -> Option<PSID> {
+    let groups: *const TOKEN_GROUPS = groups.as_ptr().cast();
+    // SAFETY: `groups` holds a `TOKEN_GROUPS` of `GroupCount` entries, laid
+    // out from `Groups`, each naming a SID within the same buffer.
+    unsafe {
+        let count = usize::try_from((*groups).GroupCount).ok()?;
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..count)
+            .map(|i| *first.add(i))
+            .find(|group| group.Attributes & GROUP_LOGON_ID == GROUP_LOGON_ID)
+            .map(|group| group.Sid)
+    }
 }
 
 /// Memory `LocalAlloc` gave a security call's result, freed on drop.
@@ -930,7 +965,7 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
         });
     match report {
         Ok(out) => [
-            b"\nbargo's probe of the action's token:\n".as_slice(),
+            format!("\nbargo's probe of the action's token ({}):\n", out.status).as_bytes(),
             &out.stdout,
             &out.stderr,
         ]
