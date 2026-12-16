@@ -592,7 +592,7 @@ fn links_metadata_reaches_dependent_build_script() {
 }
 
 #[cargo_test]
-fn build_script_env_is_learned_into_bargo_lock() {
+fn build_script_env_is_learned() {
     require_buck!();
     let p = project()
         .file(
@@ -624,10 +624,10 @@ fn build_script_env_is_learned_into_bargo_lock() {
     // from the script's output, records it, and runs the script again with it.
     buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
     p.process(p.bin("setting")).with_stdout_data("one\n").run();
-    let lock = p.read_file("Bargo.lock");
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
-        lock.contains("BARGO_TEST_SETTING"),
-        "Bargo.lock does not record the variable:\n{lock}"
+        learned.contains("BARGO_TEST_SETTING"),
+        "the variable is not recorded:\n{learned}"
     );
 
     // From then on the variable's value is part of the script's cache key.
@@ -648,12 +648,22 @@ fn plaintext_cache_on_another_host_is_refused() {
         .run();
 }
 
+/// A copy of a package, in another repository, starts from what the
+/// package's source was learned to read: its script is keyed as before at
+/// once, and comes from the cache instead of running again to be learned.
 #[cargo_test]
-fn bargo_lock_is_not_an_input_of_the_root_package() {
+fn a_copy_of_a_package_starts_from_what_its_source_learned() {
     require_buck!();
     // The cache outlives the test run: without something new to compile, an
     // earlier run's upload would hide a miss.
     let main = format!(r#"fn main() {{ println!("rootpkg {}"); }}"#, nonce());
+    // Outside both copies: learned, it runs the script again.
+    let outside = paths::root().join("copied.txt");
+    std::fs::write(&outside, "copied\n").unwrap();
+    let script = format!(
+        "fn main() {{ /* {} */ std::fs::read({outside:?}).unwrap(); }}",
+        nonce()
+    );
     let package = |name: &str| {
         project()
             .at(name)
@@ -667,20 +677,26 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
                 "#,
             )
             .file("src/main.rs", &main)
-            // Something to learn, so that a `Bargo.lock` is written.
-            .file(
-                "build.rs",
-                r#"fn main() { println!("cargo::rerun-if-env-changed=ROOTPKG_7141"); }"#,
-            )
+            .file("build.rs", &script)
+            .build()
     };
-    // The first checkout builds before its `Bargo.lock` exists.
-    let a = package("a").build();
+    // Not the repository the tests run in, nor one another's.
+    let repository = |p: &Project| {
+        git(&p.root(), &["init", "-q"]);
+        git(&p.root(), &["add", "."]);
+        git(
+            &p.root(),
+            &["commit", "-q", "-m", &p.root().display().to_string()],
+        );
+    };
+    let a = package("a");
+    repository(&a);
     buck(&a, "build").run();
-    let lock = a.read_file("Bargo.lock");
 
-    // The second has one from the start, as a clone of a repository does.
-    let b = package("b").file("Bargo.lock", &lock).build();
+    let b = package("b");
+    repository(&b);
     buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned[..]")
         // Compile the script, run it, compile the binary: all from the cache.
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -725,49 +741,47 @@ fn reads_outside(outside: &std::path::Path) -> Project {
         .build()
 }
 
-/// Where this machine's paths that a checkout's build scripts look at are
-/// recorded: with the checkout, never shared with others.
-fn observed_file(p: &Project) -> std::path::PathBuf {
-    p.root().join("target/bargo/.bargo/observed.toml")
+/// Where what a checkout's build scripts were learned to read is recorded:
+/// in its target directory, never in the workspace.
+fn learned_file(p: &Project) -> std::path::PathBuf {
+    p.root().join("target/bargo/.bargo/learned.toml")
 }
 
-/// Writes [`observed_file`] as bargo does: readable by its owner alone.
-fn write_observed(p: &Project, text: &str) {
-    let path = observed_file(p);
+/// Writes [`learned_file`] as bargo does: readable by its owner alone.
+fn write_learned(p: &Project, text: &str) {
+    let path = learned_file(p);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// `Bargo.lock` is committed, so whoever wrote the repository wrote it: a
-/// path in it outside the workspace would be read and keyed on any machine
-/// that builds the repository, so it is refused.
+/// bargo writes nothing into the workspace, so a `Bargo.lock` there came
+/// with the repository: it is not read, and a path it names is never keyed.
 #[cargo_test]
-fn bargo_lock_naming_a_path_outside_the_workspace_is_refused() {
+fn a_bargo_lock_in_the_workspace_is_not_read() {
     require_buck!();
     let outside = paths::root().join("outside.txt");
     std::fs::write(&outside, "secret\n").unwrap();
-    let p = reads_outside(&outside);
-    let absolute = format!("{:?}", outside.canonicalize().unwrap());
-    for read in [absolute.as_str(), "\"../outside.txt\""] {
-        p.change_file(
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("planted", "0.1.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .file(
             "Bargo.lock",
             &format!(
-                "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{read}]\n"
+                "version = 1\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+                 read = [{:?}, \"../outside.txt\"]\n",
+                outside.canonicalize().unwrap()
             ),
-        );
-        buck(&p, "build")
-            .with_status(101)
-            .with_stderr_contains(
-                "[ERROR] `[..]Bargo.lock` lists `[..]outside.txt` as read by `nosy 0.1.0`, \
-                 outside the workspace",
-            )
-            .run();
-    }
+        )
+        .build();
+    buck(&p, "build -v")
+        .with_stderr_does_not_contain("[..]outside.txt[..]")
+        .run();
 }
 
-/// [`observed_file`] holds this machine's paths, so only bargo may write it.
+/// [`learned_file`] holds this machine's paths, so only bargo may write it.
 /// Git checks files out readable by all, never as bargo writes this one: one
 /// that came with the checkout is ignored, not trusted.
 #[cfg(unix)]
@@ -778,7 +792,7 @@ fn observed_file_bargo_did_not_write_is_ignored() {
         .file("Cargo.toml", &basic_manifest("planted", "0.1.0"))
         .file("src/main.rs", "fn main() {}")
         .build();
-    let path = observed_file(&p);
+    let path = learned_file(&p);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let planted = "version = 1\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
                    read = [\"/etc/hosts\"]\n";
@@ -786,7 +800,7 @@ fn observed_file_bargo_did_not_write_is_ignored() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     buck(&p, "build")
-        .with_stderr_contains("[WARNING] ignored `[..]observed.toml`: bargo did not write it[..]")
+        .with_stderr_contains("[WARNING] ignored `[..]learned.toml`: bargo did not write it[..]")
         .run();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "rewritten as bargo's own");
@@ -1152,7 +1166,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
     let outside = paths::root().join("outside.txt");
     std::fs::write(&outside, "first\n").unwrap();
     let p = reads_outside(&outside);
-    write_observed(
+    write_learned(
         &p,
         &format!(
             "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
@@ -1171,8 +1185,8 @@ fn path_in_observed_file_is_readable_and_keyed() {
     p.process(p.bin("nosy")).with_stdout_data(second).run();
 }
 
-/// A checkout with no `Bargo.lock` starts from what another checkout on
-/// this machine learned, so its scripts are keyed as there at once and come
+/// A new checkout starts from what another checkout on this machine
+/// learned, so its scripts are keyed as there at once and come
 /// from the cache, instead of running to be learned again.
 #[cargo_test]
 fn a_new_checkout_starts_from_what_another_learned() {
@@ -1271,10 +1285,9 @@ fn git_clone(from: &Project, name: &str) -> Project {
     p
 }
 
-/// Only a checkout of the same repository starts from what another learned:
-/// another project's packages of the same names read its own files, which
-/// would be written into this one's `Bargo.lock`. Outside git there is no
-/// telling projects apart, so nothing is shared.
+/// Only a package of the same source starts from what another learned:
+/// another project's package of the same name and version reads its own
+/// files, whose paths would be keyed here.
 #[cargo_test]
 fn another_repository_s_reads_do_not_start_a_checkout() {
     if let Some(reason) = seal_skip_reason() {
@@ -1310,10 +1323,10 @@ fn another_repository_s_reads_do_not_start_a_checkout() {
     let c = peeks("c", "fn main() {}");
     for p in [&b, &c] {
         buck(p, "build").run();
-        let lock = std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
+        let learned = std::fs::read_to_string(learned_file(p)).unwrap_or_default();
         assert!(
-            !lock.contains("shared.txt"),
-            "another project's read: {lock}"
+            !learned.contains("shared.txt"),
+            "another project's read: {learned}"
         );
     }
 }
@@ -1373,8 +1386,8 @@ fn a_new_checkout_starts_from_what_was_learned_at_its_commit() {
     b.process(b.bin("peeks")).with_stdout_data(one).run();
 }
 
-/// A checkout that learned nothing new still shares what it knows for its
-/// commit, as one whose `Bargo.lock` predates the machine's record does.
+/// A checkout that learned nothing new still shares what it knows, as one
+/// whose own record predates the machine's does.
 #[cargo_test]
 fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
     if let Some(reason) = seal_skip_reason() {
@@ -1403,8 +1416,8 @@ fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
     git::add(&repo);
     git::commit(&repo);
     buck(&a, "build").run();
-    // As if `a` were built by a bargo that kept no record: it learns nothing
-    // new from here on, its Bargo.lock knowing it all.
+    // As if the machine's record were lost: `a` learns nothing new from here
+    // on, its own record knowing it all.
     let learned = paths::home().join(".cargo/bargo-learned.toml");
     std::fs::remove_file(&learned).unwrap();
     std::fs::remove_dir_all(a.root().join("target")).unwrap();
@@ -1414,10 +1427,12 @@ fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
 }
 
 /// cargo and rustup look for configuration in every directory above the
-/// workspace. Those reads are recorded relative to it, so a project elsewhere
-/// with packages of the same names never has them in its key.
+/// workspace. Every script's key holds those lookups, relative to the
+/// workspace, without learning them: learned, they would name how deep one
+/// checkout sits, and a project elsewhere with packages of the same names
+/// would have them in its key.
 #[cargo_test]
-fn reads_above_the_workspace_are_recorded_relative_to_it() {
+fn reads_above_the_workspace_are_keyed_without_learning() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -1441,10 +1456,15 @@ fn reads_above_the_workspace_are_recorded_relative_to_it() {
     };
     let one = looks_up("one/ws");
     buck(&one, "build")
-        .with_stderr_contains("[..]Learned build script of `up` reads `../.cargo/config.toml`[..]")
+        .with_stderr_does_not_contain("[..]Learned[..]")
         .run();
-    let lock = std::fs::read_to_string(one.root().join("Bargo.lock")).unwrap();
-    assert!(lock.contains("\"../.cargo/config.toml\""), "{lock}");
+    one.process(one.bin("up")).with_stdout_data("false\n").run();
+    // Keyed on it, though never learned: its script runs again.
+    let config = one.root().join("../.cargo/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "# nothing\n").unwrap();
+    buck(&one, "build").run();
+    one.process(one.bin("up")).with_stdout_data("true\n").run();
 
     let two = looks_up("two/ws");
     buck(&two, "build -v")
@@ -1607,8 +1627,7 @@ fn bargo_itself_is_not_learned_as_a_script_s_read() {
     let exe = crate::utils::cargo_exe();
     let dir = exe.parent().unwrap();
     let bargo = [exe.clone(), dir.to_path_buf(), dir.join("Info.plist")];
-    let recorded = std::fs::read_to_string(observed_file(&p)).unwrap_or_default()
-        + &std::fs::read_to_string(p.root().join("Bargo.lock")).unwrap_or_default();
+    let recorded = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
     let recorded: Vec<_> = bargo
         .iter()
         .filter(|path| recorded.contains(&format!("\"{}\"", path.display())))
@@ -1632,13 +1651,37 @@ fn build_script_read_outside_the_workspace_is_learned() {
         .with_stderr_contains("[..]build script of `nosy`[..]outside.txt[..]")
         .run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
-    // A path outside the workspace is this machine's, not the project's.
-    let observed = std::fs::read_to_string(observed_file(&p)).unwrap();
+    let observed = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
         observed.contains("outside.txt"),
         "the path is not recorded:\n{observed}"
     );
-    assert!(!p.root().join("Bargo.lock").exists());
+}
+
+/// A path above the workspace is this machine's, not the workspace's: it
+/// is learned as the path it is, not as `../` from the workspace, which
+/// would name another file in a checkout elsewhere.
+#[cargo_test]
+fn build_script_read_above_the_workspace_is_learned_as_this_machine_s() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    std::fs::write(paths::root().join("above.txt"), "above\n").unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../above.txt")).unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("above", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    let above = paths::root().join("above.txt").canonicalize().unwrap();
+    assert!(learned.contains(&format!("{above:?}")), "{learned}");
+    assert!(!learned.contains("\"../above.txt\""), "{learned}");
 }
 
 #[cargo_test]
@@ -1669,8 +1712,10 @@ fn build_script_reads_of_downloaded_sources_are_not_learned() {
     }
 }
 
+/// `--locked` is about `Cargo.lock`: what a build script reads is still
+/// learned, into the target directory.
 #[cargo_test]
-fn build_script_read_outside_its_package_is_refused_when_locked() {
+fn build_script_read_outside_its_package_is_learned_when_locked() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -1689,22 +1734,10 @@ fn build_script_read_outside_its_package_is_refused_when_locked() {
     let p = project()
         .file(
             "Cargo.toml",
-            r#"
-                [workspace]
-                resolver = "3"
-                members = ["nosy"]
-            "#,
+            "[workspace]\nresolver = \"3\"\nmembers = [\"nosy\"]\n",
         )
         .file("shared.txt", "shared\n")
-        .file(
-            "nosy/Cargo.toml",
-            r#"
-                [package]
-                name = "nosy"
-                version = "0.1.0"
-                edition = "2024"
-            "#,
-        )
+        .file("nosy/Cargo.toml", &basic_manifest("nosy", "0.1.0"))
         .file("nosy/build.rs", &script)
         .file(
             "nosy/src/main.rs",
@@ -1712,23 +1745,15 @@ fn build_script_read_outside_its_package_is_refused_when_locked() {
         )
         .build();
     p.cargo("generate-lockfile").run();
-    // --locked holds an existing `Bargo.lock`; a missing one would be written.
-    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
 
-    // A file elsewhere in the workspace is the project's business, and
-    // `Bargo.lock` is where it would be recorded.
     buck(&p, "build --locked")
-        .with_status(101)
-        .with_stderr_contains("[..]build script of `nosy`[..]shared.txt[..]")
-        .with_stderr_contains("[..]--locked[..]")
+        .with_stderr_contains("[..]Learned build script of `nosy` reads `shared.txt`[..]")
         .run();
-
-    buck(&p, "build").run();
     p.process(p.bin("nosy")).with_stdout_data("shared\n").run();
-    let lock = p.read_file("Bargo.lock");
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
-        lock.contains("read = [\"shared.txt\"]"),
-        "Bargo.lock does not record the path relative to the workspace:\n{lock}"
+        learned.contains("\"shared.txt\""),
+        "the path is not recorded relative to the workspace:\n{learned}"
     );
 }
 
@@ -1770,7 +1795,7 @@ fn check_for_a_missing_file_is_recorded_and_keyed() {
     // would be served from the cache after the file had appeared.
     buck(&p, "build").run();
     p.process(p.bin("peeks")).with_stdout_data("false\n").run();
-    let observed = std::fs::read_to_string(observed_file(&p)).unwrap();
+    let observed = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
         observed.contains("maybe.txt"),
         "the path that was looked for is not recorded:\n{observed}"
@@ -3301,11 +3326,8 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     git(&a.root(), &["add", "."]);
     git(&a.root(), &["commit", "-q", "-m", "first"]);
     buck(&a, "build").run();
-    // What the build learned about the workspace, committed as a project would.
-    git(&a.root(), &["add", "Bargo.lock"]);
-    git(&a.root(), &["commit", "-q", "-m", "learned"]);
-    buck(&a, "build").run();
 
+    // What `a` learned reaches the clone through this machine's record.
     let b = paths::root().join("b");
     git(&paths::root(), &["clone", "-q", "a", "b"]);
     let b = Project::from_template(&b);
@@ -3569,7 +3591,7 @@ fn doc_builds_with_buck2_by_default() {
     assert!(p.root().join("target/doc/app/index.html").is_file());
 }
 
-/// A script that reads `BARGO_TEST_SETTING`, which bargo learns into `Bargo.lock`.
+/// A script that reads `BARGO_TEST_SETTING`, which bargo learns.
 fn setting_project(name: &str) -> Project {
     let p = project()
         .at(name)
@@ -3593,38 +3615,8 @@ fn setting_project(name: &str) -> Project {
             r#"fn main() { println!("{}", env!("SETTING")); }"#,
         )
         .build();
-    // --locked is about Bargo.lock here, not Cargo.lock.
     p.cargo("generate-lockfile").run();
     p
-}
-
-/// CI builds with --locked, and a project new to bargo has no `Bargo.lock`:
-/// writing one changes nothing that is built, so it is written, with a nudge.
-#[cargo_test]
-fn locked_writes_a_missing_bargo_lock_with_a_warning() {
-    require_buck!();
-    let p = setting_project("first");
-    buck(&p, "build --locked")
-        .env("BARGO_TEST_SETTING", "one")
-        .with_stderr_contains("[WARNING] wrote `Bargo.lock`, new, although --locked was passed[..]")
-        .run();
-    assert!(p.read_file("Bargo.lock").contains("BARGO_TEST_SETTING"));
-}
-
-/// Once `Bargo.lock` exists, --locked keeps it as it is: a script newly
-/// reading something stops a CI build.
-#[cargo_test]
-fn locked_refuses_to_change_an_existing_bargo_lock() {
-    require_buck!();
-    let p = setting_project("second");
-    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
-    buck(&p, "build --locked")
-        .env("BARGO_TEST_SETTING", "one")
-        .with_status(101)
-        .with_stderr_contains(
-            "[ERROR] cannot update the lock file `[..]Bargo.lock` because --locked was passed[..]",
-        )
-        .run();
 }
 
 /// A workspace that is a buck2 project of its own builds on buck2 too:
@@ -3643,18 +3635,69 @@ fn own_buckconfig_is_left_alone() {
 }
 
 /// Upstream may not want bargo's files: a build leaves nothing in the
-/// workspace but `Bargo.lock` and the target directory.
+/// workspace but the target directory, even when it learns something.
 #[cargo_test]
-fn a_build_leaves_only_bargo_lock_and_target() {
+fn a_build_leaves_only_target() {
     require_buck!();
-    let p = workspace("foo", "13").build();
+    let p = setting_project("leaves");
     let before = entries(&p.root());
-    buck(&p, "build").run();
+    buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(learned.contains("BARGO_TEST_SETTING"), "{learned}");
     buck(&p, "doc").run();
-    let mut added: Vec<String> = entries(&p.root()).difference(&before).cloned().collect();
-    // Only a build script's reads go in `Bargo.lock`, and this has none.
-    added.retain(|name| name != "Cargo.lock" && name != "Bargo.lock");
+    let added: Vec<String> = entries(&p.root()).difference(&before).cloned().collect();
     assert_eq!(added, ["target"]);
+}
+
+/// A package built alone in a new checkout does not stop the others from
+/// starting from what was learned of them: the full build after it learns
+/// nothing, instead of running their scripts again round after round.
+#[cargo_test]
+fn building_one_package_first_does_not_stop_the_rest_starting_from_what_was_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\", \"alone\"]\n")
+        .file("shared.txt", &shared)
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                    let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                    println!("cargo::rustc-env=SHARED={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+        .file("alone/Cargo.toml", &basic_manifest("alone", "0.1.0"))
+        .file("alone.txt", "alone\n")
+        .file("alone/build.rs", "fn main() {}")
+        .file("alone/src/main.rs", "fn main() {}")
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+
+    let b = git_clone(&a, "b");
+    // Something new to learn in the package built alone.
+    b.change_file(
+        "alone/build.rs",
+        r#"fn main() { std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../alone.txt")).unwrap(); }"#,
+    );
+    buck(&b, "build -p alone")
+        .with_stderr_contains("[..]Learned build script of `alone` reads `alone.txt`[..]")
+        .run();
+    buck(&b, "build")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(shared).run();
 }
 
 /// Every name in `dir`, its subdirectories' included, relative to it; not

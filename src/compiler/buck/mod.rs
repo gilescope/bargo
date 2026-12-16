@@ -12,7 +12,7 @@
 //! - the workspace root becomes [`action::ROOT`], resolved when the action runs.
 //!
 //! The buck2 project is in the target directory, so that a build leaves no
-//! files in the workspace but `Bargo.lock`. buck2 then tracks none of the
+//! files in the workspace. buck2 then tracks none of the
 //! workspace's files: a digest of each package's directory ([`tree`]) is in
 //! the command of its units instead.
 //!
@@ -33,7 +33,7 @@ mod doc;
 mod durations;
 #[cfg(unix)]
 mod handoff;
-mod lockfile;
+mod learned;
 #[cfg(unix)]
 mod priority;
 mod report;
@@ -67,7 +67,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use self::apply::Plan;
-use self::lockfile::BargoLock;
+use self::learned::Learned;
 use super::BuildContext;
 use super::BuildOutput;
 use super::CompileKind;
@@ -90,6 +90,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::PackageId;
 use crate::workspace::TargetKind;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
@@ -123,8 +124,8 @@ const SHOW_BUCK2_ENV: &str = "BARGO_SHOW_BUCK2";
 /// Extra arguments for `buck2` itself, before `build`; whitespace-separated.
 const BUCK2_ARGS_ENV: &str = "BARGO_BUCK2_ARGS";
 /// How build scripts are watched. Unset, the paths a script looks at are
-/// recorded in `Bargo.lock` and join its cache key. `strict` denies it what
-/// `Bargo.lock` does not list, and records nothing. `off` does neither.
+/// learned and join its cache key. `strict` denies it what was not learned,
+/// and learns nothing. `off` does neither.
 const SEAL_ENV: &str = "BARGO_SEAL";
 /// `off` runs actions unconfined: `seal::confinement` on macOS, Landlock
 /// (`action::landlock`) on Linux. Read from the process's environment only,
@@ -353,10 +354,19 @@ fn build(
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
-    let repo = git_repo(root);
     refuse_links(project)?;
-    let mut lock = BargoLock::load(&runner.bcx.ws, &git_head(root), repo.as_deref(), project)?;
-    lock.seed(units.values().map(|unit| unit.pkg.package_id()));
+    // Digests of the packages' directories: the workspace is listed once.
+    let mut trees = tree::Trees::default();
+    trees.identity(root)?;
+    let mut lock = Learned::load(gctx, project, &git_head(root))?;
+    let mut sources = BTreeMap::new();
+    for unit in units.values() {
+        let id = unit.pkg.package_id();
+        if !sources.contains_key(&id) {
+            sources.insert(id, source(&mut trees, id, unit.pkg.root())?);
+        }
+    }
+    lock.seed(sources);
 
     // Scripts replaced by a `links` override never run: their output is already known.
     let overridden: BTreeSet<&str> = units
@@ -419,7 +429,7 @@ fn build(
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
-        let graph = export(runner, &units, &all, &overridden, &lock, &docs)?;
+        let graph = export(runner, &units, &all, &overridden, &lock, &mut trees, &docs)?;
         write_project(runner, project, cache.as_ref(), &graph)?;
         recorder.ready()?;
         let failed = project.join(action::FAILED);
@@ -583,6 +593,35 @@ const UPWARD: &[&str] = &[
     "rust-toolchain.toml",
 ];
 
+/// Whether `path` is one of the [`UPWARD`] lookups, as `../`s from the
+/// workspace: learned by an older bargo, now given by [`upward_reads`].
+fn is_upward(path: &str) -> bool {
+    let rest = path.trim_start_matches("../");
+    rest.len() != path.len() && UPWARD.contains(&rest)
+}
+
+/// Every [`UPWARD`] lookup above `ws` and what is there, for a sealed
+/// script's key: any script that runs cargo makes them. Not learned, as how
+/// deep a checkout sits is its own. A `.cargo` directory counts only as
+/// there or not, as cargo only checks for it: its listing changes as tools
+/// write to `~/.cargo`, and the files read in it are keyed themselves.
+fn upward_reads(ws: &Path) -> CargoResult<Vec<String>> {
+    let mut reads = Vec::new();
+    for (up, dir) in ws.ancestors().skip(1).enumerate() {
+        let ups = "../".repeat(up + 1);
+        for name in UPWARD {
+            let path = dir.join(name);
+            let at = match *name {
+                ".cargo" if path.is_dir() => "dir".to_owned(),
+                ".cargo" => "absent".to_owned(),
+                _ => identity(&path)?,
+            };
+            reads.push(format!("{}/{ups}{name}={at}", action::ROOT));
+        }
+    }
+    Ok(reads)
+}
+
 /// `path` as `../`s from `ws` when it is one of the [`UPWARD`] lookups in a
 /// directory above it: what is there depends on where the checkout is, not
 /// on the machine, and absolute it would be in the key of a project elsewhere
@@ -601,7 +640,7 @@ fn upward(ws: &Path, path: &str) -> Option<String> {
 fn learn_reads(
     gctx: &GlobalContext,
     units: &BTreeMap<String, &Unit>,
-    lock: &mut BargoLock,
+    lock: &mut Learned,
     denied: BTreeMap<String, BTreeSet<String>>,
 ) -> CargoResult<()> {
     let again = denied.iter().map(|(name, paths)| {
@@ -625,26 +664,13 @@ fn learn_reads(
                 true => format!("build script of `{}` reads `{path}`", id.name()),
                 false => format!("`{}` reads `{path}`", id.name()),
             };
-            // Only what `Bargo.lock` would hold: another machine has other
-            // paths, and the flag is not about those.
-            if let Some(flag) = lock
-                .locked_flag(gctx)
-                .filter(|_| Path::new(&path).is_relative())
-            {
-                bail!(
-                    "{reads}, which `Bargo.lock` does not allow\n\
-                     note: {flag} was passed, so the path cannot be added\n\
-                     help: build without {flag} to record it, then review `Bargo.lock`"
-                );
-            }
             gctx.shell().status("Learned", reads)?;
             learned = true;
         }
     }
     if !learned {
         bail!(
-            "build scripts still report paths that `Bargo.lock` already \
-             lists for them:{again}\n\
+            "build scripts still report paths already learned for them:{again}\n\
              help: set {SEAL_ENV}=off to build without watching them"
         );
     }
@@ -669,6 +695,7 @@ fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
 
 /// Runs `buck2 build` for `targets` and returns each one's output directory,
 /// relative to buck2's project, `root`.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
@@ -794,7 +821,7 @@ fn run_buck2(
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
                 // In the workspace: recorded relative to its root.
                 let inside = path.strip_prefix(action::ROOT);
-                // `Bargo.lock` separates with `/` on every system.
+                // Recorded with `/` on every system.
                 let inside = inside.map(|p| match cfg!(windows) {
                     true => p.trim_start_matches(['/', '\\']).replace('\\', "/"),
                     false => p.trim_start_matches('/').to_owned(),
@@ -955,25 +982,14 @@ fn git_head(root: &Path) -> String {
     .clone()
 }
 
-/// The repository checked out, by its first commit: what its clones share
-/// and another project does not. `None` outside git, or in a shallow clone,
-/// whose oldest commit is wherever the clone stopped.
-fn git_repo(root: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    if git(&["rev-parse", "--is-shallow-repository"])? != "false" {
-        return None;
+/// What `id`, whose package is in `dir`, is learned of: a downloaded
+/// package is its version, from its source; the workspace's are whatever is
+/// in their directory.
+fn source(trees: &mut tree::Trees, id: PackageId, dir: &Path) -> CargoResult<String> {
+    match id.source_id().is_path() {
+        true => trees.identity(dir),
+        false => Ok(id.source_id().as_encoded_url().to_string()),
     }
-    let roots = git(&["rev-list", "--max-parents=0", "HEAD"])?;
-    roots.lines().min().map(|first| format!("commit-{first}"))
 }
 
 fn buck2_version() -> String {
@@ -1096,7 +1112,8 @@ fn export(
     units: &BTreeMap<String, &Unit>,
     known: &BTreeSet<&str>,
     overridden: &BTreeSet<&str>,
-    lock: &BargoLock,
+    lock: &Learned,
+    trees: &mut tree::Trees,
     docs: &doc::Plan<'_>,
 ) -> CargoResult<Value> {
     let gctx = runner.bcx.gctx;
@@ -1127,6 +1144,8 @@ fn export(
         .into_keys()
         .collect();
     let mut out_dirs = Vec::new();
+    // The same for every script: looked at once.
+    let above = upward_reads(runner.bcx.ws.root())?;
     for (name, unit) in units {
         if overridden.contains(name.as_str()) {
             continue;
@@ -1219,9 +1238,6 @@ fn export(
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
     }
 
-    // Digests of the packages' directories: the workspace is listed once.
-    let mut trees = tree::Trees::default();
-    trees.identity(runner.bcx.ws.root())?;
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
     let mut exported = Vec::new();
@@ -1417,7 +1433,14 @@ fn export(
             };
             reads.push(format!("{dir}={at}"));
         }
+        if sealed {
+            reads.extend(above.iter().cloned());
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            if is_upward(path) {
+                // Given above, for this checkout's depth.
+                continue;
+            }
             let name = Path::new(path).file_name().and_then(|name| name.to_str());
             // Recorded before they were given.
             if name.is_some_and(|name| seal::CARGO_CACHES.contains(&name))
@@ -1430,7 +1453,7 @@ fn export(
             let in_project = path
                 .strip_prefix(action::PROJECT)
                 .map(|rest| rest.trim_start_matches('/'));
-            let at = if path == lockfile::GIT_DIR {
+            let at = if path == learned::GIT_DIR {
                 git_head(runner.bcx.ws.root())
             } else if let Some(rest) = in_project {
                 identity(&project_dir(runner).join(rest))?

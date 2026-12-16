@@ -22,7 +22,8 @@ use sha1::Sha1;
 
 use crate::util::errors::CargoResult;
 
-/// What a build leaves in a package's directory, which is not its source:
+/// What a build, or an older bargo's, leaves in a package's directory, which
+/// is not its source:
 /// besides these, any directory holding a `CACHEDIR.TAG` (a target directory).
 const SKIPPED: &[&str] = &[
     ".git",
