@@ -40,8 +40,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
-    GetThreadDesktop,
+    CloseDesktop, CloseWindowStation, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW,
+    OpenWindowStationW, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateSemaphoreW,
@@ -1052,6 +1053,15 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
     })();
     report.push_str(&format!("session: {session:?}\n"));
     report.push_str(&format!("rustc_errors: {}\n", described("rustc_errors")));
+    // SAFETY: both return this process's and thread's own handles, not to
+    // be closed.
+    let station: HANDLE = unsafe { GetProcessWindowStation() };
+    let desktop: HANDLE = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let names = (window_name(station), window_name(desktop));
+    let described_station = described_handle(station, SE_WINDOW_OBJECT);
+    let described_desktop = described_handle(desktop, SE_WINDOW_OBJECT);
+    report.push_str(&format!("station {}: {described_station}\n", names.0));
+    report.push_str(&format!("desktop {}: {described_desktop}\n", names.1));
     if let Ok(token) = token(restriction) {
         for (class, name) in [
             (TokenRestrictedSids, "restricted to"),
@@ -1099,8 +1109,8 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
         ("Low", false, true),
     ] {
         report.push_str(&format!("as {name}:\n"));
-        let lines =
-            token_with(restriction, restrict, low).and_then(|token| impersonating(&token, &tried));
+        let lines = token_with(restriction, restrict, low)
+            .and_then(|token| impersonating(&token, &tried, &names));
         match lines {
             Ok(lines) => report.push_str(&lines),
             Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
@@ -1120,17 +1130,23 @@ fn described(name: &str) -> String {
     }
     // SAFETY: a new handle, owned from here on.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    described_handle(handle.as_raw_handle(), SE_KERNEL_OBJECT)
+}
+
+/// The object `handle`'s (of `kind`) owner, group, DACL and label, as
+/// SDDL, or why not.
+fn described_handle(handle: HANDLE, kind: SE_OBJECT_TYPE) -> String {
     let what = OWNER_SECURITY_INFORMATION
         | GROUP_SECURITY_INFORMATION
         | DACL_SECURITY_INFORMATION
         | LABEL_SECURITY_INFORMATION;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `handle` is a live mutex opened with READ_CONTROL; the
+    // SAFETY: `handle` is a live object of `kind` open for READ_CONTROL; the
     // descriptor is allocated with `LocalAlloc`, freed by `Local`.
     let read = unsafe {
         GetSecurityInfo(
-            handle.as_raw_handle(),
-            SE_KERNEL_OBJECT,
+            handle,
+            kind,
             what,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -1165,6 +1181,27 @@ fn described(name: &str) -> String {
     wide_string(text)
 }
 
+/// The window station's or desktop's name, or why not.
+fn window_name(handle: HANDLE) -> String {
+    let mut name = [0_u16; 256];
+    let mut needed = 0;
+    let size = u32::try_from(std::mem::size_of_val(&name)).unwrap_or(0);
+    // SAFETY: `handle` is a live window object; `name` has `size` bytes.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size,
+            &mut needed,
+        )
+    };
+    if read == 0 {
+        return format!("? ({})", std::io::Error::last_os_error());
+    }
+    wide_string(name.as_ptr())
+}
+
 /// The NUL-terminated wide string at `text`.
 fn wide_string(text: *const u16) -> String {
     // SAFETY: `text` is a live NUL-terminated string; read up to the NUL.
@@ -1196,7 +1233,12 @@ fn sid_strings(info: &[u64]) -> Vec<String> {
 }
 
 /// [`probe`]'s lines, from a new thread impersonating `token`.
-fn impersonating(token: &OwnedHandle, tried: &[(&str, String)]) -> CargoResult<String> {
+fn impersonating(
+    token: &OwnedHandle,
+    tried: &[(&str, String)],
+    names: &(String, String),
+) -> CargoResult<String> {
+    let names = names.clone();
     let tried: Vec<(String, String)> = tried
         .iter()
         .map(|(key, name)| ((*key).to_owned(), name.clone()))
@@ -1238,6 +1280,43 @@ fn impersonating(token: &OwnedHandle, tried: &[(&str, String)]) -> CargoResult<S
                 "ok".to_owned()
             };
             lines.push_str(&format!("  open the {key} mutex SYNCHRONIZE: {opened}\n"));
+        }
+        let station = wide(OsStr::new(&names.0));
+        for (what, access) in [
+            ("READ_CONTROL", READ_CONTROL),
+            ("use", WINDOW_STATION_USE),
+            ("all", 0x37F),
+        ] {
+            // SAFETY: `station` is NUL-terminated; a null result is an error.
+            let opened = unsafe { OpenWindowStationW(station.as_ptr(), 0, access) };
+            let result = if opened.is_null() {
+                format!("refused, {}", std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a new handle of ours, closed once.
+                unsafe { CloseWindowStation(opened) };
+                "ok".to_owned()
+            };
+            lines.push_str(&format!("  open the station {what}: {result}\n"));
+        }
+        let desktop = wide(OsStr::new(&names.1));
+        for (what, access) in [
+            ("READ_CONTROL", READ_CONTROL),
+            (
+                "read+write objects",
+                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            ),
+            ("all", 0x1FF),
+        ] {
+            // SAFETY: `desktop` is NUL-terminated; a null result is an error.
+            let opened = unsafe { OpenDesktopW(desktop.as_ptr(), 0, 0, access) };
+            let result = if opened.is_null() {
+                format!("refused, {}", std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a new handle of ours, closed once.
+                unsafe { CloseDesktop(opened) };
+                "ok".to_owned()
+            };
+            lines.push_str(&format!("  open the desktop {what}: {result}\n"));
         }
         Ok(lines)
     })
