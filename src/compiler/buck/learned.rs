@@ -45,6 +45,9 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 3: a search
+/// of PATH is learned as the tool it looked for, not each place it looked.
+const VERSION: u32 = 3;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -266,11 +269,7 @@ impl Learned {
     /// Writes [`FILE`] if this build changed it, and shares what changed in
     /// [`RECORD`]: everything, the first time at a commit.
     pub(super) fn save(mut self, gctx: &GlobalContext, buck2_version: &str) -> CargoResult<()> {
-        // Nothing learned is nothing to look up.
-        self.current.packages.retain(|p| !p.is_empty());
-        // Sorted, so the file does not depend on the order units were built in.
-        let packages = &mut self.current.packages;
-        packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        self.tidy();
         let shared = std::fs::read_to_string(&self.marker).ok();
         let first = shared.as_deref() != Some(self.commit.as_str());
         let changed: Vec<&Package> = match first {
@@ -289,10 +288,35 @@ impl Learned {
             paths::create_dir_all(self.marker.parent().unwrap())?;
             paths::write(&self.marker, &self.commit)?;
         }
+        self.write(buck2_version)
+    }
+
+    /// After a failed build: what was learned is kept for this checkout's
+    /// next build, but shared with no other until a build succeeds. Without
+    /// the marker the next successful build shares every package at its
+    /// commit, these included.
+    pub(super) fn keep(mut self, buck2_version: &str) -> CargoResult<()> {
+        self.tidy();
+        if self.current != self.loaded && self.marker.exists() {
+            paths::remove_file(&self.marker)?;
+        }
+        self.write(buck2_version)
+    }
+
+    fn tidy(&mut self) {
+        // Nothing learned is nothing to look up.
+        self.current.packages.retain(|p| !p.is_empty());
+        // Sorted, so the file does not depend on the order units were built in.
+        let packages = &mut self.current.packages;
+        packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    }
+
+    /// Writes [`FILE`], unless it already says what was learned.
+    fn write(&mut self, buck2_version: &str) -> CargoResult<()> {
         if self.current == self.loaded && self.trusted {
             return Ok(());
         }
-        self.current.version = 2;
+        self.current.version = VERSION;
         let tools = &mut self.current.tools;
         tools.insert("buck2".to_owned(), buck2_version.to_owned());
         let text = toml::to_string(&self.current).context("failed to serialize learned reads")?;
@@ -316,6 +340,12 @@ impl Learned {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut record: Record = toml::from_str(&text).unwrap_or_default();
+        // Another version's facts were learned otherwise: not carried on.
+        // Bargos of two versions on one machine empty it in turn.
+        if record.version != VERSION {
+            tracing::debug!("dropping the record of version {}", record.version);
+            record = Record::default();
+        }
         // Written before entries named their source: nothing starts from them.
         record.entries.retain(|e| !e.package.source.is_empty());
         for &package in packages {
@@ -336,7 +366,7 @@ impl Learned {
                 !drop
             });
         }
-        record.version = 2;
+        record.version = VERSION;
         let text = toml::to_string(&record).context("failed to serialize learned reads")?;
         file.set_len(0)?;
         file.rewind()?;
@@ -395,17 +425,32 @@ fn planted(path: &Path) -> Option<String> {
     None
 }
 
-/// Reads [`RECORD`]. Unreadable, it only costs script runs: empty.
+/// Reads [`RECORD`]. Unreadable, or another version's, it is empty: that
+/// only costs script runs.
 fn read_record(path: &Path) -> Record {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    toml::from_str(&text).unwrap_or_default()
+    let record: Record = toml::from_str(&text).unwrap_or_default();
+    match record.version {
+        VERSION => record,
+        version => {
+            tracing::debug!("{} is of version {version}: not read", path.display());
+            Record::default()
+        }
+    }
 }
 
-/// Reads [`FILE`]. One another version of bargo wrote that does not parse
-/// only costs script runs: it is never a reason to fail.
+/// Reads [`FILE`]. Another version's, or one that does not parse, is empty:
+/// that only costs script runs, and is never a reason to fail.
 fn read(path: &Path) -> Contents {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    toml::from_str(&text).unwrap_or_default()
+    let contents: Contents = toml::from_str(&text).unwrap_or_default();
+    match contents.version {
+        VERSION => contents,
+        version => {
+            tracing::debug!("{} is of version {version}: not read", path.display());
+            Contents::default()
+        }
+    }
 }
 
 /// The entry for `id` in `contents`, added if it has none.

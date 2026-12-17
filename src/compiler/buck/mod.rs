@@ -62,6 +62,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use anyhow::ensure;
 use cargo_util::ProcessBuilder;
 use cargo_util::Sha256;
 use cargo_util::paths;
@@ -95,6 +96,8 @@ use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use crate::workspace::PackageId;
+use crate::workspace::PackageIdSpec;
+use crate::workspace::PackageIdSpecQuery as _;
 use crate::workspace::TargetKind;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
@@ -135,6 +138,62 @@ const SEAL_ENV: &str = "BARGO_SEAL";
 /// (`action::landlock`) on Linux. Read from the process's environment only,
 /// never from configuration a repository could carry, `[env]` included.
 const CONFINE_ENV: &str = "BARGO_CONFINE";
+/// `inherit` gives actions the shell's PATH, keyed. Otherwise an action's PATH
+/// is the system's directories and links to the tools it was learned to use
+/// (`action::TOOL`), keyed by what those are. Read from the process's
+/// environment only. Always `inherit` on Windows.
+const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
+/// Tools, separated by commas, given to every unit that links, besides its
+/// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
+const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
+
+/// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
+fn inherits_path(gctx: &GlobalContext) -> CargoResult<bool> {
+    match gctx.get_env(ACTION_PATH_ENV) {
+        Ok("inherit") => Ok(true),
+        Ok("") | Err(_) => Ok(cfg!(windows)),
+        Ok(other) => bail!(
+            "{ACTION_PATH_ENV}={other} is not a setting\n\
+             help: unset it to give actions only the tools they use, or `inherit` \
+             to give them your PATH"
+        ),
+    }
+}
+
+/// The shell's PATH, a directory named relative to where bargo runs made
+/// whole: the shell finds tools from there, and actions run elsewhere.
+fn shell_path(gctx: &GlobalContext) -> std::ffi::OsString {
+    let path = gctx.get_env_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).map(|dir| match dir.is_relative() {
+        true => gctx.cwd().join(dir),
+        false => dir,
+    });
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The key of the tool `name` that the shell's PATH finds: what it is,
+/// wherever it is. Found again when the action runs: one changed between
+/// the two is cached under what it was, as any input changed mid-build is.
+fn tool_identity(
+    gctx: &GlobalContext,
+    found: &mut BTreeMap<String, String>,
+    name: &str,
+) -> CargoResult<String> {
+    if let Some(at) = found.get(name) {
+        return Ok(at.clone());
+    }
+    let at = match action::find_tool(name, &shell_path(gctx)) {
+        Some(tool) => identity(&tool)?,
+        None => "absent".to_owned(),
+    };
+    found.insert(name.to_owned(), at.clone());
+    Ok(at)
+}
+
+/// Packages whose actions run unconfined, as `-p` names them, separated by
+/// commas: trusted as cargo trusts every package. From the process's
+/// environment only, as [`CONFINE_ENV`] is.
+const UNCONFINED_ENV: &str = "BARGO_UNCONFINED";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
 const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
@@ -432,11 +491,11 @@ fn build(
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
     let recorder = timing::Recorder::start(runner, project)?;
+    let unconfined = unconfined_packages(runner, units.values().copied())?;
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
-        // Shared with the job broker's thread, not copied for it.
-        let graph = Arc::new(export(
+        let graph = export(
             runner,
             &units,
             &all,
@@ -444,7 +503,10 @@ fn build(
             &lock,
             &mut trees,
             &docs,
-        )?);
+            &unconfined,
+        )?;
+        // Shared with the job broker's thread, not copied for it.
+        let graph = Arc::new(graph);
         write_project(runner, project, cache.as_ref(), &graph)?;
         recorder.ready()?;
         let failed = project.join(action::FAILED);
@@ -551,17 +613,24 @@ fn build(
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
         recorder.record(runner, &units, &failures)?;
-        reported = report::report(
-            runner,
-            project,
-            &report::Built {
-                units: &units,
-                all: &all,
-                outputs: &outputs,
-                ran: &ran,
-                failed: &failures,
-            },
-        )?;
+        let built = report::Built {
+            units: &units,
+            all: &all,
+            outputs: &outputs,
+            ran: &ran,
+            failed: &failures,
+        };
+        reported = match report::report(runner, project, &built) {
+            Ok(reported) => reported,
+            Err(err) => {
+                // Not relearned next build, as every round would be again.
+                if let Err(kept) = lock.keep(&buck2_version()) {
+                    gctx.shell()
+                        .warn(format!("what was learned is lost: {kept:#}"))?;
+                }
+                return Err(err);
+            }
+        };
         break;
     }
 
@@ -1158,6 +1227,7 @@ fn export(
     lock: &Learned,
     trees: &mut tree::Trees,
     docs: &doc::Plan<'_>,
+    unconfined: &BTreeSet<PackageId>,
 ) -> CargoResult<Value> {
     let gctx = runner.bcx.gctx;
     let root = utf8(runner.bcx.ws.root())?;
@@ -1275,6 +1345,40 @@ fn export(
             base_env.insert((*key).to_owned(), json!([value]));
         }
     }
+    // Only scripts that are not watched, which could not learn their tools,
+    // get the shell's PATH unless every action does.
+    let inherit = inherits_path(gctx)?;
+    let shell_path = base_env.get("PATH").cloned();
+    if !inherit {
+        base_env.remove("PATH");
+    }
+    // Where this user's files are, not what they hold, which is learned and
+    // keyed as any read is: given out of the key (`action::HOME_FILE`), but
+    // to scripts not watched, which could not learn what they read there.
+    let home = base_env.remove("HOME");
+    let mut extra_tools = Vec::new();
+    for name in gctx
+        .get_env(ACTION_TOOLS_ENV)
+        .unwrap_or_default()
+        .split(',')
+    {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        ensure!(
+            action::plain_name(name),
+            "{ACTION_TOOLS_ENV} names `{name}`, which is not a tool's name\n\
+             help: name a program as a shell finds it on PATH, as `mold`"
+        );
+        extra_tools.push(name.to_owned());
+    }
+    // `rustc` is the build's (`action::RUSTC_FILE`), keyed as the rest of
+    // the build keys it: rustup's proxy changes with rustup.
+    let rustc_identity = Sha256::new()
+        .update(runner.bcx.rustc().verbose_version.as_bytes())
+        .finish_hex();
+    let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity)]);
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
@@ -1315,6 +1419,10 @@ fn export(
         let mut args = Vec::new();
         // Cargo's default, with debug info, which leaves it in the objects.
         let mut unpacked = false;
+        // rustc's default on Unix hosts, found on PATH; a path is not looked for.
+        let mut linker = Some("cc".to_owned());
+        // One named by its path, which rustc runs wherever PATH points.
+        let mut linker_at = None;
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1325,13 +1433,23 @@ fn export(
                 args.extend([json!(["-o"]), json!([-1, format!("/{}", action::DOC_HTML)])]);
                 continue;
             }
-            if arg == "-C" && !script {
-                let value = cmd_args.next().flatten().context("`-C` without a value")?;
+            // rustc takes `-C opt` and `--codegen opt` as `-Copt`: `RUSTFLAGS` is passed as written.
+            let joined = arg.strip_prefix("-C").filter(|v| !v.is_empty());
+            let joined = joined.or_else(|| arg.strip_prefix("--codegen="));
+            if (arg == "-C" || arg == "--codegen" || joined.is_some()) && !script {
+                let value = match joined {
+                    Some(value) => value,
+                    None => cmd_args.next().flatten().context("`-C` without a value")?,
+                };
                 // Incremental state is per checkout and would defeat the shared cache.
                 if value.starts_with("incremental=") {
                     continue;
                 }
                 unpacked |= value == "split-debuginfo=unpacked";
+                if let Some(named) = value.strip_prefix("linker=") {
+                    linker = (!named.contains(['/', '\\'])).then(|| named.to_owned());
+                    linker_at = Path::new(named).is_absolute().then(|| named.to_owned());
+                }
                 args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
             }
@@ -1479,7 +1597,40 @@ fn export(
         if sealed {
             reads.extend(above.iter().cloned());
         }
+        if !inherit {
+            let links = !script
+                && !doc
+                && !unit.mode.is_check()
+                && unit.target.kind().requires_upstream_objects();
+            let linking = links.then(|| linker.iter().chain(&extra_tools)).into_iter();
+            // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
+            let rustc = std::iter::once("rustc");
+            for name in linking.flatten().map(String::as_str).chain(rustc) {
+                let at = tool_identity(gctx, &mut tools_found, name)?;
+                reads.push(format!("{}/{name}={at}", action::TOOL));
+            }
+            if let Some(path) = linker_at.as_ref().filter(|_| links) {
+                reads.push(format!("{path}={}", identity(Path::new(path))?));
+            }
+            if script && !sealed {
+                env.extend(
+                    shell_path
+                        .iter()
+                        .map(|path| ("PATH".to_owned(), path.clone())),
+                );
+            }
+        }
+        if script && !sealed {
+            env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            if let Some(name) = action::tool_name(path) {
+                if !inherit {
+                    let at = tool_identity(gctx, &mut tools_found, name)?;
+                    reads.push(format!("{path}={at}"));
+                }
+                continue;
+            }
             if is_upward(path) {
                 // Given above, for this checkout's depth.
                 continue;
@@ -1551,6 +1702,7 @@ fn export(
             "package": package_dir,
             "seed": seed,
             "linked": docs.linked.get(*name),
+            "unconfined": unconfined.contains(&unit.pkg.package_id()),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -1573,6 +1725,43 @@ fn export(
         .finish_hex();
     graph["generation"] = json!(generation[..16]);
     Ok(graph)
+}
+
+/// The packages of `units` that [`UNCONFINED_ENV`] names, said once a build.
+/// A name that matches none is an error, as a misspelt one would otherwise
+/// leave its package confined without a word.
+fn unconfined_packages<'a>(
+    runner: &BuildRunner<'_, '_>,
+    units: impl Iterator<Item = &'a Unit>,
+) -> CargoResult<BTreeSet<PackageId>> {
+    let gctx = runner.bcx.gctx;
+    let Ok(names) = gctx.get_env(UNCONFINED_ENV) else {
+        return Ok(BTreeSet::new());
+    };
+    let specs = names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| Ok((name, PackageIdSpec::parse(name)?)))
+        .collect::<CargoResult<Vec<_>>>()
+        .with_context(|| format!("{UNCONFINED_ENV}={names} is not a list of packages"))?;
+    let ids: BTreeSet<PackageId> = units.map(|unit| unit.pkg.package_id()).collect();
+    let mut unconfined = BTreeSet::new();
+    for (name, spec) in &specs {
+        let matched: Vec<_> = ids.iter().filter(|id| spec.matches(**id)).collect();
+        if matched.is_empty() {
+            bail!(
+                "{UNCONFINED_ENV} names `{name}`, which is not in this build\n\
+                 help: name packages as `-p` does: `name` or `name@version`"
+            );
+        }
+        unconfined.extend(matched);
+    }
+    for id in &unconfined {
+        gctx.shell()
+            .status("Unconfined", format!("{id} ({UNCONFINED_ENV})"))?;
+    }
+    Ok(unconfined)
 }
 
 /// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
@@ -2356,6 +2545,27 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    let shell = shell_path(runner.bcx.gctx);
+    paths::write_if_changed(
+        project.join(action::PATH_FILE),
+        action::path_file_bytes(&shell),
+    )?;
+    let home = runner.bcx.gctx.get_env_os("HOME").unwrap_or_default();
+    paths::write_if_changed(
+        project.join(action::HOME_FILE),
+        action::path_file_bytes(home),
+    )?;
+    // A bare name, as cargo runs it, is what the shell's PATH finds.
+    let rustc = &runner.bcx.rustc().path;
+    let rustc = match rustc.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => rustc
+            .to_str()
+            .and_then(|name| action::find_tool(name, &shell))
+            .unwrap_or_else(|| rustc.clone()),
+        _ => std::path::absolute(rustc)?,
+    };
+    let rustc = action::path_file_bytes(rustc.as_os_str());
+    paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {

@@ -118,8 +118,9 @@ bargo_unit = rule(
         "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
-        # Runs the action unconfined (`BARGO_CONFINE=off`); in its key, so a
-        # confined build never takes what an unconfined one made.
+        # Runs the action unconfined (`BARGO_CONFINE=off`, or its package
+        # named by `BARGO_UNCONFINED`); in its key, so a confined build never
+        # takes what an unconfined one made.
         "unconfined": attrs.bool(default = False),
         # Paths a unit reads, each followed by `=` and what was there when
         # the command was written: its package's directory, and the paths
@@ -169,7 +170,7 @@ def bargo_units(graph):
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
             epoch = graph["epoch"],
-            unconfined = graph.get("unconfined", False),
+            unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),

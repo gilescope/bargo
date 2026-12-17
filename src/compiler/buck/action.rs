@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Write as _;
 #[cfg(unix)]
@@ -51,6 +52,23 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 /// Names the workspace root, in buck2's project: not an input of any action,
 /// so a cache hit in another checkout is still a hit.
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
+/// The shell's PATH, in buck2's project: not an input of any action, as
+/// [`WORKSPACE_FILE`] is not. Where an action's PATH is bargo's, the tools it
+/// is given are found on it, and only what they are is in its key.
+pub(super) const PATH_FILE: &str = ".bargo/path";
+/// The build's rustc, which an action's `rustc` is, whatever else the
+/// shell's PATH finds: keyed by its toolchain, not an input, as [`PATH_FILE`].
+pub(super) const RUSTC_FILE: &str = ".bargo/rustc";
+/// The shell's HOME, which actions are given but not keyed by. Not an
+/// input, as [`PATH_FILE`] is not.
+pub(super) const HOME_FILE: &str = ".bargo/home";
+/// Stands for a search of the shell's PATH in a unit's `--read`s: `@PATH@/cc`
+/// is the `cc` found there, linked into the action's own PATH and keyed by
+/// its content, wherever it was found (`rustc` by its toolchain's version).
+pub(super) const TOOL: &str = "@PATH@";
+/// What an action's PATH holds besides its tools: the system's, which every
+/// action may run without them being learned.
+pub(super) const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// MSVC's environment per target, which bargo finds before the build and a
 /// confined action on Windows is given: see `write_msvc`.
 pub(super) const MSVC_FILE: &str = ".bargo/msvc.toml";
@@ -564,6 +582,101 @@ fn is_executable(_: &Path) -> bool {
     false
 }
 
+/// The shell's PATH, as bargo's front wrote it to `file` ([`PATH_FILE`],
+/// [`RUSTC_FILE`]): its bytes, as a path need not be UTF-8.
+fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
+    let bytes = paths::read_bytes(&Path::new(project).join(file))?;
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes));
+    #[cfg(not(unix))]
+    return Ok(String::from_utf8_lossy(&bytes).into_owned().into());
+}
+
+/// The shell's PATH as [`path_file`] reads it.
+pub(super) fn path_file_bytes(path: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path).to_vec();
+    #[cfg(not(unix))]
+    return path.to_string_lossy().into_owned().into_bytes();
+}
+
+/// The program named `name` that a search of `path` finds, as a shell's.
+pub(super) fn find_tool(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let found = std::env::split_paths(path).map(|dir| dir.join(name));
+    found.into_iter().find(|tool| is_executable(tool))
+}
+
+/// The tool a `--read` names, if it names one: see [`TOOL`].
+pub(super) fn tool_name(read: &str) -> Option<&str> {
+    let name = read.strip_prefix(TOOL)?.strip_prefix('/')?;
+    plain_name(name).then_some(name)
+}
+
+/// Whether `name` can name one link in an action's tool directory, and be
+/// written in a `--read`: not a path, not `.` or `..`, no `=` or control.
+pub(super) fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', '='])
+        && !name.contains(char::is_control)
+}
+
+/// The action's PATH: a directory of links, in its scratch, to `tools` as
+/// the shell's PATH finds them, then [`SYSTEM_PATH`]. A tool the shell no
+/// longer has is not there, as under cargo.
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn action_path(project: &str, shell: &OsStr, tools: &[String]) -> CargoResult<String> {
+    let scratch = std::env::var_os("BUCK_SCRATCH_PATH")
+        .context("BUCK_SCRATCH_PATH is unset: is buck2 running this action?")?;
+    let bin = Path::new(project).join(scratch).join("bin");
+    paths::create_dir_all(&bin)?;
+    for name in tools {
+        let found = match name.as_str() {
+            "rustc" => Some(PathBuf::from(path_file(project, RUSTC_FILE)?)),
+            _ => find_tool(name, shell),
+        };
+        let Some(found) = found else {
+            continue;
+        };
+        let link = bin.join(name);
+        if link.symlink_metadata().is_ok() {
+            paths::remove_file(&link)?;
+        }
+        std::os::unix::fs::symlink(&found, &link)
+            .with_context(|| format!("failed to link `{}`", link.display()))?;
+    }
+    let dirs = std::iter::once(bin).chain(SYSTEM_PATH.iter().map(PathBuf::from));
+    let path = std::env::join_paths(dirs)?;
+    Ok(path
+        .into_string()
+        .map_err(|_| anyhow::format_err!("PATH is not UTF-8"))?)
+}
+
+/// The tools a script was `seen` looking for in [`SYSTEM_PATH`], its PATH
+/// but for its `tools`, that the `shell`'s PATH finds elsewhere: reported as
+/// [`TOOL`]s, so learned by name and keyed by what the shell finds, not by
+/// each place it was looked for. Lookups in the system's directories are seen,
+/// but never reported as unlisted.
+fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &OsStr) -> BTreeSet<String> {
+    let system = std::env::join_paths(SYSTEM_PATH).expect("the system's directories join");
+    let sought = seen.iter().filter_map(|path| {
+        let path = Path::new(path);
+        let dir = path.parent()?.to_str()?;
+        let name = path.file_name()?.to_str()?;
+        (SYSTEM_PATH.contains(&dir) && !tools.iter().any(|tool| tool == name)).then_some(name)
+    });
+    sought
+        .filter(|name| {
+            let found = find_tool(name, shell);
+            found.is_some() && found != find_tool(name, &system)
+        })
+        .map(|name| format!("{TOOL}/{name}"))
+        .collect()
+}
+
 /// Deletes the object files rustc leaves beside a library on macOS
 /// (`-C split-debuginfo=unpacked`). The rlib holds the same objects, which
 /// is what a binary's debug map names; an executable brings a `.dSYM`.
@@ -615,6 +728,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut sealed = None;
     let mut strict = false;
     let mut reads = Vec::new();
+    let mut tools = Vec::new();
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
@@ -650,6 +764,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let (path, _) = read
                     .rsplit_once('=')
                     .context("--read needs PATH=IDENTITY")?;
+                if let Some(name) = tool_name(path) {
+                    tools.push(name.to_owned());
+                    continue;
+                }
                 // `../` reaches above the workspace: as the witness reports it.
                 let path = paths::normalize_path(Path::new(&expand(path)));
                 reads.push(path.to_string_lossy().into_owned());
@@ -726,6 +844,26 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     for crate_name in &linked {
         // Empty: rustdoc only asks whether it is there.
         paths::create_dir_all(out.join(DOC_HTML).join(crate_name))?;
+    }
+
+    // Given no PATH, the action's is bargo's, of the tools found on the shell's.
+    let shell_path = if env.iter().any(|(key, _)| key == "PATH") {
+        None
+    } else {
+        Some(path_file(project, PATH_FILE)?)
+    };
+    #[cfg(unix)]
+    if let Some(shell) = &shell_path {
+        let path = action_path(project, shell, &tools)?;
+        env.push(("PATH".to_owned(), path));
+    }
+    #[cfg(not(unix))]
+    anyhow::ensure!(tools.is_empty(), "tools on PATH need a Unix system");
+    if !env.iter().any(|(key, _)| key == "HOME") {
+        let home = path_file(project, HOME_FILE)?;
+        if let Some(home) = home.to_str().filter(|home| !home.is_empty()) {
+            env.push(("HOME".to_owned(), home.to_owned()));
+        }
     }
 
     let sealed = sealed.filter(|_| cfg!(any(target_os = "macos", target_os = "linux")));
@@ -826,6 +964,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    #[cfg(windows)]
+    let program = match confined {
+        true => program,
+        false => unlabelled(project, program)?,
+    };
     let mut cmd = Command::new(match profile {
         Some(_) => seal::SANDBOX_EXEC,
         None => program.as_str(),
@@ -1025,13 +1168,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             .iter()
             .filter(|path| !seal::given(path, &given) && !reads.contains(path))
             .filter(|path| !seal::is_bargo(Path::new(path)));
-        let unlisted: Vec<_> = unlisted.collect();
+        let mut unlisted: Vec<String> = unlisted.cloned().collect();
+        if let Some(shell) = &shell_path {
+            unlisted.extend(sought_tools(&seen, &tools, shell));
+        }
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache
             // key says nothing about what is at them.
             let mut err = std::io::stderr().lock();
             for path in unlisted {
-                let path = roots.unroot_str(path);
+                let path = roots.unroot_str(&path);
                 writeln!(err, "{}\t{unit}\t{path}", seal::UNLISTED)?;
             }
             // buck2 may keep a failed action's output: not a nested build's
@@ -1219,9 +1365,9 @@ fn sandbox_exec() -> bool {
 /// was denied.
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
-                             help: if it needs more, and you trust it, build with \
-                             BARGO_CONFINE=off: what it builds then is kept apart from \
-                             confined builds'\n";
+                             help: if it needs more, and you trust it, name its package in \
+                             BARGO_UNCONFINED, as `-p` does: what it builds then is kept \
+                             apart from confined builds'\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when
@@ -1554,6 +1700,40 @@ fn raw_status(status: std::process::ExitStatus) -> i64 {
     u32::from_ne_bytes(code.to_ne_bytes()).into()
 }
 
+/// `program`, or where it lies in `buck-out` a copy of it outside, which an
+/// action let out runs: Windows starts a program at the lower of its
+/// parent's integrity level and its file's label, and what confined actions
+/// build in `buck-out` is labelled Low, which may not write the user's files.
+/// A file bargo writes anew takes no label.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn unlabelled(project: &str, program: String) -> CargoResult<String> {
+    let mut at = Path::new(project).join(&program);
+    if !at.starts_with(Path::new(project).join("buck-out")) {
+        return Ok(program);
+    }
+    // Named without `.exe`, which Windows adds when it starts a program.
+    if !at.exists() && at.extension().is_none() {
+        at.as_mut_os_string().push(std::env::consts::EXE_SUFFIX);
+    }
+    let file = at.file_name().context("a program has a name")?;
+    // One directory an action's, as its scratch is.
+    let scratch = std::env::var("BUCK_SCRATCH_PATH").unwrap_or_default();
+    let dir = Path::new(project)
+        .join(".bargo/unlabelled")
+        .join(Sha256::new().update(scratch.as_bytes()).finish_hex());
+    paths::create_dir_all(&dir)?;
+    let copy = dir.join(file);
+    paths::write(&copy, paths::read_bytes(&at)?)?;
+    Ok(copy
+        .to_str()
+        .context("program path is not UTF-8")?
+        .to_owned())
+}
+
 /// Shows the human-readable part of rustc's JSON diagnostics.
 fn show_diagnostics(stderr: &[u8]) -> CargoResult<()> {
     let mut err = std::io::stderr().lock();
@@ -1809,6 +1989,28 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn tool_name_is_one_link_in_the_action_s_bin() {
+        assert_eq!(tool_name("@PATH@/cc"), Some("cc"));
+        assert_eq!(
+            tool_name("@PATH@/x86_64-linux-gnu-gcc"),
+            Some("x86_64-linux-gnu-gcc")
+        );
+        for read in [
+            "@PATH@",
+            "@PATH@/",
+            "@PATH@/.",
+            "@PATH@/..",
+            "@PATH@/a/b",
+            "@PATH@x",
+            "/usr/bin/cc",
+            "@PATH@/a\nb",
+            "@PATH@/a=b",
+        ] {
+            assert_eq!(tool_name(read), None, "{read:?}");
+        }
     }
 
     #[test]
