@@ -770,7 +770,7 @@ fn a_bargo_lock_in_the_workspace_is_not_read() {
         .file(
             "Bargo.lock",
             &format!(
-                "version = 1\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+                "version = 3\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
                  read = [{:?}, \"../outside.txt\"]\n",
                 outside.canonicalize().unwrap()
             ),
@@ -794,7 +794,7 @@ fn observed_file_bargo_did_not_write_is_ignored() {
         .build();
     let path = learned_file(&p);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let planted = "version = 1\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+    let planted = "version = 3\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
                    read = [\"/etc/hosts\"]\n";
     std::fs::write(&path, planted).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -1390,7 +1390,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
     write_learned(
         &p,
         &format!(
-            "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            "version = 3\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             outside.canonicalize().unwrap()
         ),
     );
@@ -1879,6 +1879,35 @@ fn build_script_read_outside_the_workspace_is_learned() {
     );
 }
 
+/// The machine's record from another version of bargo is not carried on
+/// when this one shares to it: its facts were learned otherwise.
+#[cargo_test]
+fn record_of_another_version_is_not_carried_on() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    let repo = git::init(&p.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let record = paths::home().join(".cargo/bargo-learned.toml");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        "version = 2\n\n[[entry]]\nat = \"0123\"\nname = \"stale\"\nversion = \"0.1.0\"\n\
+         source = \"stale\"\nread = [\"/stale/path\"]\n",
+    )
+    .unwrap();
+
+    buck(&p, "build").run();
+    let shared = std::fs::read_to_string(&record).unwrap();
+    assert!(shared.contains("outside.txt"), "not shared: {shared}");
+    assert!(!shared.contains("/stale/path"), "carried on: {shared}");
+}
+
 /// A build that fails keeps what its scripts were learned to read, so this
 /// checkout's next build need not learn it again; but no other checkout
 /// starts from it until a build succeeds.
@@ -1915,6 +1944,30 @@ fn failed_build_keeps_what_it_learned_but_shares_it_only_once_built() {
         .run();
     let shared = std::fs::read_to_string(&record).unwrap_or_default();
     assert!(shared.contains("outside.txt"), "not shared: {shared:?}");
+}
+
+/// What another version of bargo learned, in this checkout's own file, is
+/// not used: learned again.
+#[cargo_test]
+fn learned_file_of_another_version_is_learned_again() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(learned.contains("version = 3"), "{learned}");
+    write_learned(&p, &learned.replace("version = 3", "version = 2"));
+    // Nor from the record, which the first build shared to.
+    let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
 }
 
 /// A path above the workspace is this machine's, not the workspace's: it
@@ -4672,4 +4725,462 @@ fn a_local_cache_gets_many_narrow_connections() {
         config.contains("max_concurrency_per_connection = 25\n"),
         "{config}"
     );
+}
+
+/// A directory of executable scripts, each `(name, body)`, for PATH.
+#[cfg(unix)]
+fn tool_dir(dir: &str, tools: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = paths::root().join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, body) in tools {
+        let tool = dir.join(name);
+        std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+/// The test's PATH with `dirs` before it.
+#[cfg(unix)]
+fn path_with(dirs: &[&Path]) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let all = dirs
+        .iter()
+        .map(|dir| dir.to_path_buf())
+        .chain(std::env::split_paths(&inherited));
+    std::env::join_paths(all).unwrap()
+}
+
+/// A package whose build script runs `bargotool`, found on PATH, and whose
+/// binary prints what it printed, and the PATH the script was given.
+#[cfg(unix)]
+fn runs_tool(at: &str, nonce: u128) -> Project {
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let tool = std::process::Command::new("bargotool").output();
+                let tool = tool.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+                println!("cargo::rustc-env=TOOL={{}}", tool.unwrap_or_else(|_| "none".into()));
+                println!("cargo::rustc-env=SEEN_PATH={{}}", std::env::var("PATH").unwrap());
+            }}
+        "#
+    );
+    project()
+        .at(at)
+        .file("Cargo.toml", &basic_manifest("tooled", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("tool {}\npath {}", env!("TOOL"), env!("SEEN_PATH")); }"#,
+        )
+        .build()
+}
+
+/// What is on the shell's PATH is not in any action's key, only what a tool
+/// found there is: a checkout built from a shell with another directory on
+/// PATH takes every result from the cache.
+#[cfg(unix)]
+#[cargo_test]
+fn actions_share_the_cache_whatever_else_is_on_path() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let other = tool_dir("other", &[]);
+    let nonce = nonce();
+    let a = runs_tool("a", nonce);
+    buck(&a, "build -v").env("PATH", path_with(&[&tools])).run();
+    let b = runs_tool("b", nonce);
+    buck(&b, "build -v")
+        .env("PATH", path_with(&[&other, &tools]))
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
+        .run();
+}
+
+/// HOME is not in an action's key: another user's build, or one with HOME
+/// elsewhere, shares the cache. A script still sees it, and what it reads
+/// there is learned and keyed as any read is.
+#[cfg(unix)]
+#[cargo_test]
+fn actions_share_the_cache_whatever_home_is() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = |nonce: u128| {
+        format!(
+            r#"fn main() {{ /* {nonce} */ println!("cargo::rustc-env=SEEN_HOME={{}}", std::env::var("HOME").unwrap()); }}"#
+        )
+    };
+    let homed = |at: &str, nonce: u128| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("homed", "0.1.0"))
+            .file("build.rs", &script(nonce))
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("SEEN_HOME")); }"#,
+            )
+            .build()
+    };
+    let other = paths::root().join("other-home");
+    std::fs::create_dir_all(&other).unwrap();
+    let nonce = nonce();
+    let a = homed("a", nonce);
+    buck(&a, "build -v").run();
+    let b = homed("b", nonce);
+    buck(&b, "build -v")
+        .env("HOME", &other)
+        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
+        .run();
+    let c = homed("c", nonce + 1);
+    buck(&c, "build").env("HOME", &other).run();
+    let out = std::process::Command::new(c.bin("homed")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.trim(), other.to_str().unwrap());
+}
+
+/// A build script finds on PATH the tool the shell would, as under cargo; it
+/// is learned by name, and keyed by what that name finds, not by where else
+/// it was looked for.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_runs_the_tool_the_shell_would_and_is_keyed_by_it() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let one = tool_dir("one", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    buck(&p, "build").env("PATH", path_with(&[&one])).run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool one")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(learned.contains("\"@PATH@/bargotool\""), "{learned}");
+    assert!(!learned.contains(one.to_str().unwrap()), "{learned}");
+
+    // Another earlier on PATH is another tool.
+    let two = tool_dir("two", &[("bargotool", "echo two")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&two, &one]))
+        .run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool two")
+        .run();
+
+    // As is the same one, changed.
+    tool_dir("two", &[("bargotool", "echo three")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&two, &one]))
+        .run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool three")
+        .run();
+}
+
+/// A build script's PATH holds the system's directories and the tools it was
+/// learned to use, not the shell's; `BARGO_ACTION_PATH=inherit` gives it the
+/// shell's, in its key, as before.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_s_path_is_not_the_shell_s() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    // Not through the test's matchers, which name the test's root `[ROOT]`.
+    let seen = |p: &Project| {
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    buck(&p, "build").env("PATH", path_with(&[&tools])).run();
+    let out = seen(&p);
+    assert!(out.contains("tool one"), "{out}");
+    assert!(!out.contains(tools.to_str().unwrap()), "{out}");
+
+    buck(&p, "build")
+        .env("PATH", path_with(&[&tools]))
+        .env("BARGO_ACTION_PATH", "inherit")
+        .run();
+    let out = seen(&p);
+    assert!(out.contains(tools.to_str().unwrap()), "{out}");
+}
+
+/// A script bargo does not watch could not learn what it runs, so it gets the
+/// shell's PATH; and under `inherit` the PATH is in every key, so another
+/// PATH runs it again.
+#[cfg(unix)]
+#[cargo_test]
+fn unwatched_or_inheriting_script_gets_the_shell_s_path() {
+    require_buck!();
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let other = tool_dir("other", &[]);
+    let p = runs_tool("foo", nonce());
+    let seen = |p: &Project| {
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    buck(&p, "build")
+        .env("PATH", path_with(&[&tools]))
+        .env("BARGO_SEAL", "off")
+        .run();
+    let out = seen(&p);
+    assert!(out.contains(tools.to_str().unwrap()), "{out}");
+
+    let inherit = |dirs: &[&Path]| {
+        let mut build = buck(&p, "build -v");
+        build
+            .env("PATH", path_with(dirs))
+            .env("BARGO_ACTION_PATH", "inherit");
+        build
+    };
+    inherit(&[&tools]).run();
+    inherit(&[&other, &tools])
+        .with_stderr_does_not_contain("[..]Commands: [..] local: 0)[..]")
+        .run();
+}
+
+/// A directory on PATH named relative to where bargo runs is found from
+/// there, as the shell would, not from where the action runs.
+#[cfg(unix)]
+#[cargo_test]
+fn relative_directory_on_path_is_found_from_where_bargo_runs() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    tool_dir("tools", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    let path = std::env::join_paths(
+        std::iter::once(std::path::PathBuf::from("../tools"))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    buck(&p, "build").env("PATH", &path).run();
+    let out = std::process::Command::new(p.bin("tooled"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("tool one"), "{out}");
+}
+
+/// A tool the shell's PATH finds in the system's directories, where every
+/// action finds it anyway, is not learned.
+#[cfg(unix)]
+#[cargo_test]
+fn tool_the_system_s_directories_hold_is_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Only what builds, then the system's: `env` is the system's.
+    let inherited = std::env::var_os("PATH").unwrap();
+    let needed = std::env::split_paths(&inherited)
+        .filter(|dir| dir.join("buck2").is_file() || dir.join("rustc").is_file())
+        .filter(|dir| !dir.join("env").exists());
+    let path = std::env::join_paths(needed.chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::process::Command::new("env").output().unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("sys", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(!learned.contains("@PATH@/env"), "{learned}");
+}
+
+/// A linker named by its path is keyed by what is there: rustc runs it
+/// wherever PATH points.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_named_by_path_is_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let dir = tool_dir(
+        "linkers",
+        &[("bargolinker", &format!("exec {} \"$@\"", cc.display()))],
+    );
+    let flags = format!("-C linker={}", dir.join("bargolinker").display());
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    buck(&p, "build").env("RUSTFLAGS", &flags).run();
+
+    tool_dir("linkers", &[("bargolinker", "echo refused >&2; exit 7")]);
+    buck(&p, "build")
+        .env("RUSTFLAGS", &flags)
+        .with_status(101)
+        .with_stderr_contains("[..]refused[..]")
+        .run();
+}
+
+/// A script that runs `rustc` by name gets the build's rustc, which its key
+/// names, not another the shell's PATH finds first.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_s_rustc_is_the_build_s() {
+    require_buck!();
+    let rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("rustc"))
+        .find(|rustc| rustc.is_file())
+        .expect("a `rustc` on PATH");
+    let other = tool_dir("other", &[("rustc", "echo other rustc")]);
+    let script = format!(
+        r#"
+            fn main() {{
+                // {}
+                let out = std::process::Command::new("rustc").arg("-V").output().unwrap();
+                let out = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                println!("cargo::rustc-env=RAN={{out}}");
+            }}
+        "#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("ran", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("RAN")); }"#,
+        )
+        .build();
+    buck(&p, "build")
+        .env("PATH", path_with(&[&other]))
+        .env("RUSTC", &rustc)
+        .run();
+    let out = std::process::Command::new(p.bin("ran")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.starts_with("rustc "), "{out}");
+}
+
+/// rustc finds the linker, `cc`, on the shell's PATH as under cargo, and what
+/// it finds is in the key of what it links.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_on_path_is_used_and_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let linker = tool_dir(
+        "linker",
+        &[("cc", &format!("exec {} \"$@\"", cc.display()))],
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    buck(&p, "build").env("PATH", path_with(&[&linker])).run();
+
+    tool_dir("linker", &[("cc", "echo refused >&2; exit 7")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&linker]))
+        .with_status(101)
+        .with_stderr_contains("[..]refused[..]")
+        .run();
+}
+
+/// A linker named in `RUSTFLAGS`, as rustc takes it in one argument, and a
+/// tool it runs that `BARGO_ACTION_TOOLS` names: each is given and keyed.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let linker = format!("bargoextra && exec {} \"$@\"", cc.display());
+    let tools = tool_dir(
+        "linkers",
+        &[("bargolinker", &linker), ("bargoextra", "true")],
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    let build = |status| {
+        let mut build = buck(&p, "build");
+        build
+            .env("PATH", path_with(&[&tools]))
+            .env("RUSTFLAGS", "-Clinker=bargolinker")
+            .env("BARGO_ACTION_TOOLS", "bargoextra")
+            .with_status(status);
+        build
+    };
+    build(0).run();
+
+    tool_dir("linkers", &[("bargoextra", "echo refused >&2; exit 7")]);
+    build(101).with_stderr_contains("[..]refused[..]").run();
+}
+
+/// cargo builds whatever bytes PATH holds, and so does bargo: the tools on
+/// it are still found.
+#[cfg(unix)]
+#[cargo_test]
+fn path_that_is_not_utf8_still_builds() {
+    use std::os::unix::ffi::OsStringExt as _;
+    require_buck!();
+    let odd = std::ffi::OsString::from_vec(b"/no/such/\xff".to_vec());
+    let path = std::env::join_paths(
+        std::iter::once(odd.into())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("odd", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+}
+
+/// On every system, Windows too, where actions always get the shell's PATH.
+#[cargo_test]
+fn action_path_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_PATH", "sometimes")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_ACTION_PATH=sometimes is not a setting")
+        .run();
+}
+
+#[cargo_test]
+fn action_tool_that_is_not_a_name_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_TOOLS", "mold,/opt/mold/bin/mold")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] BARGO_ACTION_TOOLS names `/opt/mold/bin/mold`, which is not a tool's name\n\
+             [HELP] name a program as a shell finds it on PATH, as `mold`",
+        )
+        .run();
 }
