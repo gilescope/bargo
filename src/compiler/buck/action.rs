@@ -826,6 +826,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    #[cfg(windows)]
+    let program = match confined {
+        true => program,
+        false => unlabelled(project, program)?,
+    };
     let mut cmd = Command::new(match profile {
         Some(_) => seal::SANDBOX_EXEC,
         None => program.as_str(),
@@ -1219,9 +1224,9 @@ fn sandbox_exec() -> bool {
 /// was denied.
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
-                             help: if it needs more, and you trust it, build with \
-                             BARGO_CONFINE=off: what it builds then is kept apart from \
-                             confined builds'\n";
+                             help: if it needs more, and you trust it, name its package in \
+                             BARGO_UNCONFINED, as `-p` does: what it builds then is kept \
+                             apart from confined builds'\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when
@@ -1552,6 +1557,40 @@ fn raw_status(status: std::process::ExitStatus) -> i64 {
     // are the `u32` that `ExitStatusExt::from_raw` takes back.
     let code = status.code().unwrap_or(1);
     u32::from_ne_bytes(code.to_ne_bytes()).into()
+}
+
+/// `program`, or where it lies in `buck-out` a copy of it outside, which an
+/// action let out runs: Windows starts a program at the lower of its
+/// parent's integrity level and its file's label, and what confined actions
+/// build in `buck-out` is labelled Low, which may not write the user's files.
+/// A file bargo writes anew takes no label.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn unlabelled(project: &str, program: String) -> CargoResult<String> {
+    let mut at = Path::new(project).join(&program);
+    if !at.starts_with(Path::new(project).join("buck-out")) {
+        return Ok(program);
+    }
+    // Named without `.exe`, which Windows adds when it starts a program.
+    if !at.exists() && at.extension().is_none() {
+        at.as_mut_os_string().push(std::env::consts::EXE_SUFFIX);
+    }
+    let file = at.file_name().context("a program has a name")?;
+    // One directory an action's, as its scratch is.
+    let scratch = std::env::var("BUCK_SCRATCH_PATH").unwrap_or_default();
+    let dir = Path::new(project)
+        .join(".bargo/unlabelled")
+        .join(Sha256::new().update(scratch.as_bytes()).finish_hex());
+    paths::create_dir_all(&dir)?;
+    let copy = dir.join(file);
+    paths::write(&copy, paths::read_bytes(&at)?)?;
+    Ok(copy
+        .to_str()
+        .context("program path is not UTF-8")?
+        .to_owned())
 }
 
 /// Shows the human-readable part of rustc's JSON diagnostics.

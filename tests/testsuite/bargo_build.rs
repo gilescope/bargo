@@ -1132,6 +1132,89 @@ fn confine_off_lets_a_script_out() {
         .run();
 }
 
+/// A workspace whose `app` and its dependency `escape` each have a build
+/// script writing a file outside the build: `app.txt` and `escape.txt`.
+fn two_scripts_get_out() -> Project {
+    let script = |name: &str| {
+        let target = paths::root().join(format!("{name}.txt"));
+        format!(
+            "fn main() {{ // {}\n let wrote = std::fs::write({target:?}, \"planted\");\n \
+             println!(\"cargo::warning={name}.txt: {{wrote:?}}\"); }}",
+            nonce()
+        )
+    };
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                escape = { path = "escape" }
+            "#,
+        )
+        .file("build.rs", &script("app"))
+        .file("src/main.rs", "fn main() {}")
+        .file("escape/Cargo.toml", &basic_manifest("escape", "0.1.0"))
+        .file("escape/build.rs", &script("escape"))
+        .file("escape/src/lib.rs", "")
+        .build()
+}
+
+/// `BARGO_UNCONFINED` names the packages trusted to run unconfined, as
+/// `-p` does; every other package's actions stay confined.
+#[cargo_test]
+fn unconfined_names_only_the_packages_let_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = two_scripts_get_out();
+    buck(&p, "build")
+        .env("BARGO_UNCONFINED", "escape@0.1.0")
+        .with_stderr_contains("[..]Unconfined escape v0.1.0 ([..]) (BARGO_UNCONFINED)")
+        .with_stderr_contains("[WARNING] escape@0.1.0: escape.txt: Ok(())")
+        .run();
+    assert!(paths::root().join("escape.txt").exists());
+    assert!(!paths::root().join("app.txt").exists());
+}
+
+/// Only the user names what runs unconfined: a repository's `[env]` can't.
+#[cargo_test]
+fn env_config_naming_unconfined_packages_lets_nothing_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = two_scripts_get_out();
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nBARGO_UNCONFINED = \"app,escape\"\n",
+    );
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]Unconfined[..]")
+        .run();
+    assert!(!paths::root().join("escape.txt").exists());
+    assert!(!paths::root().join("app.txt").exists());
+}
+
+/// A name that matches no package in the build is a mistake worth saying.
+#[cargo_test]
+fn unconfined_naming_no_package_is_an_error() {
+    require_buck!();
+    let p = two_scripts_get_out();
+    buck(&p, "build")
+        .env("BARGO_UNCONFINED", "nosuch")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] BARGO_UNCONFINED names `nosuch`, which is not in this build[..]",
+        )
+        .run();
+}
+
 /// Where nothing confines actions (no Landlock, no `sandbox-exec`)
 /// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
 /// Where confinement works it says nothing.
@@ -1208,8 +1291,9 @@ fn confined_script_failing_says_so() {
             "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
         )
         .with_stderr_contains(
-            "[HELP] if it needs more, and you trust it, build with BARGO_CONFINE=off: \
-             what it builds then is kept apart from confined builds'",
+            "[HELP] if it needs more, and you trust it, name its package in \
+             BARGO_UNCONFINED, as `-p` does: what it builds then is kept apart from \
+             confined builds'",
         )
         .run();
 }
@@ -1793,6 +1877,44 @@ fn build_script_read_outside_the_workspace_is_learned() {
         observed.contains("outside.txt"),
         "the path is not recorded:\n{observed}"
     );
+}
+
+/// A build that fails keeps what its scripts were learned to read, so this
+/// checkout's next build need not learn it again; but no other checkout
+/// starts from it until a build succeeds.
+#[cargo_test]
+fn failed_build_keeps_what_it_learned_but_shares_it_only_once_built() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    p.change_file("src/main.rs", "fn main() { broken }");
+    let repo = git::init(&p.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let record = paths::home().join(".cargo/bargo-learned.toml");
+
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+    let kept = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(kept.contains("outside.txt"), "not kept: {kept:?}");
+    let shared = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(!shared.contains("outside.txt"), "shared: {shared:?}");
+
+    p.change_file(
+        "src/main.rs",
+        r#"fn main() { println!("{}", env!("FOUND")); }"#,
+    );
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+    let shared = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(shared.contains("outside.txt"), "not shared: {shared:?}");
 }
 
 /// A path above the workspace is this machine's, not the workspace's: it

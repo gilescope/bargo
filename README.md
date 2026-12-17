@@ -40,7 +40,11 @@ cargo does.
 
 So today a script can still read a secret and, on Linux and Windows, send
 it out. Each `yes` above is planned work; this table changes as it lands.
-`BARGO_CONFINE=off` turns confinement off.
+`BARGO_UNCONFINED=v8,foo@1.2` lets the packages it names, as `-p` does,
+out of confinement, and `BARGO_CONFINE=off` turns it off for all. Both are
+read from the environment alone, never from a repository's config. A
+package let out is trusted as cargo trusts every package: while it runs
+it can write anywhere you can, the shared cache included.
 
 ## Why
 
