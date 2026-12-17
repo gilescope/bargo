@@ -2294,6 +2294,10 @@ fn write_project(
          # no-op build analysed every target again. The project holds only\n\
          # bargo's few files, quick to hash on each build.\n\
          file_watcher = fs_hash_crawler\n\
+         # buck2 reads the two settings above only when its daemon starts;\n\
+         # a change to this restarts one started with others. Bump it when\n\
+         # they change.\n\
+         daemon_buster = 1\n\
          \n\
          [project]\n\
          ignore = buck-out\n\

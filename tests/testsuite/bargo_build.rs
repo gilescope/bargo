@@ -3593,6 +3593,52 @@ fn buck2_crawls_the_project_rather_than_watch_it() {
         .run();
 }
 
+/// buck2 reads its file watcher only when its daemon starts: a daemon started
+/// before bargo chose the crawler kept watching, and cleared its graph on
+/// every build, until something else restarted it.
+#[cargo_test]
+fn daemon_started_with_other_settings_is_restarted() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    buck(&p, "build").run();
+    let project = p.root().join("target/bargo");
+    let buckd = || {
+        let mut e = p.process("buck2");
+        e.cwd(&project);
+        e
+    };
+    struct Kill<'a>(&'a Path);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("buck2")
+                .arg("kill")
+                .current_dir(self.0)
+                .output();
+        }
+    }
+    let _kill = Kill(&project);
+    // A daemon as an older bargo left it: started without these settings.
+    let config = project.join(".buckconfig");
+    let ours = std::fs::read_to_string(&config).unwrap();
+    let older: String = ours
+        .lines()
+        .filter(|l| !l.starts_with("file_watcher") && !l.starts_with("daemon_buster"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&config, older).unwrap();
+    buckd().args(&["server"]).run();
+    buckd()
+        .args(&["status"])
+        .with_stdout_contains(r#"[..]daemon_buster/":null[..]"#)
+        .run();
+
+    buck(&p, "build").env("BARGO_BUCK2_ARGS", "").run();
+    buckd()
+        .args(&["status"])
+        .with_stdout_contains(r#"[..]daemon_buster/":/"1/"[..]"#)
+        .run();
+}
+
 #[cargo_test]
 fn buck2_is_the_default_backend() {
     require_buck!();
