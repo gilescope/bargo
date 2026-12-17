@@ -25,24 +25,23 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-    DACL_SECURITY_INFORMATION, DuplicateTokenEx, EqualSid, FreeSid, GROUP_SECURITY_INFORMATION,
-    GetAce, GetAclInformation, GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GROUP_SECURITY_INFORMATION, GetAce,
+    GetAclInformation, GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
     NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-    TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenRestrictedSids,
-    TokenSessionId, TokenUser, WRITE_RESTRICTED,
+    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl,
+    TokenGroups, TokenIntegrityLevel, TokenRestrictedSids, TokenSessionId, TokenUser,
+    WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
     WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CloseWindowStation, DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
-    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, OpenDesktopW,
-    OpenWindowStationW, UOI_NAME,
+    DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
+    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateSemaphoreW,
@@ -50,8 +49,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, MUTEX_ALL_ACCESS,
     MUTEX_MODIFY_STATE, OpenMutexW, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetThreadToken,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 use super::{command_line, env_block};
@@ -143,17 +142,18 @@ pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
 /// its logon session, which files' ACLs seldom name and Low cannot write.
 /// It reads as the user does, and reaches the network.
 fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
-    token_with(restriction, true, true, false)
+    token_with(restriction, true, true, None)
 }
 
 /// [`token`], write-restricted only if `restrict` and Low only if `low`,
-/// and restricted to every SID the user's token has too if `same_access`
-/// (Chromium's `USER_RESTRICTED_SAME_ACCESS`): the probe compares them.
+/// and restricted too to every SID the user's token has (Chromium's
+/// `USER_RESTRICTED_SAME_ACCESS`) if `same_access` is `Some(None)`, or only
+/// the `i`th of them if `Some(Some(i))`: the probe compares them.
 fn token_with(
     restriction: &Restriction,
     restrict: bool,
     low: bool,
-    same_access: bool,
+    same_access: Option<Option<usize>>,
 ) -> CargoResult<OwnedHandle> {
     let failed = "failed to make a restricted token for an action";
     let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
@@ -173,10 +173,11 @@ fn token_with(
     // SAFETY: filled by `token_info` with a `TOKEN_USER` whose SID lies in
     // `user`, which outlives every use of it below.
     let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let everyone = if same_access {
-        group_sids(&groups).into_iter().chain([user]).collect()
-    } else {
-        Vec::new()
+    let all = group_sids(&groups).into_iter().chain([user]);
+    let everyone: Vec<PSID> = match same_access {
+        None => Vec::new(),
+        Some(None) => all.collect(),
+        Some(Some(i)) => all.skip(i).take(1).collect(),
     };
     let sids: Vec<_> = [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()]
         .into_iter()
@@ -1058,10 +1059,6 @@ fn probe_lines() -> String {
 /// tried on a thread impersonating it, for a failed action's stderr: a
 /// confined program that loads `user32.dll`, as bargo does, cannot even
 /// start (`0xc0000142`).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a diagnostic, run in the action wrapper, which has no `GlobalContext`"
-)]
 pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<u8> {
     let mut report = String::from("\nbargo's probe of the action's token:\n");
     let session = (|| -> CargoResult<u32> {
@@ -1127,34 +1124,52 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
             Err(err) => report.push_str(&format!("could not make the {key} mutex: {err:#}\n")),
         }
     }
-    let system =
-        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let mut programs = vec![
-        Command::new(system.join(r"System32\cmd.exe")),
-        Command::new(system.join(r"System32\whoami.exe")),
-    ];
-    programs[0].args(["/c", "ver"]);
-    programs[1].arg("/groups");
+    let mut programs = Vec::new();
     if let Ok(bargo) = std::env::current_exe() {
         let mut command = Command::new(bargo);
         command.arg("--version");
         programs.push(command);
     }
-    if let Some(link) = std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| dir.join("link.exe"))
-        .find(|link| link.is_file())
-    {
+    if let Some(link) = msvc_link() {
         programs.push(Command::new(link));
     }
-    for (name, restrict, low, same_access) in [
-        ("Low, write-restricted", true, true, false),
-        ("write-restricted", true, false, false),
-        ("Low", false, true, false),
-        ("Low, write-restricted, same access", true, true, true),
-        ("write-restricted, same access", true, false, true),
-    ] {
+    let names_of = || -> CargoResult<Vec<String>> {
+        let mut own: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: a new handle, owned from here on.
+        let own = unsafe { OwnedHandle::from_raw_handle(own) };
+        let groups = token_info(&own, TokenGroups)?;
+        let user = user_sid()?;
+        let mut names: Vec<String> = group_sids(&groups)
+            .into_iter()
+            .map(|sid| sid_string(sid).unwrap_or_else(|| "?".to_owned()))
+            .collect();
+        names.push(user);
+        Ok(names)
+    };
+    let sid_names = names_of().unwrap_or_default();
+    let mut variants = vec![
+        ("Low, write-restricted".to_owned(), true, true, None),
+        ("Low".to_owned(), false, true, None),
+        (
+            "Low, write-restricted, same access".to_owned(),
+            true,
+            true,
+            Some(None),
+        ),
+    ];
+    for (i, sid) in sid_names.iter().enumerate() {
+        variants.push((
+            format!("Low, write-restricted, + {sid}"),
+            true,
+            true,
+            Some(Some(i)),
+        ));
+    }
+    for (name, restrict, low, same_access) in variants {
         report.push_str(&format!("as {name}:\n"));
         let token = match token_with(restriction, restrict, low, same_access) {
             Ok(token) => token,
@@ -1163,20 +1178,12 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
                 continue;
             }
         };
-        if !same_access {
-            match impersonating(&token, &tried, &names) {
-                Ok(lines) => report.push_str(&lines),
-                Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
-            }
-        }
         for program in &programs {
             let shown = program.get_program().to_string_lossy().into_owned();
             let ran = match output_as(&token, program) {
                 Ok(out) => {
                     let code = out.status.code().unwrap_or(-1).cast_unsigned();
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    let first = text.lines().find(|line| !line.trim().is_empty());
-                    format!("exit {code:#x}: {}", first.unwrap_or("").trim())
+                    format!("exit {code:#x}")
                 }
                 Err(err) => format!("not started: {err:#}"),
             };
@@ -1185,6 +1192,24 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
     }
     drop(held);
     report.into_bytes()
+}
+
+/// The newest MSVC `link.exe` for x64 hosts and targets, if Visual Studio
+/// is in the usual place.
+fn msvc_link() -> Option<PathBuf> {
+    let newest = |dir: PathBuf| -> Option<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        entries.pop()
+    };
+    let studio = PathBuf::from(r"C:\Program Files\Microsoft Visual Studio");
+    let edition = newest(newest(studio)?)?;
+    let tools = newest(edition.join(r"VC\Tools\MSVC"))?;
+    Some(tools.join(r"bin\HostX64\x64\link.exe")).filter(|link| link.is_file())
 }
 
 /// The mutex `name`'s owner, group, DACL and label, as SDDL, or why not.
@@ -1316,96 +1341,4 @@ fn group_sids(groups: &[u64]) -> Vec<PSID> {
         .filter(|entry| entry.Attributes & 0x4 != 0 && entry.Attributes & 0x20 == 0)
         .map(|entry| entry.Sid)
         .collect()
-}
-
-/// [`probe`]'s lines, from a new thread impersonating `token`.
-fn impersonating(
-    token: &OwnedHandle,
-    tried: &[(&str, String)],
-    names: &(String, String),
-) -> CargoResult<String> {
-    let names = names.clone();
-    let tried: Vec<(String, String)> = tried
-        .iter()
-        .map(|(key, name)| ((*key).to_owned(), name.clone()))
-        .collect();
-    let mut copy: HANDLE = std::ptr::null_mut();
-    // SAFETY: `token` is a primary token of ours; `copy` receives a new
-    // impersonation token.
-    let made = unsafe {
-        DuplicateTokenEx(
-            token.as_raw_handle(),
-            TOKEN_IMPERSONATE | TOKEN_QUERY,
-            std::ptr::null(),
-            SecurityImpersonation,
-            TokenImpersonation,
-            &mut copy,
-        )
-    };
-    if made == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: a new handle, owned from here on.
-    let copy = unsafe { OwnedHandle::from_raw_handle(copy) };
-    std::thread::spawn(move || -> CargoResult<String> {
-        // SAFETY: sets only this new thread's token, to a live impersonation
-        // token; the thread ends after the probe, taking it with it.
-        if unsafe { SetThreadToken(std::ptr::null(), copy.as_raw_handle()) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut lines = probe_lines();
-        for (key, name) in tried {
-            let name = wide(OsStr::new(&name));
-            // SAFETY: `name` is NUL-terminated.
-            let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
-            let opened = if handle.is_null() {
-                format!("refused, {}", std::io::Error::last_os_error())
-            } else {
-                // SAFETY: a new handle of ours, closed once.
-                unsafe { CloseHandle(handle) };
-                "ok".to_owned()
-            };
-            lines.push_str(&format!("  open the {key} mutex SYNCHRONIZE: {opened}\n"));
-        }
-        let station = wide(OsStr::new(&names.0));
-        for (what, access) in [
-            ("READ_CONTROL", READ_CONTROL),
-            ("use", WINDOW_STATION_USE),
-            ("all", 0x37F),
-        ] {
-            // SAFETY: `station` is NUL-terminated; a null result is an error.
-            let opened = unsafe { OpenWindowStationW(station.as_ptr(), 0, access) };
-            let result = if opened.is_null() {
-                format!("refused, {}", std::io::Error::last_os_error())
-            } else {
-                // SAFETY: a new handle of ours, closed once.
-                unsafe { CloseWindowStation(opened) };
-                "ok".to_owned()
-            };
-            lines.push_str(&format!("  open the station {what}: {result}\n"));
-        }
-        let desktop = wide(OsStr::new(&names.1));
-        for (what, access) in [
-            ("READ_CONTROL", READ_CONTROL),
-            (
-                "read+write objects",
-                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
-            ),
-            ("all", 0x1FF),
-        ] {
-            // SAFETY: `desktop` is NUL-terminated; a null result is an error.
-            let opened = unsafe { OpenDesktopW(desktop.as_ptr(), 0, 0, access) };
-            let result = if opened.is_null() {
-                format!("refused, {}", std::io::Error::last_os_error())
-            } else {
-                // SAFETY: a new handle of ours, closed once.
-                unsafe { CloseDesktop(opened) };
-                "ok".to_owned()
-            };
-            lines.push_str(&format!("  open the desktop {what}: {result}\n"));
-        }
-        Ok(lines)
-    })
-    .join()
-    .map_err(|_| anyhow::format_err!("the probe panicked"))?
 }
