@@ -56,6 +56,9 @@ pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
 /// [`WORKSPACE_FILE`] is not. Where an action's PATH is bargo's, the tools it
 /// is given are found on it, and only what they are is in its key.
 pub(super) const PATH_FILE: &str = ".bargo/path";
+/// The build's rustc, which an action's `rustc` is, whatever else the
+/// shell's PATH finds: keyed by its toolchain, not an input, as [`PATH_FILE`].
+pub(super) const RUSTC_FILE: &str = ".bargo/rustc";
 /// Stands for a search of the shell's PATH in a unit's `--read`s: `@PATH@/cc`
 /// is the `cc` found there, linked into the action's own PATH and keyed by
 /// its content, wherever it was found (`rustc` by its toolchain's version).
@@ -576,10 +579,10 @@ fn is_executable(_: &Path) -> bool {
     false
 }
 
-/// The shell's PATH, as bargo's front wrote it to [`PATH_FILE`]: its bytes,
-/// as a PATH need not be UTF-8.
-fn path_file(project: &str) -> CargoResult<OsString> {
-    let bytes = paths::read_bytes(&Path::new(project).join(PATH_FILE))?;
+/// The shell's PATH, as bargo's front wrote it to `file` ([`PATH_FILE`],
+/// [`RUSTC_FILE`]): its bytes, as a path need not be UTF-8.
+fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
+    let bytes = paths::read_bytes(&Path::new(project).join(file))?;
     #[cfg(unix)]
     return Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes));
     #[cfg(not(unix))]
@@ -628,7 +631,11 @@ fn action_path(project: &str, shell: &OsStr, tools: &[String]) -> CargoResult<St
     let bin = Path::new(project).join(scratch).join("bin");
     paths::create_dir_all(&bin)?;
     for name in tools {
-        let Some(found) = find_tool(name, shell) else {
+        let found = match name.as_str() {
+            "rustc" => Some(PathBuf::from(path_file(project, RUSTC_FILE)?)),
+            _ => find_tool(name, shell),
+        };
+        let Some(found) = found else {
             continue;
         };
         let link = bin.join(name);
@@ -840,7 +847,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let shell_path = if env.iter().any(|(key, _)| key == "PATH") {
         None
     } else {
-        Some(path_file(project)?)
+        Some(path_file(project, PATH_FILE)?)
     };
     #[cfg(unix)]
     if let Some(shell) = &shell_path {

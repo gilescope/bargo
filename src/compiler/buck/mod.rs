@@ -1347,10 +1347,12 @@ fn export(
         );
         extra_tools.push(name.to_owned());
     }
-    let mut tools_found = BTreeMap::new();
+    // `rustc` is the build's (`action::RUSTC_FILE`), keyed as the rest of
+    // the build keys it: rustup's proxy changes with rustup.
     let rustc_identity = Sha256::new()
         .update(runner.bcx.rustc().verbose_version.as_bytes())
         .finish_hex();
+    let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity)]);
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
@@ -1575,12 +1577,7 @@ fn export(
             // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
             let rustc = std::iter::once("rustc");
             for name in linking.flatten().map(String::as_str).chain(rustc) {
-                let at = match name {
-                    // The toolchain's, keyed as the rest of the build keys
-                    // it: rustup's proxy changes with rustup.
-                    "rustc" => rustc_identity.clone(),
-                    _ => tool_identity(gctx, &mut tools_found, name)?,
-                };
+                let at = tool_identity(gctx, &mut tools_found, name)?;
                 reads.push(format!("{}/{name}={at}", action::TOOL));
             }
             if script && !sealed {
@@ -2507,6 +2504,17 @@ fn write_project(
     let shell_path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
     let shell_path = action::path_file_bytes(&shell_path);
     paths::write_if_changed(project.join(action::PATH_FILE), shell_path)?;
+    // A bare name, as cargo runs it, is what the shell's PATH finds.
+    let rustc = &runner.bcx.rustc().path;
+    let rustc = match rustc.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => rustc
+            .to_str()
+            .and_then(|name| action::find_tool(name, &runner.bcx.gctx.get_env_os("PATH")?))
+            .unwrap_or_else(|| rustc.clone()),
+        _ => std::path::absolute(rustc)?,
+    };
+    let rustc = action::path_file_bytes(rustc.as_os_str());
+    paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {

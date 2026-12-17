@@ -4845,6 +4845,45 @@ fn build_script_s_path_is_not_the_shell_s() {
     assert!(out.contains(tools.to_str().unwrap()), "{out}");
 }
 
+/// A script that runs `rustc` by name gets the build's rustc, which its key
+/// names, not another the shell's PATH finds first.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_s_rustc_is_the_build_s() {
+    require_buck!();
+    let rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("rustc"))
+        .find(|rustc| rustc.is_file())
+        .expect("a `rustc` on PATH");
+    let other = tool_dir("other", &[("rustc", "echo other rustc")]);
+    let script = format!(
+        r#"
+            fn main() {{
+                // {}
+                let out = std::process::Command::new("rustc").arg("-V").output().unwrap();
+                let out = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                println!("cargo::rustc-env=RAN={{out}}");
+            }}
+        "#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("ran", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("RAN")); }"#,
+        )
+        .build();
+    buck(&p, "build")
+        .env("PATH", path_with(&[&other]))
+        .env("RUSTC", &rustc)
+        .run();
+    let out = Command::new(p.bin("ran")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.starts_with("rustc "), "{out}");
+}
+
 /// rustc finds the linker, `cc`, on the shell's PATH as under cargo, and what
 /// it finds is in the key of what it links.
 #[cfg(unix)]
