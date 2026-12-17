@@ -4829,7 +4829,9 @@ fn build_script_s_path_is_not_the_shell_s() {
     let p = runs_tool("foo", nonce());
     // Not through the test's matchers, which name the test's root `[ROOT]`.
     let seen = |p: &Project| {
-        let out = Command::new(p.bin("tooled")).output().unwrap();
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
     buck(&p, "build").env("PATH", path_with(&[&tools])).run();
@@ -4879,7 +4881,7 @@ fn build_script_s_rustc_is_the_build_s() {
         .env("PATH", path_with(&[&other]))
         .env("RUSTC", &rustc)
         .run();
-    let out = Command::new(p.bin("ran")).output().unwrap();
+    let out = std::process::Command::new(p.bin("ran")).output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert!(out.starts_with("rustc "), "{out}");
 }
