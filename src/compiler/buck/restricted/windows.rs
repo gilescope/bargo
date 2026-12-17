@@ -143,12 +143,18 @@ pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
 /// its logon session, which files' ACLs seldom name and Low cannot write.
 /// It reads as the user does, and reaches the network.
 fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
-    token_with(restriction, true, true)
+    token_with(restriction, true, true, false)
 }
 
-/// [`token`], write-restricted only if `restrict` and Low only if `low`:
-/// the probe compares them.
-fn token_with(restriction: &Restriction, restrict: bool, low: bool) -> CargoResult<OwnedHandle> {
+/// [`token`], write-restricted only if `restrict` and Low only if `low`,
+/// and restricted to every SID the user's token has too if `same_access`
+/// (Chromium's `USER_RESTRICTED_SAME_ACCESS`): the probe compares them.
+fn token_with(
+    restriction: &Restriction,
+    restrict: bool,
+    low: bool,
+    same_access: bool,
+) -> CargoResult<OwnedHandle> {
     let failed = "failed to make a restricted token for an action";
     let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     let mut own: HANDLE = std::ptr::null_mut();
@@ -163,9 +169,19 @@ fn token_with(restriction: &Restriction, restrict: bool, low: bool) -> CargoResu
     // and nothing else this token is restricted to (`rustc_errors`).
     let groups = token_info(&own, TokenGroups).context(failed)?;
     let logon = logon_sid(&groups);
+    let user = token_info(&own, TokenUser).context(failed)?;
+    // SAFETY: filled by `token_info` with a `TOKEN_USER` whose SID lies in
+    // `user`, which outlives every use of it below.
+    let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let everyone = if same_access {
+        group_sids(&groups).into_iter().chain([user]).collect()
+    } else {
+        Vec::new()
+    };
     let sids: Vec<_> = [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()]
         .into_iter()
         .chain(logon)
+        .chain(everyone)
         .map(|sid| SID_AND_ATTRIBUTES {
             Sid: sid,
             Attributes: 0,
@@ -814,7 +830,11 @@ pub(in crate::compiler::buck) fn output(
     cmd: &Command,
 ) -> CargoResult<Output> {
     reach_desktop(restriction)?;
-    let token = token(restriction)?;
+    output_as(&token(restriction)?, cmd)
+}
+
+/// [`output`], with `token`.
+fn output_as(token: &OwnedHandle, cmd: &Command) -> CargoResult<Output> {
     let program = cmd.get_program();
     let program = program
         .to_str()
@@ -864,7 +884,7 @@ pub(in crate::compiler::buck) fn output(
     if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
         return Err(std::io::Error::last_os_error()).context("failed to start a confined action");
     }
-    let started = start(list, &token, &handles, &mut line, &mut env, cwd.as_deref());
+    let started = start(list, token, &handles, &mut line, &mut env, cwd.as_deref());
     // SAFETY: initialised above; `buffer` outlives it.
     unsafe { DeleteProcThreadAttributeList(list) };
     // The program has its copies; with ours open its pipes would never end.
@@ -1038,6 +1058,10 @@ fn probe_lines() -> String {
 /// tried on a thread impersonating it, for a failed action's stderr: a
 /// confined program that loads `user32.dll`, as bargo does, cannot even
 /// start (`0xc0000142`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a diagnostic, run in the action wrapper, which has no `GlobalContext`"
+)]
 pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<u8> {
     let mut report = String::from("\nbargo's probe of the action's token:\n");
     let session = (|| -> CargoResult<u32> {
@@ -1103,17 +1127,60 @@ pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<
             Err(err) => report.push_str(&format!("could not make the {key} mutex: {err:#}\n")),
         }
     }
-    for (name, restrict, low) in [
-        ("Low, write-restricted", true, true),
-        ("write-restricted", true, false),
-        ("Low", false, true),
+    let system =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let mut programs = vec![
+        Command::new(system.join(r"System32\cmd.exe")),
+        Command::new(system.join(r"System32\whoami.exe")),
+    ];
+    programs[0].args(["/c", "ver"]);
+    programs[1].arg("/groups");
+    if let Ok(bargo) = std::env::current_exe() {
+        let mut command = Command::new(bargo);
+        command.arg("--version");
+        programs.push(command);
+    }
+    if let Some(link) = std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("link.exe"))
+        .find(|link| link.is_file())
+    {
+        programs.push(Command::new(link));
+    }
+    for (name, restrict, low, same_access) in [
+        ("Low, write-restricted", true, true, false),
+        ("write-restricted", true, false, false),
+        ("Low", false, true, false),
+        ("Low, write-restricted, same access", true, true, true),
+        ("write-restricted, same access", true, false, true),
     ] {
         report.push_str(&format!("as {name}:\n"));
-        let lines = token_with(restriction, restrict, low)
-            .and_then(|token| impersonating(&token, &tried, &names));
-        match lines {
-            Ok(lines) => report.push_str(&lines),
-            Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
+        let token = match token_with(restriction, restrict, low, same_access) {
+            Ok(token) => token,
+            Err(err) => {
+                report.push_str(&format!("  no token: {err:#}\n"));
+                continue;
+            }
+        };
+        if !same_access {
+            match impersonating(&token, &tried, &names) {
+                Ok(lines) => report.push_str(&lines),
+                Err(err) => report.push_str(&format!("  could not impersonate: {err:#}\n")),
+            }
+        }
+        for program in &programs {
+            let shown = program.get_program().to_string_lossy().into_owned();
+            let ran = match output_as(&token, program) {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1).cast_unsigned();
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let first = text.lines().find(|line| !line.trim().is_empty());
+                    format!("exit {code:#x}: {}", first.unwrap_or("").trim())
+                }
+                Err(err) => format!("not started: {err:#}"),
+            };
+            report.push_str(&format!("  run {shown}: {ran}\n"));
         }
     }
     drop(held);
@@ -1229,6 +1296,25 @@ fn sid_strings(info: &[u64]) -> Vec<String> {
             let sid = sid_string(entry.Sid).unwrap_or_else(|| "?".to_owned());
             format!("{sid}:{:#x}", entry.Attributes)
         })
+        .collect()
+}
+
+/// The enabled, non-integrity SIDs in `groups`, a `TOKEN_GROUPS` from
+/// [`token_info`]; they point into `groups`.
+fn group_sids(groups: &[u64]) -> Vec<PSID> {
+    let groups: *const TOKEN_GROUPS = groups.as_ptr().cast();
+    // SAFETY: `groups` holds a `TOKEN_GROUPS` of `GroupCount` entries laid
+    // out from `Groups`.
+    let entries: Vec<SID_AND_ATTRIBUTES> = unsafe {
+        let count = usize::try_from((*groups).GroupCount).unwrap_or(0);
+        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
+        (0..count).map(|i| *first.add(i)).collect()
+    };
+    // SE_GROUP_ENABLED, and not SE_GROUP_INTEGRITY.
+    entries
+        .into_iter()
+        .filter(|entry| entry.Attributes & 0x4 != 0 && entry.Attributes & 0x20 == 0)
+        .map(|entry| entry.Sid)
         .collect()
 }
 
