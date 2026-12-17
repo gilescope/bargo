@@ -658,7 +658,7 @@ fn action_path(project: &str, shell: &OsStr, tools: &[String]) -> CargoResult<St
 /// each place it was looked for. Lookups in the system's directories are seen,
 /// but never reported as unlisted.
 fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &OsStr) -> BTreeSet<String> {
-    let system = std::env::join_paths(SYSTEM_PATH).unwrap_or_default();
+    let system = std::env::join_paths(SYSTEM_PATH).expect("the system's directories join");
     let sought = seen.iter().filter_map(|path| {
         let path = Path::new(path);
         let dir = path.parent()?.to_str()?;

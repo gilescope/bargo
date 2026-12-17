@@ -158,8 +158,20 @@ fn inherits_path(gctx: &GlobalContext) -> CargoResult<bool> {
     }
 }
 
+/// The shell's PATH, a directory named relative to where bargo runs made
+/// whole: the shell finds tools from there, and actions run elsewhere.
+fn shell_path(gctx: &GlobalContext) -> std::ffi::OsString {
+    let path = gctx.get_env_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).map(|dir| match dir.is_relative() {
+        true => gctx.cwd().join(dir),
+        false => dir,
+    });
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned())
+}
+
 /// The key of the tool `name` that the shell's PATH finds: what it is,
-/// wherever it is.
+/// wherever it is. Found again when the action runs: one changed between
+/// the two is cached under what it was, as any input changed mid-build is.
 fn tool_identity(
     gctx: &GlobalContext,
     found: &mut BTreeMap<String, String>,
@@ -168,8 +180,7 @@ fn tool_identity(
     if let Some(at) = found.get(name) {
         return Ok(at.clone());
     }
-    let path = gctx.get_env_os("PATH").unwrap_or_default();
-    let at = match action::find_tool(name, &path) {
+    let at = match action::find_tool(name, &shell_path(gctx)) {
         Some(tool) => identity(&tool)?,
         None => "absent".to_owned(),
     };
@@ -1394,6 +1405,8 @@ fn export(
         let mut unpacked = false;
         // rustc's default on Unix hosts, found on PATH; a path is not looked for.
         let mut linker = Some("cc".to_owned());
+        // One named by its path, which rustc runs wherever PATH points.
+        let mut linker_at = None;
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1419,6 +1432,7 @@ fn export(
                 unpacked |= value == "split-debuginfo=unpacked";
                 if let Some(named) = value.strip_prefix("linker=") {
                     linker = (!named.contains(['/', '\\'])).then(|| named.to_owned());
+                    linker_at = Path::new(named).is_absolute().then(|| named.to_owned());
                 }
                 args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
@@ -1578,6 +1592,9 @@ fn export(
             for name in linking.flatten().map(String::as_str).chain(rustc) {
                 let at = tool_identity(gctx, &mut tools_found, name)?;
                 reads.push(format!("{}/{name}={at}", action::TOOL));
+            }
+            if let Some(path) = linker_at.as_ref().filter(|_| links) {
+                reads.push(format!("{path}={}", identity(Path::new(path))?));
             }
             if script && !sealed {
                 env.extend(
@@ -2500,15 +2517,17 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
-    let shell_path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
-    let shell_path = action::path_file_bytes(&shell_path);
-    paths::write_if_changed(project.join(action::PATH_FILE), shell_path)?;
+    let shell = shell_path(runner.bcx.gctx);
+    paths::write_if_changed(
+        project.join(action::PATH_FILE),
+        action::path_file_bytes(&shell),
+    )?;
     // A bare name, as cargo runs it, is what the shell's PATH finds.
     let rustc = &runner.bcx.rustc().path;
     let rustc = match rustc.parent() {
         Some(dir) if dir.as_os_str().is_empty() => rustc
             .to_str()
-            .and_then(|name| action::find_tool(name, &runner.bcx.gctx.get_env_os("PATH")?))
+            .and_then(|name| action::find_tool(name, &shell))
             .unwrap_or_else(|| rustc.clone()),
         _ => std::path::absolute(rustc)?,
     };

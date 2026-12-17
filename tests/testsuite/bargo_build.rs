@@ -4847,6 +4847,95 @@ fn build_script_s_path_is_not_the_shell_s() {
     assert!(out.contains(tools.to_str().unwrap()), "{out}");
 }
 
+/// A script bargo does not watch could not learn what it runs, so it gets the
+/// shell's PATH; and under `inherit` the PATH is in every key, so another
+/// PATH runs it again.
+#[cfg(unix)]
+#[cargo_test]
+fn unwatched_or_inheriting_script_gets_the_shell_s_path() {
+    require_buck!();
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let other = tool_dir("other", &[]);
+    let p = runs_tool("foo", nonce());
+    let seen = |p: &Project| {
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    buck(&p, "build")
+        .env("PATH", path_with(&[&tools]))
+        .env("BARGO_SEAL", "off")
+        .run();
+    let out = seen(&p);
+    assert!(out.contains(tools.to_str().unwrap()), "{out}");
+
+    let inherit = |dirs: &[&Path]| {
+        let mut build = buck(&p, "build -v");
+        build
+            .env("PATH", path_with(dirs))
+            .env("BARGO_ACTION_PATH", "inherit");
+        build
+    };
+    inherit(&[&tools]).run();
+    inherit(&[&other, &tools])
+        .with_stderr_does_not_contain("[..]Commands: [..] local: 0)[..]")
+        .run();
+}
+
+/// A directory on PATH named relative to where bargo runs is found from
+/// there, as the shell would, not from where the action runs.
+#[cfg(unix)]
+#[cargo_test]
+fn relative_directory_on_path_is_found_from_where_bargo_runs() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    tool_dir("tools", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    let path = std::env::join_paths(
+        std::iter::once(std::path::PathBuf::from("../tools"))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    buck(&p, "build").env("PATH", &path).run();
+    let out = std::process::Command::new(p.bin("tooled"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("tool one"), "{out}");
+}
+
+/// A linker named by its path is keyed by what is there: rustc runs it
+/// wherever PATH points.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_named_by_path_is_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let dir = tool_dir(
+        "linkers",
+        &[("bargolinker", &format!("exec {} \"$@\"", cc.display()))],
+    );
+    let flags = format!("-C linker={}", dir.join("bargolinker").display());
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    buck(&p, "build").env("RUSTFLAGS", &flags).run();
+
+    tool_dir("linkers", &[("bargolinker", "echo refused >&2; exit 7")]);
+    buck(&p, "build")
+        .env("RUSTFLAGS", &flags)
+        .with_status(101)
+        .with_stderr_contains("[..]refused[..]")
+        .run();
+}
+
 /// A script that runs `rustc` by name gets the build's rustc, which its key
 /// names, not another the shell's PATH finds first.
 #[cfg(unix)]

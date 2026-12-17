@@ -341,7 +341,9 @@ impl Learned {
         file.read_to_string(&mut text)?;
         let mut record: Record = toml::from_str(&text).unwrap_or_default();
         // Another version's facts were learned otherwise: not carried on.
+        // Bargos of two versions on one machine empty it in turn.
         if record.version != VERSION {
+            tracing::debug!("dropping the record of version {}", record.version);
             record = Record::default();
         }
         // Written before entries named their source: nothing starts from them.
@@ -430,7 +432,10 @@ fn read_record(path: &Path) -> Record {
     let record: Record = toml::from_str(&text).unwrap_or_default();
     match record.version {
         VERSION => record,
-        _ => Record::default(),
+        version => {
+            tracing::debug!("{} is of version {version}: not read", path.display());
+            Record::default()
+        }
     }
 }
 
@@ -441,7 +446,10 @@ fn read(path: &Path) -> Contents {
     let contents: Contents = toml::from_str(&text).unwrap_or_default();
     match contents.version {
         VERSION => contents,
-        _ => Contents::default(),
+        version => {
+            tracing::debug!("{} is of version {version}: not read", path.display());
+            Contents::default()
+        }
     }
 }
 

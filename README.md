@@ -65,7 +65,7 @@ So bargo leaves `rustc` alone and fixes the build instead:
   a build script was learned to run. A build script bargo cannot watch
   still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
   tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
-  your PATH, keyed, as before. Not on Windows.
+  your PATH, keyed, as before. Windows actions always get your PATH.
 * Results are reused across checkouts, branches and machines through a
   remote cache (bazel-remote, or any REAPI server).
 * Nothing is written into the workspace: what build scripts were learned
