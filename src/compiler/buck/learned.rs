@@ -266,11 +266,7 @@ impl Learned {
     /// Writes [`FILE`] if this build changed it, and shares what changed in
     /// [`RECORD`]: everything, the first time at a commit.
     pub(super) fn save(mut self, gctx: &GlobalContext, buck2_version: &str) -> CargoResult<()> {
-        // Nothing learned is nothing to look up.
-        self.current.packages.retain(|p| !p.is_empty());
-        // Sorted, so the file does not depend on the order units were built in.
-        let packages = &mut self.current.packages;
-        packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+        self.tidy();
         let shared = std::fs::read_to_string(&self.marker).ok();
         let first = shared.as_deref() != Some(self.commit.as_str());
         let changed: Vec<&Package> = match first {
@@ -289,6 +285,31 @@ impl Learned {
             paths::create_dir_all(self.marker.parent().unwrap())?;
             paths::write(&self.marker, &self.commit)?;
         }
+        self.write(buck2_version)
+    }
+
+    /// After a failed build: what was learned is kept for this checkout's
+    /// next build, but shared with no other until a build succeeds. Without
+    /// the marker the next successful build shares every package at its
+    /// commit, these included.
+    pub(super) fn keep(mut self, buck2_version: &str) -> CargoResult<()> {
+        self.tidy();
+        if self.current != self.loaded && self.marker.exists() {
+            paths::remove_file(&self.marker)?;
+        }
+        self.write(buck2_version)
+    }
+
+    fn tidy(&mut self) {
+        // Nothing learned is nothing to look up.
+        self.current.packages.retain(|p| !p.is_empty());
+        // Sorted, so the file does not depend on the order units were built in.
+        let packages = &mut self.current.packages;
+        packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    }
+
+    /// Writes [`FILE`], unless it already says what was learned.
+    fn write(&mut self, buck2_version: &str) -> CargoResult<()> {
         if self.current == self.loaded && self.trusted {
             return Ok(());
         }

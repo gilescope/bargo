@@ -555,17 +555,24 @@ fn build(
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
         recorder.record(runner, &units, &failures)?;
-        reported = report::report(
-            runner,
-            project,
-            &report::Built {
-                units: &units,
-                all: &all,
-                outputs: &outputs,
-                ran: &ran,
-                failed: &failures,
-            },
-        )?;
+        let built = report::Built {
+            units: &units,
+            all: &all,
+            outputs: &outputs,
+            ran: &ran,
+            failed: &failures,
+        };
+        reported = match report::report(runner, project, &built) {
+            Ok(reported) => reported,
+            Err(err) => {
+                // Not relearned next build, as every round would be again.
+                if let Err(kept) = lock.keep(&buck2_version()) {
+                    gctx.shell()
+                        .warn(format!("what was learned is lost: {kept:#}"))?;
+                }
+                return Err(err);
+            }
+        };
         break;
     }
 
