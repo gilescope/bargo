@@ -54,6 +54,8 @@ use std::net::ToSocketAddrs as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -451,7 +453,8 @@ fn build(
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
-        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full)? {
+        let sizes = &recorder.sizes;
+        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full, sizes)? {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -727,6 +730,7 @@ fn run_buck2(
     units: &BTreeMap<String, &Unit>,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
+    sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
@@ -750,11 +754,17 @@ fn run_buck2(
     let _broker = match &jobserver {
         Some(jobserver) => {
             // Found on the broker's thread, while buck2 starts: some 0.4 s
-            // of reading directories for midnight-node's 1427 crates.
-            let (graph, roots) = (graph.clone(), roots(units));
+            // of reading directories for midnight-node's 1427 crates, when
+            // none was timed; the broker serves who comes first meanwhile.
+            let (graph, roots, sizes) = (graph.clone(), roots(units), Arc::clone(sizes));
             let record = gctx.cargo_home().as_path_unlocked().join(durations::FILE);
             let priorities = move || {
-                let costs = priority::costs(&roots, &durations::read(&record));
+                let (times, rate) = durations::read(&record);
+                let (costs, sized) = priority::costs(&roots, &times, rate);
+                sizes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(sized);
                 priority::priorities(&graph, &costs)
             };
             Some(priority::Broker::start(root, &jobserver.path, priorities)?)

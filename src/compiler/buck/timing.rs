@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -36,6 +38,9 @@ use crate::util::log_message::LogMessage;
 /// else the report needs.
 pub(super) struct Recorder {
     file: PathBuf,
+    /// Each unit's crate source size, by its [`durations::key`], where the
+    /// job broker counted it: recorded beside its time.
+    pub(super) sizes: Arc<Mutex<BTreeMap<String, u64>>>,
     stop: Arc<AtomicBool>,
     sampler: Option<JoinHandle<Vec<(f64, f64)>>>,
 }
@@ -54,6 +59,7 @@ impl Recorder {
         });
         Ok(Recorder {
             file,
+            sizes: Arc::default(),
             stop,
             sampler,
         })
@@ -101,7 +107,8 @@ impl Recorder {
             let suffix = if meta { durations::META_KEY } else { "" };
             ran.insert(format!("{}{suffix}", durations::key(unit)), ended - running);
         }
-        if let Err(e) = durations::record(gctx, ran) {
+        let sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = durations::record(gctx, ran, &sizes) {
             // It only orders the next build's work.
             gctx.shell()
                 .warn(format!("failed to record how long units took: {e:#}"))?;
