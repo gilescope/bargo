@@ -1946,6 +1946,30 @@ fn failed_build_keeps_what_it_learned_but_shares_it_only_once_built() {
     assert!(shared.contains("outside.txt"), "not shared: {shared:?}");
 }
 
+/// What another version of bargo learned, in this checkout's own file, is
+/// not used: learned again.
+#[cargo_test]
+fn learned_file_of_another_version_is_learned_again() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(learned.contains("version = 3"), "{learned}");
+    write_learned(&p, &learned.replace("version = 3", "version = 2"));
+    // Nor from the record, which the first build shared to.
+    let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+}
+
 /// A path above the workspace is this machine's, not the workspace's: it
 /// is learned as the path it is, not as `../` from the workspace, which
 /// would name another file in a checkout elsewhere.
@@ -4905,6 +4929,35 @@ fn relative_directory_on_path_is_found_from_where_bargo_runs() {
         .unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert!(out.contains("tool one"), "{out}");
+}
+
+/// A tool the shell's PATH finds in the system's directories, where every
+/// action finds it anyway, is not learned.
+#[cfg(unix)]
+#[cargo_test]
+fn tool_the_system_s_directories_hold_is_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Only what builds, then the system's: `env` is the system's.
+    let inherited = std::env::var_os("PATH").unwrap();
+    let needed = std::env::split_paths(&inherited)
+        .filter(|dir| dir.join("buck2").is_file() || dir.join("rustc").is_file())
+        .filter(|dir| !dir.join("env").exists());
+    let path = std::env::join_paths(needed.chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::process::Command::new("env").output().unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("sys", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(!learned.contains("@PATH@/env"), "{learned}");
 }
 
 /// A linker named by its path is keyed by what is there: rustc runs it
