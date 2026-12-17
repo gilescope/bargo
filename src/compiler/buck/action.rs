@@ -956,10 +956,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let target = target.or_else(|| target_arg(cmd.get_args()));
         msvc_env(project, target.as_deref(), &mut env)?;
     }
-    // Their own temporary directory, the one beside `buck-out` they may write.
+    // Their own temporary directory, which they may write: in the action,
+    // under buck2's own for it, inside `buck-out`, so made here.
     #[cfg(windows)]
     if confined {
         let temp = restricted::temp_dir();
+        paths::create_dir_all(&temp)?;
         let temp = temp.to_str().context("temporary directory is not UTF-8")?;
         env.retain(|(key, _)| !["TMP", "TEMP"].iter().any(|k| key.eq_ignore_ascii_case(k)));
         env.extend(["TMP", "TEMP"].map(|key| (key.to_owned(), temp.to_owned())));
