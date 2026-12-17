@@ -37,6 +37,8 @@ mod learned;
 #[cfg(unix)]
 mod priority;
 mod report;
+#[cfg(any(windows, test))]
+mod restricted;
 mod seal;
 #[cfg(unix)]
 mod share;
@@ -190,6 +192,8 @@ const SHARE_ENV: &str = "BARGO_SHARE_CACHE";
 /// Directory of the local cache whose blobs outputs share (`cas/<hh>/<sha256>`,
 /// uncompressed, as bazbuck-local keeps them). Defaults to bazbuck-local's.
 const CACHE_DIR_ENV: &str = "BARGO_CACHE_DIR";
+/// In the cargo home: that bargo said actions here are only partly confined.
+const PARTLY_SAID: &str = "bargo-partly-confined";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
 
@@ -2152,6 +2156,79 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
     Ok(())
 }
 
+/// Lets a confined action on Windows write its outputs and temporary files
+/// (see `restricted`), and finds MSVC for it.
+#[cfg(windows)]
+fn let_actions_reach(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResult<()> {
+    let restriction = restricted::restriction()?;
+    for &(device, mask) in restricted::DEVICES {
+        if !restricted::grant_device(&restriction, device, mask)? {
+            runner.bcx.gctx.shell().warn(format!(
+                "bargo could not let its confined actions use `{device}`, which only an \
+                 administrator may grant: an action that needs it fails"
+            ))?;
+        }
+    }
+    // Held while bargo runs, which is as long as the build's actions do.
+    std::mem::forget(restricted::rustc_errors(&restriction)?);
+    let temp = restricted::temp_dir();
+    paths::create_dir_all(&temp)?;
+    for dir in [project.join("buck-out"), temp] {
+        restricted::grant(&restriction, &dir)?;
+        restricted::label_low(&dir)?;
+    }
+    write_msvc(runner, project)
+}
+
+/// MSVC's environment for each target this build links for, as a developer
+/// prompt (`vcvars`) sets it, for [`action::MSVC_FILE`]. Found here, out of
+/// the container, as rustc finds it: Visual Studio is found through COM,
+/// which a container cannot reach, and rustc then takes any `link.exe` on
+/// `PATH`, such as Git's.
+#[cfg(windows)]
+fn write_msvc(runner: &BuildRunner<'_, '_>, project: &Path) -> CargoResult<()> {
+    let data = &runner.bcx.target_data;
+    let host = data.short_name(&CompileKind::Host).to_owned();
+    let mut file = action::Msvc {
+        host,
+        ..Default::default()
+    };
+    for kind in runner.bcx.all_kinds.iter().chain([&CompileKind::Host]) {
+        let triple = data.short_name(kind);
+        let Some(tool) = find_msvc_tools::find_tool(triple, "link.exe") else {
+            continue;
+        };
+        let ours: Vec<PathBuf> = runner
+            .bcx
+            .gctx
+            .get_env_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        let mut env = BTreeMap::new();
+        for (key, value) in tool.env() {
+            let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("PATH") {
+                // Only what it adds: the action has its own.
+                let added = std::env::split_paths(value).filter(|dir| !ours.contains(dir));
+                let added = std::env::join_paths(added)?;
+                env.insert("PATH".to_owned(), added.to_string_lossy().into_owned());
+            } else {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        // Tells rustc's and `cc`'s search to take the tools on `PATH`.
+        let vc = tool.path().ancestors().find(|dir| dir.ends_with("VC"));
+        let vc = vc.unwrap_or(tool.path());
+        env.insert("VCINSTALLDIR".to_owned(), format!("{}\\", vc.display()));
+        file.targets.insert(triple.to_owned(), env);
+    }
+    let file = toml::to_string(&file).context("failed to serialize MSVC's environment")?;
+    paths::write_if_changed(project.join(action::MSVC_FILE), file)?;
+    Ok(())
+}
+
 /// Writes the buck2 project into `project`.
 fn write_project(
     runner: &BuildRunner<'_, '_>,
@@ -2242,10 +2319,23 @@ fn write_project(
                      help: build with {CONFINE_ENV}=off to say that is intended, and \
                      silence this"
                 )),
-                Some(action::Unconfined::Partly(why)) => Some(format!(
-                    "actions run only partly confined: {why}\n\
-                     help: a newer kernel confines them fully"
-                )),
+                Some(action::Unconfined::Partly { why, help }) => {
+                    let said = runner
+                        .bcx
+                        .gctx
+                        .cargo_home()
+                        .as_path_unlocked()
+                        .join(PARTLY_SAID);
+                    // Windows' is no news after the first build: said once a machine.
+                    let once = cfg!(windows);
+                    (!once || !said.exists()).then(|| {
+                        if once && let Err(err) = paths::write(&said, why.as_bytes()) {
+                            // Said again next build, then.
+                            tracing::debug!("{err:#}");
+                        }
+                        format!("actions run only partly confined: {why}\nhelp: {help}")
+                    })
+                }
                 None => None,
             };
             if let Some(warning) = warning {
@@ -2257,6 +2347,10 @@ fn write_project(
              help: use `on`, the default, or `off` to let actions use the network \
              and write anywhere"
         ),
+    }
+    #[cfg(windows)]
+    if runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() != "off" {
+        let_actions_reach(runner, project)?;
     }
     if !WITNESS.is_empty() {
         paths::write_if_changed(project.join(seal::WITNESS_LIB), WITNESS)?;

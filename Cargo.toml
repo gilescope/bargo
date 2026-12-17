@@ -49,6 +49,7 @@ curl = "0.4.49"
 curl-sys = "0.4.88"
 divan = "0.1.21"
 filetime = "0.2.27"
+find-msvc-tools = "0.1.11"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 futures = { version = "0.3.32", default-features = false, features = ["std", "executor", "async-await"]}
 futures-timer = "3.0.3"
@@ -259,16 +260,19 @@ openssl-src = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 cargo-credential-wincred.workspace = true
+find-msvc-tools.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
 features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_Console",
   "Win32_System_JobObjects",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_Threading",
 ]
 

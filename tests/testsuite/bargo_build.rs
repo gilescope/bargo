@@ -851,9 +851,11 @@ fn strict_skip_reason() -> Option<String> {
 
 /// Why confinement cannot be tested here, if it cannot.
 fn confine_skip_reason() -> Option<String> {
-    let confinable = cfg!(any(target_os = "macos", target_os = "linux"));
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux", windows));
     skip_reason()
-        .or_else(|| (!confinable).then(|| "confinement is macOS and Linux only".to_string()))
+        .or_else(|| {
+            (!confinable).then(|| "confinement is macOS, Linux and Windows only".to_string())
+        })
         .or_else(|| landlock_gap().map(str::to_owned))
 }
 
@@ -875,9 +877,20 @@ fn landlock_gap() -> Option<&'static str> {
     None
 }
 
-/// Whether bargo warns here that actions run unconfined, wholly or in part.
+/// Whether bargo warns here that actions run unconfined, wholly or in part:
+/// on Windows, where only writes are confined, once per machine.
 fn unconfinable_here() -> bool {
     !cfg!(any(target_os = "macos", target_os = "linux")) || landlock_gap().is_some()
+}
+
+/// What a confined [`tries_to_get_out`] gets: nothing, but on Windows the
+/// network, as a Low integrity token confines only writes there.
+fn got_only_the_network() -> &'static str {
+    if cfg!(windows) {
+        "got [network,listen]\n"
+    } else {
+        "got []\n"
+    }
 }
 
 /// A build script that tries the network, at a port the test listens on, and
@@ -922,7 +935,8 @@ fn tries_to_get_out(targets: &[&Path], listener: &std::net::TcpListener) -> Proj
 /// A crafted repository's build script, or a proc macro, runs as the user.
 /// Confined, it can neither reach the network, the cache on this machine
 /// included, nor write outside the build: not the home directory, not
-/// bargo's own files, which run every action.
+/// bargo's own files, which run every action. On Windows only the writes
+/// are confined.
 #[cargo_test]
 fn build_script_is_confined() {
     if let Some(reason) = confine_skip_reason() {
@@ -936,10 +950,108 @@ fn build_script_is_confined() {
     let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!outside.exists());
     assert!(!bargo_s.exists());
+}
+
+/// A confined script resolves its own package's path, as clippy and many
+/// build scripts do (`fs::canonicalize`): on Windows that reads every
+/// directory on the way, above the workspace too.
+#[cargo_test]
+fn confined_script_resolves_its_own_path() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            // {nonce}
+            /// Whether `at` opens with `access`: the directory itself, as
+            /// `canonicalize` opens it before asking for its name, or the
+            /// mount manager, which names its drive.
+            #[cfg(windows)]
+            fn opens(at: &std::path::Path, access: u32) -> String {{
+                use std::os::windows::fs::OpenOptionsExt;
+                let open = std::fs::OpenOptions::new()
+                    .access_mode(access)
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(at);
+                match open {{
+                    Ok(_) => format!(" ({{access:#x}} opens)"),
+                    Err(e) => format!(" ({{access:#x}}: {{e}})"),
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn opens(_: &std::path::Path, _: u32) -> String {{
+                String::new()
+            }}
+            /// What `drive` links to, which needs `\GLOBAL??`.
+            #[cfg(windows)]
+            fn links_to(drive: &str) -> String {{
+                unsafe extern "system" {{
+                    fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+                }}
+                let name: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+                let mut target = [0u16; 512];
+                // SAFETY: `name` is NUL-terminated; `target` holds 512.
+                let n = unsafe {{ QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), 512) }};
+                match n {{
+                    0 => format!(" ({{drive}}: {{}})", std::io::Error::last_os_error()),
+                    _ => {{
+                        let end = target.iter().position(|&c| c == 0).unwrap_or(0);
+                        format!(" ({{drive}} is {{}})", String::from_utf16_lossy(&target[..end]))
+                    }}
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn links_to(_: &str) -> String {{
+                String::new()
+            }}
+            fn main() {{
+                let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                let denied: Vec<String> = dir
+                    .ancestors()
+                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at, 0))))
+                    .collect();
+                let manager = std::path::Path::new(r"\\.\MountPointManager");
+                let drive: String = dir.to_string_lossy().chars().take(2).collect();
+                let denied: Vec<String> = match denied.is_empty() || !cfg!(windows) {{
+                    true => denied,
+                    false => denied.into_iter().chain([format!("mount manager{{}}{{}}{{}}", opens(manager, 0), opens(manager, 0x0010_0080), links_to(&drive))]).collect(),
+                }};
+                println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("resolves", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("denied [{}]", env!("DENIED")); }"#,
+        )
+        .build();
+    let built = buck(&p, "build")
+        .env("CARGO_LOG", "cargo::compiler::buck::appcontainer=debug")
+        .exec_with_output()
+        .unwrap();
+    let out = p.process(p.bin("resolves")).exec_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out != "denied []\n" && cfg!(windows) {
+        // What bargo granted, and what it could not.
+        eprintln!("{}", String::from_utf8_lossy(&built.stderr));
+        // What each directory on the way lets whom do, from outside.
+        for dir in p.root().ancestors() {
+            let acl = std::process::Command::new("icacls").arg(dir).output();
+            if let Ok(acl) = acl {
+                eprintln!("{}", String::from_utf8_lossy(&acl.stdout));
+            }
+        }
+    }
+    assert_eq!(out, "denied []\n");
 }
 
 /// Only bargo decides that a build is `cargo fix`'s: a repository's `[env]`
@@ -964,7 +1076,7 @@ fn env_config_naming_fix_servers_opens_nothing() {
     );
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!source.exists());
 }
@@ -1020,7 +1132,7 @@ fn confine_off_lets_a_script_out() {
         .run();
 }
 
-/// Where nothing confines actions (no Landlock, no `sandbox-exec`, Windows)
+/// Where nothing confines actions (no Landlock, no `sandbox-exec`)
 /// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
 /// Where confinement works it says nothing.
 #[cargo_test]
@@ -1044,6 +1156,31 @@ fn build_that_cannot_confine_warns() {
     buck(&p, "build")
         .env("BARGO_CONFINE", "off")
         .with_stderr_does_not_contain("[..]unconfined[..]")
+        .run();
+}
+
+/// On Windows, where only actions' writes are confined, bargo says so once
+/// per machine, and where to build for more.
+#[cargo_test]
+fn windows_says_once_that_only_writes_are_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    if !cfg!(windows) {
+        eprintln!("skipping: only writes are confined on Windows alone");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_stderr_contains("[WARNING] actions run only partly confined: [..]writes[..]")
+        .with_stderr_contains("[..]WSL2[..]")
+        .run();
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]partly confined[..]")
         .run();
 }
 
@@ -4298,7 +4435,7 @@ fn fix_lets_only_the_fixed_crates_write_the_workspace() {
     buck(&p, "fix --allow-no-vcs").run();
     buck(&p, "build").run();
     p.process(p.bin("escape"))
-        .with_stdout_data("got []\n")
+        .with_stdout_data(got_only_the_network())
         .run();
     assert!(!source.exists() && !git.exists() && !bargo_s.exists());
 }

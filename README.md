@@ -3,6 +3,45 @@
 A drop-in `cargo` that builds with [buck2] and a shared, content-addressed
 cache: same subcommands, same flags, same output.
 
+It aims for a trifecta over vanilla `cargo`:
+
+* **Performance:** what was built once, anywhere, is not built again.
+* **Disk efficiency:** checkouts share one copy of each output, not a
+  `target/` each.
+* **Security:** build scripts and proc macros run confined, more than
+  under `cargo`, where they run as you with no limits at all. Not yet
+  fully: see [What is confined](#what-is-confined) before relying on it.
+
+## What is confined
+
+A build script or proc macro from a repository you build runs as you.
+bargo narrows what it can do; it is not yet a sandbox you can trust with
+a hostile repository.
+
+| It can...                              | macOS | Linux  | Windows | WSL2   |
+| -------------------------------------- | ----- | ------ | ------- | ------ |
+| read your files (`~/.ssh`, tokens)     | yes   | yes    | yes     | yes    |
+| make TCP connections                   | no    | no [1] | yes     | no [1] |
+| send UDP, use Unix sockets             | no    | yes    | yes     | yes    |
+| write outside the build                | no    | no [2] | no [3]  | no [2] |
+| overwrite other crates' build outputs  | yes   | yes    | yes     | yes    |
+| start programs outside its confinement | maybe | yes    | maybe   | yes    |
+| run unconfined from the repo's config  | yes   | yes    | yes     | yes    |
+
+[1] Linux 6.7 or later; bargo warns where the kernel cannot.
+[2] Not itself; but through a Unix socket it can ask a service to, such as
+`systemd --user` or Docker, which also start programs for it.
+[3] Except a file both labelled Low integrity and granting Everyone or
+your logon session, which few are.
+
+The last row: a repository's `.cargo/config.toml` can name a program, such
+as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
+cargo does.
+
+So today a script can still read a secret and, on Linux and Windows, send
+it out. Each `yes` above is planned work; this table changes as it lands.
+`BARGO_CONFINE=off` turns confinement off.
+
 ## Why
 
 bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after

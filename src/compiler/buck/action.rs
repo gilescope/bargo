@@ -9,6 +9,7 @@
 //! buck2 runs the wrapper in its project, in the target directory; the tool
 //! runs in the workspace, as under cargo.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -30,8 +31,11 @@ use landlock::{
     ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, NetPort, PathBeneath, PathFd,
     PathFdError, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
+use serde::{Deserialize, Serialize};
 
 use super::apply::Plan;
+#[cfg(windows)]
+use super::restricted;
 use super::seal;
 use super::seal::Write;
 use crate::util::errors::CargoResult;
@@ -47,6 +51,18 @@ pub(super) const PROJECT: &str = "@BARGO_PROJECT@";
 /// Names the workspace root, in buck2's project: not an input of any action,
 /// so a cache hit in another checkout is still a hit.
 pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
+/// MSVC's environment per target, which bargo finds before the build and a
+/// confined action on Windows is given: see `write_msvc`.
+pub(super) const MSVC_FILE: &str = ".bargo/msvc.toml";
+
+/// What [`MSVC_FILE`] holds.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Msvc {
+    /// The target an action with no `--target` builds for.
+    pub host: String,
+    /// Each target's variables; `PATH` holds only the directories MSVC adds.
+    pub targets: BTreeMap<String, BTreeMap<String, String>>,
+}
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
 /// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
 /// System Integrity Protection.
@@ -793,11 +809,17 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             witness_log = Some(log);
         }
     }
-    let confinable = cfg!(target_os = "linux") || cfg!(target_os = "macos") && sandbox_exec();
-    let confined = confinable && !unconfined;
+    let confinable =
+        cfg!(any(target_os = "linux", windows)) || cfg!(target_os = "macos") && sandbox_exec();
+    // Windows lets actions write only their outputs, so there the crates
+    // `cargo fix` fixes, which write the workspace's sources, run unconfined.
+    let confined = confinable && !unconfined && !(cfg!(windows) && !fix_ports.is_empty());
     // `cargo fix` writes its fixes to the workspace's sources.
     let fixing = (!fix_ports.is_empty()).then_some(root);
-    let writes = confined.then(|| write_rules(project, fixing)).transpose()?;
+    // Windows' are granted on the directories: see `restricted`.
+    let writes = (confined && !cfg!(windows))
+        .then(|| write_rules(project, fixing))
+        .transpose()?;
     if cfg!(target_os = "macos")
         && let Some(writes) = writes.as_deref()
     {
@@ -890,10 +912,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let unit = unit.map(String::as_str);
     let token = Token::take(Path::new(project), unit)?;
     let running = now();
-    if let Some(token) = &token {
-        // Not in the action's command: set as the action runs.
+    // Not in the action's command: set as the action runs.
+    let makeflags = token.as_ref().map(Token::makeflags).transpose()?;
+    // Windows builds have no jobserver (see `Jobserver::new`), and a confined
+    // action may not make the one rustc would make itself.
+    #[cfg(windows)]
+    let (makeflags, _jobs) = if confined {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let jobs = restricted::Jobs::new(u32::try_from(cpus - 1)?)?;
+        (Some(jobs.makeflags()), Some(jobs))
+    } else {
+        (makeflags, None)
+    };
+    if let Some(makeflags) = makeflags {
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
-        env.push(("CARGO_MAKEFLAGS".to_owned(), token.makeflags()?));
+        env.push(("CARGO_MAKEFLAGS".to_owned(), makeflags));
     }
     if script {
         // A script that runs `$CARGO` builds on the job queue: as a buck2
@@ -915,6 +948,24 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         .iter()
         .find(|(key, _)| script && key == "OUT_DIR")
         .map(|(_, dir)| dir.clone());
+    if cfg!(windows) && confined {
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "TARGET")
+            .map(|(_, t)| t.clone());
+        let target = target.or_else(|| target_arg(cmd.get_args()));
+        msvc_env(project, target.as_deref(), &mut env)?;
+    }
+    // Their own temporary directory, which they may write: in the action,
+    // under buck2's own for it, inside `buck-out`, so made here.
+    #[cfg(windows)]
+    if confined {
+        let temp = restricted::temp_dir();
+        paths::create_dir_all(&temp)?;
+        let temp = temp.to_str().context("temporary directory is not UTF-8")?;
+        env.retain(|(key, _)| !["TMP", "TEMP"].iter().any(|k| key.eq_ignore_ascii_case(k)));
+        env.extend(["TMP", "TEMP"].map(|key| (key.to_owned(), temp.to_owned())));
+    }
     cmd.envs(env);
     cmd.stdin(Stdio::null());
     // Last: the wrapper itself is confined too, and has written all it
@@ -940,6 +991,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let _ = file.write_all(line.as_bytes());
         }
     };
+    #[cfg(windows)]
+    let ran = if confined {
+        let output = restricted::output(&restricted::restriction()?, &cmd);
+        drop(token);
+        output.map(|output| Some((output, true)))
+    } else {
+        run_tool(&mut cmd, &out, project, handoff.as_ref(), token, unit)
+    };
+    #[cfg(not(windows))]
     let ran = run_tool(&mut cmd, &out, project, handoff.as_ref(), token, unit);
     let Some((mut output, show)) = ran.with_context(|| format!("failed to run `{program}`"))?
     else {
@@ -1045,6 +1105,49 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     Ok(output.status.code().unwrap_or(1))
 }
 
+/// The target a rustc command builds for, when it names one.
+fn target_arg<'a>(args: impl Iterator<Item = &'a std::ffi::OsStr>) -> Option<String> {
+    let mut args = args.map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        if arg == "--target" {
+            return args.next().map(|target| target.into_owned());
+        }
+        if let Some(target) = arg.strip_prefix("--target=") {
+            return Some(target.to_owned());
+        }
+    }
+    None
+}
+
+/// Adds MSVC's environment for `target` (else the host) to `env`, as bargo
+/// found it before the build ([`MSVC_FILE`]): its directories go before the
+/// action's `PATH`. Set as the action runs, so not in its key.
+fn msvc_env(
+    project: &str,
+    target: Option<&str>,
+    env: &mut Vec<(String, String)>,
+) -> CargoResult<()> {
+    let file = Path::new(project).join(MSVC_FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Ok(());
+    };
+    let mut found: Msvc =
+        toml::from_str(&text).with_context(|| format!("failed to read `{}`", file.display()))?;
+    let target = target.unwrap_or(&found.host).to_owned();
+    let Some(vars) = found.targets.remove(&target) else {
+        return Ok(());
+    };
+    for (key, value) in vars {
+        let existing = env.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key));
+        match existing {
+            Some((_, path)) if key == "PATH" => *path = format!("{value};{path}"),
+            Some((_, old)) => *old = value,
+            None => env.push((key, value)),
+        }
+    }
+    Ok(())
+}
+
 /// Runs `cmd`, or with a hand-off shares its rustc with the library's other
 /// action: what it printed and whether to show it, or `None` when this is
 /// the metadata action and its `.rmeta` is in `out`. `token` is given back
@@ -1094,13 +1197,16 @@ fn run_tool(
 }
 
 /// What a denied program prints, in English: macOS's sandbox denies with
-/// EPERM, Landlock with EACCES, and a name is looked up without the network.
-/// A note, so a miss in another language costs only the note.
-const DENIALS: [&str; 4] = [
+/// EPERM, Landlock with EACCES, Windows with its access errors, and a name
+/// is looked up without the network. A note, so a miss in another language
+/// costs only the note.
+const DENIALS: [&str; 6] = [
     "Operation not permitted",
     "blocked by sandbox",
     "Permission denied",
     "resolve host",
+    "Access is denied",
+    "forbidden by its access permissions",
 ];
 
 /// Whether macOS's `sandbox-exec`, which confines actions there, is here.
@@ -1202,12 +1308,14 @@ fn allowed(writes: &[Write]) -> Vec<PathBuf> {
 /// warn once per build: the wrappers fall back to running them unconfined
 /// rather than fail.
 pub(super) enum Unconfined {
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows always confines"))]
     Wholly(String),
+    /// With what would confine them fully.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "Landlock alone is partial")
+        not(any(target_os = "linux", windows)),
+        expect(dead_code, reason = "Landlock and Windows alone are partial")
     )]
-    Partly(String),
+    Partly { why: String, help: &'static str },
 }
 
 pub(super) fn unconfinable() -> Option<Unconfined> {
@@ -1218,9 +1326,16 @@ pub(super) fn unconfinable() -> Option<Unconfined> {
     };
     #[cfg(target_os = "linux")]
     let why = landlock_gaps();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let why = Some(Unconfined::Partly {
+        why: "on Windows bargo confines only their writes: a build script or proc macro \
+              can still read what you can, and use the network"
+            .to_owned(),
+        help: "build in WSL2, where bargo confines them as on Linux",
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let why = Some(Unconfined::Wholly(
-        "bargo confines actions only on macOS and Linux".to_owned(),
+        "bargo confines actions only on macOS, Linux and Windows".to_owned(),
     ));
     why
 }
@@ -1258,11 +1373,12 @@ fn landlock_gaps() -> Option<Unconfined> {
         .filter(|(gap, _)| *gap)
         .map(|(_, what)| *what)
         .collect();
-    (!missing.is_empty()).then(|| {
-        Unconfined::Partly(format!(
+    (!missing.is_empty()).then(|| Unconfined::Partly {
+        why: format!(
             "this kernel's Landlock confines writes, but not {}",
             missing.join(", nor ")
-        ))
+        ),
+        help: "a newer kernel confines them fully",
     })
 }
 
@@ -1693,6 +1809,42 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn msvc_env_comes_from_the_toml_bargo_wrote() {
+        let project = std::env::temp_dir().join(format!("bargo-msvc-{}", std::process::id()));
+        let vars = |path: &str| {
+            BTreeMap::from([
+                ("LIB".to_owned(), r"C:\VC\lib".to_owned()),
+                ("PATH".to_owned(), path.to_owned()),
+            ])
+        };
+        let msvc = Msvc {
+            host: "x86_64-pc-windows-msvc".to_owned(),
+            targets: BTreeMap::from([
+                ("x86_64-pc-windows-msvc".to_owned(), vars(r"C:\VC\bin")),
+                ("aarch64-pc-windows-msvc".to_owned(), vars(r"C:\VC\arm")),
+            ]),
+        };
+        let file = project.join(MSVC_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, toml::to_string(&msvc).unwrap()).unwrap();
+        let project = project.to_str().unwrap();
+
+        let mut env = vec![("PATH".to_owned(), r"C:\mine".to_owned())];
+        msvc_env(project, None, &mut env).unwrap();
+        assert_eq!(
+            env,
+            [
+                ("PATH".to_owned(), r"C:\VC\bin;C:\mine".to_owned()),
+                ("LIB".to_owned(), r"C:\VC\lib".to_owned()),
+            ]
+        );
+        let mut env = Vec::new();
+        msvc_env(project, Some("aarch64-pc-windows-msvc"), &mut env).unwrap();
+        assert!(env.contains(&("PATH".to_owned(), r"C:\VC\arm".to_owned())));
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]
