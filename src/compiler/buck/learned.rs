@@ -340,6 +340,10 @@ impl Learned {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut record: Record = toml::from_str(&text).unwrap_or_default();
+        // Another version's facts were learned otherwise: not carried on.
+        if record.version != VERSION {
+            record = Record::default();
+        }
         // Written before entries named their source: nothing starts from them.
         record.entries.retain(|e| !e.package.source.is_empty());
         for &package in packages {

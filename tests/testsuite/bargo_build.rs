@@ -1877,6 +1877,35 @@ fn build_script_read_outside_the_workspace_is_learned() {
     );
 }
 
+/// The machine's record from another version of bargo is not carried on
+/// when this one shares to it: its facts were learned otherwise.
+#[cargo_test]
+fn record_of_another_version_is_not_carried_on() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    let repo = git::init(&p.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let record = paths::home().join(".cargo/bargo-learned.toml");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        "version = 2\n\n[[entry]]\nat = \"0123\"\nname = \"stale\"\nversion = \"0.1.0\"\n\
+         source = \"stale\"\nread = [\"/stale/path\"]\n",
+    )
+    .unwrap();
+
+    buck(&p, "build").run();
+    let shared = std::fs::read_to_string(&record).unwrap();
+    assert!(shared.contains("outside.txt"), "not shared: {shared}");
+    assert!(!shared.contains("/stale/path"), "carried on: {shared}");
+}
+
 /// A build that fails keeps what its scripts were learned to read, so this
 /// checkout's next build need not learn it again; but no other checkout
 /// starts from it until a build succeeds.
