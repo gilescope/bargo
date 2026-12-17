@@ -2289,6 +2289,11 @@ fn write_project(
          # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
          # under load slows each compiler 1.4-1.75x; cargo does not lower them.\n\
          macos_qos_class = skip_lowering\n\
+         # The default watcher on macOS takes buck2's own writes in buck-out\n\
+         # for a missed change at the root, and drops all it knew: every\n\
+         # no-op build analysed every target again. The project holds only\n\
+         # bargo's few files, quick to hash on each build.\n\
+         file_watcher = fs_hash_crawler\n\
          \n\
          [project]\n\
          ignore = buck-out\n\

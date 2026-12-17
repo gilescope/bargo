@@ -3579,6 +3579,21 @@ fn bargo_installed_elsewhere_hits_cache() {
 }
 
 #[cargo_test]
+fn buck2_crawls_the_project_rather_than_watch_it() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    buck(&p, "build").run();
+    // macOS's file events report buck2's own writes in buck-out as a missed
+    // change at the project's root, and buck2 then drops all it knew: every
+    // no-op build analysed every target again, some 3.5 s.
+    p.process("buck2")
+        .cwd(p.root().join("target/bargo"))
+        .args(&["--no-buckd", "audit", "config", "buck2.file_watcher"])
+        .with_stdout_contains("[..]fs_hash_crawler[..]")
+        .run();
+}
+
+#[cargo_test]
 fn buck2_is_the_default_backend() {
     require_buck!();
     let p = workspace("foo", "7").build();
