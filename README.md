@@ -23,7 +23,7 @@ a hostile repository.
 | read your files (`~/.ssh`, tokens)     | yes   | yes    | yes     | yes    |
 | make TCP connections                   | no    | no [1] | yes     | no [1] |
 | send UDP, use Unix sockets             | no    | yes    | yes     | yes    |
-| write outside the build                | no    | no [2] | no      | no [2] |
+| write outside the build                | no    | no [2] | no [3]  | no [2] |
 | overwrite other crates' build outputs  | yes   | yes    | yes     | yes    |
 | start programs outside its confinement | maybe | yes    | maybe   | yes    |
 | run unconfined from the repo's config  | yes   | yes    | yes     | yes    |
@@ -31,6 +31,8 @@ a hostile repository.
 [1] Linux 6.7 or later; bargo warns where the kernel cannot.
 [2] Not itself; but through a Unix socket it can ask a service to, such as
 `systemd --user` or Docker, which also start programs for it.
+[3] Except a file both labelled Low integrity and granting Everyone or
+your logon session, which few are.
 
 The last row: a repository's `.cargo/config.toml` can name a program, such
 as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
