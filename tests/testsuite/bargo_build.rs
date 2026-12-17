@@ -1138,7 +1138,8 @@ fn two_scripts_get_out() -> Project {
     let script = |name: &str| {
         let target = paths::root().join(format!("{name}.txt"));
         format!(
-            "fn main() {{ // {}\n let _ = std::fs::write({target:?}, \"planted\"); }}",
+            "fn main() {{ // {}\n let wrote = std::fs::write({target:?}, \"planted\");\n \
+             println!(\"cargo::warning={name}.txt: {{wrote:?}}\"); }}",
             nonce()
         )
     };
@@ -1175,6 +1176,7 @@ fn unconfined_names_only_the_packages_let_out() {
     buck(&p, "build")
         .env("BARGO_UNCONFINED", "escape@0.1.0")
         .with_stderr_contains("[..]Unconfined escape v0.1.0 ([..]) (BARGO_UNCONFINED)")
+        .with_stderr_contains("[WARNING] escape@0.1.0: escape.txt: Ok(())")
         .run();
     assert!(paths::root().join("escape.txt").exists());
     assert!(!paths::root().join("app.txt").exists());
