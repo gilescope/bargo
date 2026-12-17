@@ -61,8 +61,9 @@ So bargo leaves `rustc` alone and fixes the build instead:
   paths, so five agents in five checkouts of one project share one cache.
 * An action does not get your shell's PATH, which would put every
   directory on it in the key. It gets the system's directories and links
-  to the tools it uses, keyed by what they are: rustc's linker, and what a
-  build script was learned to run. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
+  to the tools it uses, keyed by what they are: rustc, its linker, and what
+  a build script was learned to run. A build script bargo cannot watch
+  still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
   tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
   your PATH, keyed, as before. Not on Windows.
 * Results are reused across checkouts, branches and machines through a

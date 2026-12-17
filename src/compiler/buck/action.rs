@@ -57,7 +57,7 @@ pub(super) const WORKSPACE_FILE: &str = ".bargo/workspace";
 pub(super) const PATH_FILE: &str = ".bargo/path";
 /// Stands for a search of the shell's PATH in a unit's `--read`s: `@PATH@/cc`
 /// is the `cc` found there, linked into the action's own PATH and keyed by
-/// what it is, wherever it was found.
+/// its content, wherever it was found (`rustc` by its toolchain's version).
 pub(super) const TOOL: &str = "@PATH@";
 /// What an action's PATH holds besides its tools: the system's, which every
 /// action may run without them being learned.
@@ -584,8 +584,15 @@ pub(super) fn find_tool(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
 /// The tool a `--read` names, if it names one: see [`TOOL`].
 pub(super) fn tool_name(read: &str) -> Option<&str> {
     let name = read.strip_prefix(TOOL)?.strip_prefix('/')?;
-    let plain = !name.is_empty() && !name.contains('/') && name != "..";
-    plain.then_some(name)
+    plain_name(name).then_some(name)
+}
+
+/// Whether `name` can name one link in an action's tool directory, and be
+/// written in a `--read`: not a path, not `.` or `..`, no `=` or control.
+pub(super) fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', '='])
+        && !name.contains(char::is_control)
 }
 
 /// The action's PATH: a directory of links, in its scratch, to `tools` as
@@ -622,7 +629,8 @@ fn action_path(project: &str, shell: &str, tools: &[String]) -> CargoResult<Stri
 /// The tools a script was `seen` looking for in [`SYSTEM_PATH`], its PATH
 /// but for its `tools`, that the `shell`'s PATH finds elsewhere: reported as
 /// [`TOOL`]s, so learned by name and keyed by what the shell finds, not by
-/// each place it was looked for. The system's directories are not watched.
+/// each place it was looked for. Lookups in the system's directories are seen,
+/// but never reported as unlisted.
 fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &str) -> BTreeSet<String> {
     let system = std::env::join_paths(SYSTEM_PATH).unwrap_or_default();
     let sought = seen.iter().filter_map(|path| {
@@ -1906,6 +1914,28 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn tool_name_is_one_link_in_the_action_s_bin() {
+        assert_eq!(tool_name("@PATH@/cc"), Some("cc"));
+        assert_eq!(
+            tool_name("@PATH@/x86_64-linux-gnu-gcc"),
+            Some("x86_64-linux-gnu-gcc")
+        );
+        for read in [
+            "@PATH@",
+            "@PATH@/",
+            "@PATH@/.",
+            "@PATH@/..",
+            "@PATH@/a/b",
+            "@PATH@x",
+            "/usr/bin/cc",
+            "@PATH@/a\nb",
+            "@PATH@/a=b",
+        ] {
+            assert_eq!(tool_name(read), None, "{read:?}");
+        }
     }
 
     #[test]

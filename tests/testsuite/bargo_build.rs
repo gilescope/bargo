@@ -4872,3 +4872,54 @@ fn linker_on_path_is_used_and_keyed() {
         .with_stderr_contains("[..]refused[..]")
         .run();
 }
+
+/// A linker named in `RUSTFLAGS`, as rustc takes it in one argument, and a
+/// tool it runs that `BARGO_ACTION_TOOLS` names: each is given and keyed.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let linker = format!("bargoextra && exec {} \"$@\"", cc.display());
+    let tools = tool_dir(
+        "linkers",
+        &[("bargolinker", &linker), ("bargoextra", "true")],
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    let build = |status| {
+        let mut build = buck(&p, "build");
+        build
+            .env("PATH", path_with(&[&tools]))
+            .env("RUSTFLAGS", "-Clinker=bargolinker")
+            .env("BARGO_ACTION_TOOLS", "bargoextra")
+            .with_status(status);
+        build
+    };
+    build(0).run();
+
+    tool_dir("linkers", &[("bargoextra", "echo refused >&2; exit 7")]);
+    build(101).with_stderr_contains("[..]refused[..]").run();
+}
+
+#[cargo_test]
+fn action_tool_that_is_not_a_name_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_TOOLS", "mold,/opt/mold/bin/mold")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] BARGO_ACTION_TOOLS names `/opt/mold/bin/mold`, which is not a tool's name\n\
+             [HELP] name a program as a shell finds it on PATH, as `mold`",
+        )
+        .run();
+}

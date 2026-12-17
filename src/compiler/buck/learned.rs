@@ -423,7 +423,8 @@ fn planted(path: &Path) -> Option<String> {
     None
 }
 
-/// Reads [`RECORD`]. Unreadable, it only costs script runs: empty.
+/// Reads [`RECORD`]. Unreadable, or another version's, it is empty: that
+/// only costs script runs.
 fn read_record(path: &Path) -> Record {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let record: Record = toml::from_str(&text).unwrap_or_default();
@@ -433,8 +434,8 @@ fn read_record(path: &Path) -> Record {
     }
 }
 
-/// Reads [`FILE`]. One another version of bargo wrote that does not parse
-/// only costs script runs: it is never a reason to fail.
+/// Reads [`FILE`]. Another version's, or one that does not parse, is empty:
+/// that only costs script runs, and is never a reason to fail.
 fn read(path: &Path) -> Contents {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let contents: Contents = toml::from_str(&text).unwrap_or_default();

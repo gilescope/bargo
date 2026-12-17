@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::bail;
+use anyhow::ensure;
 use cargo_util::ProcessBuilder;
 use cargo_util::Sha256;
 use cargo_util::paths;
@@ -135,10 +136,10 @@ const SEAL_ENV: &str = "BARGO_SEAL";
 /// (`action::landlock`) on Linux. Read from the process's environment only,
 /// never from configuration a repository could carry, `[env]` included.
 const CONFINE_ENV: &str = "BARGO_CONFINE";
-/// `inherit` gives actions the shell's PATH, in their keys, as before bargo
-/// gave them its own: the system's directories and links to the tools each
-/// was learned to use (`action::TOOL`), keyed by what those are. Read from
-/// the process's environment only. Always `inherit` on Windows.
+/// `inherit` gives actions the shell's PATH, keyed. Otherwise an action's PATH
+/// is the system's directories and links to the tools it was learned to use
+/// (`action::TOOL`), keyed by what those are. Read from the process's
+/// environment only. Always `inherit` on Windows.
 const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
 /// Tools, separated by commas, given to every unit that links, besides its
 /// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
@@ -1329,14 +1330,23 @@ fn export(
     if !inherit {
         base_env.remove("PATH");
     }
-    let extra_tools: Vec<String> = gctx
+    let mut extra_tools = Vec::new();
+    for name in gctx
         .get_env(ACTION_TOOLS_ENV)
         .unwrap_or_default()
         .split(',')
-        .map(str::trim)
-        .filter(|name| action::tool_name(&format!("{}/{name}", action::TOOL)).is_some())
-        .map(str::to_owned)
-        .collect();
+    {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        ensure!(
+            action::plain_name(name),
+            "{ACTION_TOOLS_ENV} names `{name}`, which is not a tool's name\n\
+             help: name a program as a shell finds it on PATH, as `mold`"
+        );
+        extra_tools.push(name.to_owned());
+    }
     let mut tools_found = BTreeMap::new();
     let rustc_identity = Sha256::new()
         .update(runner.bcx.rustc().verbose_version.as_bytes())
@@ -1381,7 +1391,7 @@ fn export(
         let mut args = Vec::new();
         // Cargo's default, with debug info, which leaves it in the objects.
         let mut unpacked = false;
-        // rustc's default, found on PATH; a path is not looked for.
+        // rustc's default on Unix hosts, found on PATH; a path is not looked for.
         let mut linker = Some("cc".to_owned());
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
@@ -1393,8 +1403,14 @@ fn export(
                 args.extend([json!(["-o"]), json!([-1, format!("/{}", action::DOC_HTML)])]);
                 continue;
             }
-            if arg == "-C" && !script {
-                let value = cmd_args.next().flatten().context("`-C` without a value")?;
+            // rustc takes `-C opt` and `--codegen opt` as `-Copt`: `RUSTFLAGS` is passed as written.
+            let joined = arg.strip_prefix("-C").filter(|v| !v.is_empty());
+            let joined = joined.or_else(|| arg.strip_prefix("--codegen="));
+            if (arg == "-C" || arg == "--codegen" || joined.is_some()) && !script {
+                let value = match joined {
+                    Some(value) => value,
+                    None => cmd_args.next().flatten().context("`-C` without a value")?,
+                };
                 // Incremental state is per checkout and would defeat the shared cache.
                 if value.starts_with("incremental=") {
                     continue;
