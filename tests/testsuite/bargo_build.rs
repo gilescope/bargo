@@ -4966,6 +4966,21 @@ fn path_that_is_not_utf8_still_builds() {
     buck(&p, "build").env("PATH", &path).run();
 }
 
+/// On every system, Windows too, where actions always get the shell's PATH.
+#[cargo_test]
+fn action_path_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_PATH", "inheirt")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_ACTION_PATH=inheirt is not a setting")
+        .run();
+}
+
 #[cargo_test]
 fn action_tool_that_is_not_a_name_is_an_error() {
     require_buck!();

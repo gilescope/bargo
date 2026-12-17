@@ -148,9 +148,8 @@ const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
 /// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
 fn inherits_path(gctx: &GlobalContext) -> CargoResult<bool> {
     match gctx.get_env(ACTION_PATH_ENV) {
-        _ if cfg!(windows) => Ok(true),
         Ok("inherit") => Ok(true),
-        Ok("") | Err(_) => Ok(false),
+        Ok("") | Err(_) => Ok(cfg!(windows)),
         Ok(other) => bail!(
             "{ACTION_PATH_ENV}={other} is not a setting\n\
              help: unset it to give actions only the tools they use, or `inherit` \
