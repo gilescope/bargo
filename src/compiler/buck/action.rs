@@ -309,8 +309,6 @@ pub fn dispatch() {
     let result = match args.first().and_then(|a| a.to_str()) {
         Some(SUBCOMMAND) => main(args.into_iter().skip(1)),
         Some(EXEC) => exec(args.into_iter().skip(1)),
-        #[cfg(windows)]
-        Some(restricted::PROBE) => restricted::probe(),
         #[cfg(unix)]
         Some(super::handoff::SUBCOMMAND) => super::handoff::supervise(args.into_iter().skip(1)),
         _ if Path::new(&invoked)
@@ -1016,15 +1014,6 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     // A proc macro runs in rustc, so a compile that fails may be one denied.
     if confined && failed && (denied(&output.stderr) || denied(&output.stdout)) {
         output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
-    }
-    // Once a build: what the action's token may not do, for the log.
-    #[cfg(windows)]
-    if confined && failed {
-        let marker = std::fs::File::create_new(Path::new(project).join("buck-out/bargo-probed"));
-        if marker.is_ok() {
-            let report = restricted::probe_report(&restricted::restriction()?);
-            output.stderr.extend_from_slice(&report);
-        }
     }
     timing();
 

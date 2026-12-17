@@ -16,41 +16,37 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
-    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SE_WINDOW_OBJECT,
+    SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation,
     AddMandatoryAce, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, CreateRestrictedToken,
-    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GROUP_SECURITY_INFORMATION, GetAce,
-    GetAclInformation, GetTokenInformation, InitializeAcl, LABEL_SECURITY_INFORMATION,
-    NO_INHERITANCE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
+    DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation,
+    InitializeAcl, LABEL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
     TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS,
     TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl,
-    TokenGroups, TokenIntegrityLevel, TokenRestrictedSids, TokenSessionId, TokenUser,
-    WRITE_RESTRICTED,
+    TokenGroups, TokenIntegrityLevel, TokenUser, WRITE_RESTRICTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL, SYNCHRONIZE,
-    WRITE_DAC, WRITE_OWNER,
+    FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     DESKTOP_ENUMERATE, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
-    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    GetThreadDesktop,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateMutexW, CreateProcessAsUserW, CreateSemaphoreW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, MUTEX_ALL_ACCESS,
-    MUTEX_MODIFY_STATE, OpenMutexW, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::{command_line, env_block};
@@ -66,6 +62,8 @@ const NAME: &str = "bargo.actions";
 static RESTRICTED: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
 
 /// The Low mandatory level (S-1-16-4096) as a SID's bytes.
+/// Everyone, `S-1-1-0`, as a SID's bytes.
+static EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 static LOW: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0];
 
 /// `SE_GROUP_INTEGRITY`: a token's integrity level is this group.
@@ -138,23 +136,10 @@ pub(in crate::compiler::buck) fn temp_dir() -> PathBuf {
 /// The token an action runs with: the user's, at Low integrity, so it may
 /// write nothing labelled above Low (most of the user's files) nor reach
 /// into the user's other processes, and write-restricted, so it may write
-/// only where an ACL also names `restriction` ([`grant`]), `RESTRICTED` or
-/// its logon session, which files' ACLs seldom name and Low cannot write.
+/// only where an ACL also names `restriction` ([`grant`]), `RESTRICTED`,
+/// its logon session or Everyone, and Low cannot write most of those.
 /// It reads as the user does, and reaches the network.
 fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
-    token_with(restriction, true, true, None)
-}
-
-/// [`token`], write-restricted only if `restrict` and Low only if `low`,
-/// and restricted too to every SID the user's token has (Chromium's
-/// `USER_RESTRICTED_SAME_ACCESS`) if `same_access` is `Some(None)`, or only
-/// the `i`th of them if `Some(Some(i))`: the probe compares them.
-fn token_with(
-    restriction: &Restriction,
-    restrict: bool,
-    low: bool,
-    same_access: Option<Option<usize>>,
-) -> CargoResult<OwnedHandle> {
     let failed = "failed to make a restricted token for an action";
     let access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
     let mut own: HANDLE = std::ptr::null_mut();
@@ -169,27 +154,23 @@ fn token_with(
     // and nothing else this token is restricted to (`rustc_errors`).
     let groups = token_info(&own, TokenGroups).context(failed)?;
     let logon = logon_sid(&groups);
-    let user = token_info(&own, TokenUser).context(failed)?;
-    // SAFETY: filled by `token_info` with a `TOKEN_USER` whose SID lies in
-    // `user`, which outlives every use of it below.
-    let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let all = group_sids(&groups).into_iter().chain([user]);
-    let everyone: Vec<PSID> = match same_access {
-        None => Vec::new(),
-        Some(None) => all.collect(),
-        Some(Some(i)) => all.skip(i).take(1).collect(),
-    };
-    let sids: Vec<_> = [restriction.0, RESTRICTED.as_ptr().cast_mut().cast()]
-        .into_iter()
-        .chain(logon)
-        .chain(everyone)
-        .map(|sid| SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: 0,
-        })
-        .collect();
-    let sids = if restrict { sids } else { Vec::new() };
-    let flags = if restrict { WRITE_RESTRICTED } else { 0 };
+    // Everyone too, as Chromium's `USER_LIMITED` token has: without it a
+    // program that loads user32.dll, link.exe and bargo among them, dies
+    // starting (`0xc0000142`). Low still keeps it from writing what is not
+    // labelled Low, whatever grants Everyone.
+    let everyone: PSID = EVERYONE.as_ptr().cast_mut().cast();
+    let sids: Vec<_> = [
+        restriction.0,
+        RESTRICTED.as_ptr().cast_mut().cast(),
+        everyone,
+    ]
+    .into_iter()
+    .chain(logon)
+    .map(|sid| SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: 0,
+    })
+    .collect();
     let count = u32::try_from(sids.len())?;
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `own` is open with TOKEN_DUPLICATE; no SIDs disabled nor
@@ -198,7 +179,7 @@ fn token_with(
     let made = unsafe {
         CreateRestrictedToken(
             own.as_raw_handle(),
-            flags,
+            WRITE_RESTRICTED,
             0,
             std::ptr::null(),
             0,
@@ -216,9 +197,6 @@ fn token_with(
     }
     // SAFETY: a new handle, owned from here on.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    if !low {
-        return Ok(token);
-    }
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
             Sid: LOW.as_ptr().cast_mut().cast(),
@@ -242,9 +220,7 @@ fn token_with(
             .context("SetTokenInformation refused the Low level")
             .context(failed);
     }
-    if restrict {
-        own_objects(&token, restriction).context(failed)?;
-    }
+    own_objects(&token, restriction).context(failed)?;
     Ok(token)
 }
 
@@ -707,6 +683,16 @@ fn sid_string(sid: PSID) -> Option<String> {
     Some(wide_string(text))
 }
 
+/// The NUL-terminated wide string at `text`.
+fn wide_string(text: *const u16) -> String {
+    // SAFETY: `text` is a live NUL-terminated string; read up to the NUL.
+    let units = unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        std::slice::from_raw_parts(text, len)
+    };
+    String::from_utf16_lossy(units)
+}
+
 /// A named object `create` makes, with `attributes` that let actions use it:
 /// the owner, the user, and `RESTRICTED`, which an action's token is
 /// restricted to, may do all; labelled Low, so a Low token may write it.
@@ -992,353 +978,4 @@ fn start(
     unsafe { CloseHandle(process.hThread) };
     // SAFETY: a new process handle, owned from here on.
     Ok(unsafe { OwnedHandle::from_raw_handle(process.hProcess) })
-}
-
-/// The hidden subcommand [`probe`] answers to.
-pub(in crate::compiler::buck) const PROBE: &str = "__bargo-probe";
-
-/// A diagnostic, run confined after a confined action fails: which named
-/// objects its token may make and open, printed one per line. What Windows
-/// refuses there is otherwise known only from the tool's own message.
-pub(in crate::compiler::buck) fn probe() -> CargoResult<i32> {
-    std::io::Write::write_all(&mut std::io::stderr(), probe_lines().as_bytes())?;
-    Ok(0)
-}
-
-/// What this thread's token may make and open, one line each.
-fn probe_lines() -> String {
-    let mut lines = String::new();
-    let mut try_handle = |what: &str, handle: HANDLE| {
-        // SAFETY: reads this thread's last error, nothing more.
-        let code = unsafe { GetLastError() };
-        if handle.is_null() {
-            lines.push_str(&format!("  {what}: refused, error {code}\n"));
-        } else {
-            lines.push_str(&format!("  {what}: ok (last error {code})\n"));
-            // SAFETY: a new handle of ours, closed once.
-            unsafe { CloseHandle(handle) };
-        }
-    };
-    let shared = wide(OsStr::new("rustc_errors"));
-    for (name, access) in [
-        ("SYNCHRONIZE", SYNCHRONIZE),
-        ("MUTEX_MODIFY_STATE", MUTEX_MODIFY_STATE),
-        ("READ_CONTROL", READ_CONTROL),
-        ("WRITE_DAC", WRITE_DAC),
-        ("WRITE_OWNER", WRITE_OWNER),
-        ("DELETE", DELETE),
-        ("MUTEX_ALL_ACCESS", MUTEX_ALL_ACCESS),
-    ] {
-        // SAFETY: `shared` is NUL-terminated.
-        let handle = unsafe { OpenMutexW(access, 0, shared.as_ptr()) };
-        try_handle(&format!("open rustc_errors {name}"), handle);
-    }
-    // SAFETY: no attributes; `shared` is NUL-terminated.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, shared.as_ptr()) };
-    try_handle("create rustc_errors", handle);
-    // SAFETY: no attributes, no name.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, std::ptr::null()) };
-    try_handle("create unnamed mutex", handle);
-    let own = wide(OsStr::new(&format!("bargo-own-{}", std::process::id())));
-    // SAFETY: no attributes; `own` is NUL-terminated.
-    let made = unsafe { CreateMutexW(std::ptr::null(), 0, own.as_ptr()) };
-    // SAFETY: `own` is NUL-terminated.
-    let opened = unsafe { OpenMutexW(SYNCHRONIZE, 0, own.as_ptr()) };
-    try_handle("open a mutex this token made", opened);
-    try_handle("make that mutex", made);
-    for name in ["bargo-probe", r"Local\bargo-probe", r"Global\bargo-probe"] {
-        let name_w = wide(OsStr::new(&format!("{name}-{}", std::process::id())));
-        // SAFETY: no attributes; `name_w` is NUL-terminated.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name_w.as_ptr()) };
-        try_handle(&format!("create mutex {name}"), handle);
-    }
-    lines
-}
-
-/// What [`probe`] finds under each of the tokens an action could run with,
-/// tried on a thread impersonating it, for a failed action's stderr: a
-/// confined program that loads `user32.dll`, as bargo does, cannot even
-/// start (`0xc0000142`).
-pub(in crate::compiler::buck) fn probe_report(restriction: &Restriction) -> Vec<u8> {
-    let mut report = String::from("\nbargo's probe of the action's token:\n");
-    let session = (|| -> CargoResult<u32> {
-        let mut own: HANDLE = std::ptr::null_mut();
-        // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: a new handle, owned from here on.
-        let own = unsafe { OwnedHandle::from_raw_handle(own) };
-        let info = token_info(&own, TokenSessionId)?;
-        Ok(u32::try_from(info[0] & 0xffff_ffff)?)
-    })();
-    report.push_str(&format!("session: {session:?}\n"));
-    report.push_str(&format!("rustc_errors: {}\n", described("rustc_errors")));
-    // SAFETY: both return this process's and thread's own handles, not to
-    // be closed.
-    let station: HANDLE = unsafe { GetProcessWindowStation() };
-    let desktop: HANDLE = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-    let names = (window_name(station), window_name(desktop));
-    let described_station = described_handle(station, SE_WINDOW_OBJECT);
-    let described_desktop = described_handle(desktop, SE_WINDOW_OBJECT);
-    report.push_str(&format!("station {}: {described_station}\n", names.0));
-    report.push_str(&format!("desktop {}: {described_desktop}\n", names.1));
-    if let Ok(token) = token(restriction) {
-        for (class, name) in [
-            (TokenRestrictedSids, "restricted to"),
-            (TokenGroups, "groups"),
-        ] {
-            let sids = token_info(&token, class).map(|info| sid_strings(&info));
-            report.push_str(&format!("action token {name}: {sids:?}\n"));
-        }
-    }
-    // Mutexes with each descriptor, held while every token tries them.
-    let user = user_sid().unwrap_or_default();
-    let mut held = Vec::new();
-    let mut tried = Vec::new();
-    for (key, sddl) in [
-        ("OW", "D:(A;;GA;;;OW)(A;;GA;;;RC)S:(ML;;NW;;;LW)".to_owned()),
-        (
-            "user",
-            format!("D:(A;;GA;;;{user})(A;;GA;;;RC)S:(ML;;NW;;;LW)"),
-        ),
-        (
-            "everyone",
-            "D:(A;;GA;;;WD)(A;;GA;;;RC)S:(ML;;NW;;;LW)".to_owned(),
-        ),
-        ("unlabelled", format!("D:(A;;GA;;;{user})(A;;GA;;;RC)")),
-        ("null DACL", "D:NO_ACCESS_CONTROLS:(ML;;NW;;;LW)".to_owned()),
-    ] {
-        let name = format!("bargo-sd-{}-{}", key.replace(' ', "-"), std::process::id());
-        let wide_name = wide(OsStr::new(&name));
-        // SAFETY: `attributes` and its descriptor outlive the call; the name
-        // is NUL-terminated.
-        let made = shared_as(&sddl, |attributes| unsafe {
-            CreateMutexW(attributes, 0, wide_name.as_ptr())
-        });
-        match made {
-            Ok(handle) => {
-                held.push(handle);
-                tried.push((key, name));
-            }
-            Err(err) => report.push_str(&format!("could not make the {key} mutex: {err:#}\n")),
-        }
-    }
-    let mut programs = Vec::new();
-    if let Ok(bargo) = std::env::current_exe() {
-        let mut command = Command::new(bargo);
-        command.arg("--version");
-        programs.push(command);
-    }
-    if let Some(link) = msvc_link() {
-        programs.push(Command::new(link));
-    }
-    let names_of = || -> CargoResult<Vec<String>> {
-        let mut own: HANDLE = std::ptr::null_mut();
-        // SAFETY: this process's own pseudo-handle; `own` receives a new handle.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: a new handle, owned from here on.
-        let own = unsafe { OwnedHandle::from_raw_handle(own) };
-        let groups = token_info(&own, TokenGroups)?;
-        let user = user_sid()?;
-        let mut names: Vec<String> = group_sids(&groups)
-            .into_iter()
-            .map(|sid| sid_string(sid).unwrap_or_else(|| "?".to_owned()))
-            .collect();
-        names.push(user);
-        Ok(names)
-    };
-    let sid_names = names_of().unwrap_or_default();
-    let mut variants = vec![
-        ("Low, write-restricted".to_owned(), true, true, None),
-        ("Low".to_owned(), false, true, None),
-        (
-            "Low, write-restricted, same access".to_owned(),
-            true,
-            true,
-            Some(None),
-        ),
-    ];
-    for (i, sid) in sid_names.iter().enumerate() {
-        variants.push((
-            format!("Low, write-restricted, + {sid}"),
-            true,
-            true,
-            Some(Some(i)),
-        ));
-    }
-    for (name, restrict, low, same_access) in variants {
-        report.push_str(&format!("as {name}:\n"));
-        let token = match token_with(restriction, restrict, low, same_access) {
-            Ok(token) => token,
-            Err(err) => {
-                report.push_str(&format!("  no token: {err:#}\n"));
-                continue;
-            }
-        };
-        for program in &programs {
-            let shown = program.get_program().to_string_lossy().into_owned();
-            let ran = match output_as(&token, program) {
-                Ok(out) => {
-                    let code = out.status.code().unwrap_or(-1).cast_unsigned();
-                    format!("exit {code:#x}")
-                }
-                Err(err) => format!("not started: {err:#}"),
-            };
-            report.push_str(&format!("  run {shown}: {ran}\n"));
-        }
-    }
-    drop(held);
-    report.into_bytes()
-}
-
-/// The newest MSVC `link.exe` for x64 hosts and targets, if Visual Studio
-/// is in the usual place.
-fn msvc_link() -> Option<PathBuf> {
-    let newest = |dir: PathBuf| -> Option<PathBuf> {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .collect();
-        entries.sort();
-        entries.pop()
-    };
-    let studio = PathBuf::from(r"C:\Program Files\Microsoft Visual Studio");
-    let edition = newest(newest(studio)?)?;
-    let tools = newest(edition.join(r"VC\Tools\MSVC"))?;
-    Some(tools.join(r"bin\HostX64\x64\link.exe")).filter(|link| link.is_file())
-}
-
-/// The mutex `name`'s owner, group, DACL and label, as SDDL, or why not.
-fn described(name: &str) -> String {
-    let name = wide(OsStr::new(name));
-    // SAFETY: `name` is NUL-terminated; a null result is an error.
-    let handle = unsafe { OpenMutexW(READ_CONTROL, 0, name.as_ptr()) };
-    if handle.is_null() {
-        return format!("not opened: {}", std::io::Error::last_os_error());
-    }
-    // SAFETY: a new handle, owned from here on.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    described_handle(handle.as_raw_handle(), SE_KERNEL_OBJECT)
-}
-
-/// The object `handle`'s (of `kind`) owner, group, DACL and label, as
-/// SDDL, or why not.
-fn described_handle(handle: HANDLE, kind: SE_OBJECT_TYPE) -> String {
-    let what = OWNER_SECURITY_INFORMATION
-        | GROUP_SECURITY_INFORMATION
-        | DACL_SECURITY_INFORMATION
-        | LABEL_SECURITY_INFORMATION;
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `handle` is a live object of `kind` open for READ_CONTROL; the
-    // descriptor is allocated with `LocalAlloc`, freed by `Local`.
-    let read = unsafe {
-        GetSecurityInfo(
-            handle,
-            kind,
-            what,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if read != 0 {
-        return format!(
-            "not read: {}",
-            std::io::Error::from_raw_os_error(read.cast_signed())
-        );
-    }
-    let _descriptor = Local(descriptor);
-    let mut text: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `descriptor` is valid; `text` receives a NUL-terminated string
-    // from `LocalAlloc`, freed by `Local`; its length is not asked for.
-    let made = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            what,
-            &mut text,
-            std::ptr::null_mut(),
-        )
-    };
-    if made == 0 {
-        return format!("not described: {}", std::io::Error::last_os_error());
-    }
-    let _text = Local(text);
-    wide_string(text)
-}
-
-/// The window station's or desktop's name, or why not.
-fn window_name(handle: HANDLE) -> String {
-    let mut name = [0_u16; 256];
-    let mut needed = 0;
-    let size = u32::try_from(std::mem::size_of_val(&name)).unwrap_or(0);
-    // SAFETY: `handle` is a live window object; `name` has `size` bytes.
-    let read = unsafe {
-        GetUserObjectInformationW(
-            handle,
-            UOI_NAME,
-            name.as_mut_ptr().cast(),
-            size,
-            &mut needed,
-        )
-    };
-    if read == 0 {
-        return format!("? ({})", std::io::Error::last_os_error());
-    }
-    wide_string(name.as_ptr())
-}
-
-/// The NUL-terminated wide string at `text`.
-fn wide_string(text: *const u16) -> String {
-    // SAFETY: `text` is a live NUL-terminated string; read up to the NUL.
-    let units = unsafe {
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        std::slice::from_raw_parts(text, len)
-    };
-    String::from_utf16_lossy(units)
-}
-
-/// The SIDs in `info`, a `TOKEN_GROUPS` from [`token_info`], as strings
-/// with their attributes.
-fn sid_strings(info: &[u64]) -> Vec<String> {
-    let groups: *const TOKEN_GROUPS = info.as_ptr().cast();
-    // SAFETY: `info` holds a `TOKEN_GROUPS` of `GroupCount` entries laid out
-    // from `Groups`, each naming a SID within the same buffer.
-    let entries: Vec<SID_AND_ATTRIBUTES> = unsafe {
-        let count = usize::try_from((*groups).GroupCount).unwrap_or(0);
-        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
-        (0..count).map(|i| *first.add(i)).collect()
-    };
-    entries
-        .into_iter()
-        .map(|entry| {
-            let sid = sid_string(entry.Sid).unwrap_or_else(|| "?".to_owned());
-            format!("{sid}:{:#x}", entry.Attributes)
-        })
-        .collect()
-}
-
-/// The enabled, non-integrity SIDs in `groups`, a `TOKEN_GROUPS` from
-/// [`token_info`]; they point into `groups`.
-fn group_sids(groups: &[u64]) -> Vec<PSID> {
-    let groups: *const TOKEN_GROUPS = groups.as_ptr().cast();
-    // SAFETY: `groups` holds a `TOKEN_GROUPS` of `GroupCount` entries laid
-    // out from `Groups`.
-    let entries: Vec<SID_AND_ATTRIBUTES> = unsafe {
-        let count = usize::try_from((*groups).GroupCount).unwrap_or(0);
-        let first = (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>();
-        (0..count).map(|i| *first.add(i)).collect()
-    };
-    // SE_GROUP_ENABLED, and not SE_GROUP_INTEGRITY.
-    entries
-        .into_iter()
-        .filter(|entry| entry.Attributes & 0x4 != 0 && entry.Attributes & 0x20 == 0)
-        .map(|entry| entry.Sid)
-        .collect()
 }
