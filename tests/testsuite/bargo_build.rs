@@ -4800,6 +4800,49 @@ fn actions_share_the_cache_whatever_else_is_on_path() {
         .run();
 }
 
+/// HOME is not in an action's key: another user's build, or one with HOME
+/// elsewhere, shares the cache. A script still sees it, and what it reads
+/// there is learned and keyed as any read is.
+#[cfg(unix)]
+#[cargo_test]
+fn actions_share_the_cache_whatever_home_is() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = |nonce: u128| {
+        format!(
+            r#"fn main() {{ /* {nonce} */ println!("cargo::rustc-env=SEEN_HOME={{}}", std::env::var("HOME").unwrap()); }}"#
+        )
+    };
+    let homed = |at: &str, nonce: u128| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("homed", "0.1.0"))
+            .file("build.rs", &script(nonce))
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("SEEN_HOME")); }"#,
+            )
+            .build()
+    };
+    let other = paths::root().join("other-home");
+    std::fs::create_dir_all(&other).unwrap();
+    let nonce = nonce();
+    let a = homed("a", nonce);
+    buck(&a, "build -v").run();
+    let b = homed("b", nonce);
+    buck(&b, "build -v")
+        .env("HOME", &other)
+        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
+        .run();
+    let c = homed("c", nonce + 1);
+    buck(&c, "build").env("HOME", &other).run();
+    let out = std::process::Command::new(c.bin("homed")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.trim(), other.to_str().unwrap());
+}
+
 /// A build script finds on PATH the tool the shell would, as under cargo; it
 /// is learned by name, and keyed by what that name finds, not by where else
 /// it was looked for.

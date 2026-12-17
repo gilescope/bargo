@@ -1340,6 +1340,10 @@ fn export(
     if !inherit {
         base_env.remove("PATH");
     }
+    // Where this user's files are, not what they hold, which is learned and
+    // keyed as any read is: given out of the key (`action::HOME_FILE`), but
+    // to scripts not watched, which could not learn what they read there.
+    let home = base_env.remove("HOME");
     let mut extra_tools = Vec::new();
     for name in gctx
         .get_env(ACTION_TOOLS_ENV)
@@ -1603,6 +1607,9 @@ fn export(
                         .map(|path| ("PATH".to_owned(), path.clone())),
                 );
             }
+        }
+        if script && !sealed {
+            env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
         }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             if let Some(name) = action::tool_name(path) {
@@ -2521,6 +2528,11 @@ fn write_project(
     paths::write_if_changed(
         project.join(action::PATH_FILE),
         action::path_file_bytes(&shell),
+    )?;
+    let home = runner.bcx.gctx.get_env_os("HOME").unwrap_or_default();
+    paths::write_if_changed(
+        project.join(action::HOME_FILE),
+        action::path_file_bytes(home),
     )?;
     // A bare name, as cargo runs it, is what the shell's PATH finds.
     let rustc = &runner.bcx.rustc().path;

@@ -59,6 +59,9 @@ pub(super) const PATH_FILE: &str = ".bargo/path";
 /// The build's rustc, which an action's `rustc` is, whatever else the
 /// shell's PATH finds: keyed by its toolchain, not an input, as [`PATH_FILE`].
 pub(super) const RUSTC_FILE: &str = ".bargo/rustc";
+/// The shell's HOME, which actions are given but not keyed by. Not an
+/// input, as [`PATH_FILE`] is not.
+pub(super) const HOME_FILE: &str = ".bargo/home";
 /// Stands for a search of the shell's PATH in a unit's `--read`s: `@PATH@/cc`
 /// is the `cc` found there, linked into the action's own PATH and keyed by
 /// its content, wherever it was found (`rustc` by its toolchain's version).
@@ -856,6 +859,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     #[cfg(not(unix))]
     anyhow::ensure!(tools.is_empty(), "tools on PATH need a Unix system");
+    if !env.iter().any(|(key, _)| key == "HOME") {
+        let home = path_file(project, HOME_FILE)?;
+        if let Some(home) = home.to_str().filter(|home| !home.is_empty()) {
+            env.push(("HOME".to_owned(), home.to_owned()));
+        }
+    }
 
     let sealed = sealed.filter(|_| cfg!(any(target_os = "macos", target_os = "linux")));
     // What a script may look at without it being recorded: its package, its
