@@ -826,6 +826,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    #[cfg(windows)]
+    let program = match confined {
+        true => program,
+        false => unlabelled(project, program)?,
+    };
     let mut cmd = Command::new(match profile {
         Some(_) => seal::SANDBOX_EXEC,
         None => program.as_str(),
@@ -1552,6 +1557,36 @@ fn raw_status(status: std::process::ExitStatus) -> i64 {
     // are the `u32` that `ExitStatusExt::from_raw` takes back.
     let code = status.code().unwrap_or(1);
     u32::from_ne_bytes(code.to_ne_bytes()).into()
+}
+
+/// `program`, or where it lies in `buck-out` a copy of it outside, which an
+/// action let out runs: Windows starts a program at the lower of its
+/// parent's integrity level and its file's label, and what confined actions
+/// build in `buck-out` is labelled Low, which may not write the user's files.
+/// A file bargo writes anew takes no label.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn unlabelled(project: &str, program: String) -> CargoResult<String> {
+    let at = Path::new(project).join(&program);
+    if !at.starts_with(Path::new(project).join("buck-out")) {
+        return Ok(program);
+    }
+    let file = at.file_name().context("a program has a name")?;
+    // One directory an action's, as its scratch is.
+    let scratch = std::env::var("BUCK_SCRATCH_PATH").unwrap_or_default();
+    let dir = Path::new(project)
+        .join(".bargo/unlabelled")
+        .join(Sha256::new().update(scratch.as_bytes()).finish_hex());
+    paths::create_dir_all(&dir)?;
+    let copy = dir.join(file);
+    paths::write(&copy, paths::read_bytes(&at)?)?;
+    Ok(copy
+        .to_str()
+        .context("program path is not UTF-8")?
+        .to_owned())
 }
 
 /// Shows the human-readable part of rustc's JSON diagnostics.
