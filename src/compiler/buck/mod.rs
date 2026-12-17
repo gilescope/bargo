@@ -135,6 +135,48 @@ const SEAL_ENV: &str = "BARGO_SEAL";
 /// (`action::landlock`) on Linux. Read from the process's environment only,
 /// never from configuration a repository could carry, `[env]` included.
 const CONFINE_ENV: &str = "BARGO_CONFINE";
+/// `inherit` gives actions the shell's PATH, in their keys, as before bargo
+/// gave them its own: the system's directories and links to the tools each
+/// was learned to use (`action::TOOL`), keyed by what those are. Read from
+/// the process's environment only. Always `inherit` on Windows.
+const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
+/// Tools, separated by commas, given to every unit that links, besides its
+/// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
+const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
+
+/// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
+fn inherits_path(gctx: &GlobalContext) -> CargoResult<bool> {
+    match gctx.get_env(ACTION_PATH_ENV) {
+        _ if cfg!(windows) => Ok(true),
+        Ok("inherit") => Ok(true),
+        Ok("") | Err(_) => Ok(false),
+        Ok(other) => bail!(
+            "{ACTION_PATH_ENV}={other} is not a setting\n\
+             help: unset it to give actions only the tools they use, or `inherit` \
+             to give them your PATH"
+        ),
+    }
+}
+
+/// The key of the tool `name` that the shell's PATH finds: what it is,
+/// wherever it is.
+fn tool_identity(
+    gctx: &GlobalContext,
+    found: &mut BTreeMap<String, String>,
+    name: &str,
+) -> CargoResult<String> {
+    if let Some(at) = found.get(name) {
+        return Ok(at.clone());
+    }
+    let path = gctx.get_env_os("PATH").unwrap_or_default();
+    let at = match action::find_tool(name, &path) {
+        Some(tool) => identity(&tool)?,
+        None => "absent".to_owned(),
+    };
+    found.insert(name.to_owned(), at.clone());
+    Ok(at)
+}
+
 /// Packages whose actions run unconfined, as `-p` names them, separated by
 /// commas: trusted as cargo trusts every package. From the process's
 /// environment only, as [`CONFINE_ENV`] is.
@@ -1280,6 +1322,25 @@ fn export(
             base_env.insert((*key).to_owned(), json!([value]));
         }
     }
+    // Only scripts that are not watched, which could not learn their tools,
+    // get the shell's PATH unless every action does.
+    let inherit = inherits_path(gctx)?;
+    let shell_path = base_env.get("PATH").cloned();
+    if !inherit {
+        base_env.remove("PATH");
+    }
+    let extra_tools: Vec<String> = gctx
+        .get_env(ACTION_TOOLS_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| action::tool_name(&format!("{}/{name}", action::TOOL)).is_some())
+        .map(str::to_owned)
+        .collect();
+    let mut tools_found = BTreeMap::new();
+    let rustc_identity = Sha256::new()
+        .update(runner.bcx.rustc().verbose_version.as_bytes())
+        .finish_hex();
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
@@ -1320,6 +1381,8 @@ fn export(
         let mut args = Vec::new();
         // Cargo's default, with debug info, which leaves it in the objects.
         let mut unpacked = false;
+        // rustc's default, found on PATH; a path is not looked for.
+        let mut linker = Some("cc".to_owned());
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1337,6 +1400,9 @@ fn export(
                     continue;
                 }
                 unpacked |= value == "split-debuginfo=unpacked";
+                if let Some(named) = value.strip_prefix("linker=") {
+                    linker = (!named.contains(['/', '\\'])).then(|| named.to_owned());
+                }
                 args.extend([json!(["-C"]), paths.rewrite(value)]);
                 continue;
             }
@@ -1484,7 +1550,39 @@ fn export(
         if sealed {
             reads.extend(above.iter().cloned());
         }
+        if !inherit {
+            let links = !script
+                && !doc
+                && !unit.mode.is_check()
+                && unit.target.kind().requires_upstream_objects();
+            let linking = links.then(|| linker.iter().chain(&extra_tools)).into_iter();
+            // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
+            let rustc = std::iter::once("rustc");
+            for name in linking.flatten().map(String::as_str).chain(rustc) {
+                let at = match name {
+                    // The toolchain's, keyed as the rest of the build keys
+                    // it: rustup's proxy changes with rustup.
+                    "rustc" => rustc_identity.clone(),
+                    _ => tool_identity(gctx, &mut tools_found, name)?,
+                };
+                reads.push(format!("{}/{name}={at}", action::TOOL));
+            }
+            if script && !sealed {
+                env.extend(
+                    shell_path
+                        .iter()
+                        .map(|path| ("PATH".to_owned(), path.clone())),
+                );
+            }
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            if let Some(name) = action::tool_name(path) {
+                if !inherit {
+                    let at = tool_identity(gctx, &mut tools_found, name)?;
+                    reads.push(format!("{path}={at}"));
+                }
+                continue;
+            }
             if is_upward(path) {
                 // Given above, for this checkout's depth.
                 continue;
@@ -2390,6 +2488,9 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    let shell_path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
+    let shell_path = shell_path.to_str().context("PATH is not UTF-8")?;
+    paths::write_if_changed(project.join(action::PATH_FILE), shell_path)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {

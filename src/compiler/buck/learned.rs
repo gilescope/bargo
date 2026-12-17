@@ -45,6 +45,9 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 3: a search
+/// of PATH is learned as the tool it looked for, not each place it looked.
+const VERSION: u32 = 3;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -313,7 +316,7 @@ impl Learned {
         if self.current == self.loaded && self.trusted {
             return Ok(());
         }
-        self.current.version = 2;
+        self.current.version = VERSION;
         let tools = &mut self.current.tools;
         tools.insert("buck2".to_owned(), buck2_version.to_owned());
         let text = toml::to_string(&self.current).context("failed to serialize learned reads")?;
@@ -357,7 +360,7 @@ impl Learned {
                 !drop
             });
         }
-        record.version = 2;
+        record.version = VERSION;
         let text = toml::to_string(&record).context("failed to serialize learned reads")?;
         file.set_len(0)?;
         file.rewind()?;
@@ -419,14 +422,22 @@ fn planted(path: &Path) -> Option<String> {
 /// Reads [`RECORD`]. Unreadable, it only costs script runs: empty.
 fn read_record(path: &Path) -> Record {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    toml::from_str(&text).unwrap_or_default()
+    let record: Record = toml::from_str(&text).unwrap_or_default();
+    match record.version {
+        VERSION => record,
+        _ => Record::default(),
+    }
 }
 
 /// Reads [`FILE`]. One another version of bargo wrote that does not parse
 /// only costs script runs: it is never a reason to fail.
 fn read(path: &Path) -> Contents {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    toml::from_str(&text).unwrap_or_default()
+    let contents: Contents = toml::from_str(&text).unwrap_or_default();
+    match contents.version {
+        VERSION => contents,
+        _ => Contents::default(),
+    }
 }
 
 /// The entry for `id` in `contents`, added if it has none.
