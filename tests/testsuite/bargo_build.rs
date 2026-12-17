@@ -5119,9 +5119,9 @@ fn action_path_setting_that_is_not_one_is_an_error() {
         .file("src/main.rs", "fn main() {}")
         .build();
     buck(&p, "build")
-        .env("BARGO_ACTION_PATH", "inheirt")
+        .env("BARGO_ACTION_PATH", "sometimes")
         .with_status(101)
-        .with_stderr_contains("[ERROR] BARGO_ACTION_PATH=inheirt is not a setting")
+        .with_stderr_contains("[ERROR] BARGO_ACTION_PATH=sometimes is not a setting")
         .run();
 }
 
