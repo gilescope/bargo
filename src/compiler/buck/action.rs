@@ -1219,9 +1219,9 @@ fn sandbox_exec() -> bool {
 /// was denied.
 const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
                              the build's own directories\n\
-                             help: if it needs more, and you trust it, build with \
-                             BARGO_CONFINE=off: what it builds then is kept apart from \
-                             confined builds'\n";
+                             help: if it needs more, and you trust it, name its package in \
+                             BARGO_UNCONFINED, as `-p` does: what it builds then is kept \
+                             apart from confined builds'\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when
