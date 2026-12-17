@@ -2505,7 +2505,7 @@ fn write_project(
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
     paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
     let shell_path = runner.bcx.gctx.get_env_os("PATH").unwrap_or_default();
-    let shell_path = shell_path.to_str().context("PATH is not UTF-8")?;
+    let shell_path = action::path_file_bytes(&shell_path);
     paths::write_if_changed(project.join(action::PATH_FILE), shell_path)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}

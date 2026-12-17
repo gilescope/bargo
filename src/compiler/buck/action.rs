@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io::Write as _;
 #[cfg(unix)]
@@ -575,6 +576,24 @@ fn is_executable(_: &Path) -> bool {
     false
 }
 
+/// The shell's PATH, as bargo's front wrote it to [`PATH_FILE`]: its bytes,
+/// as a PATH need not be UTF-8.
+fn path_file(project: &str) -> CargoResult<OsString> {
+    let bytes = paths::read_bytes(&Path::new(project).join(PATH_FILE))?;
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes));
+    #[cfg(not(unix))]
+    return Ok(String::from_utf8_lossy(&bytes).into_owned().into());
+}
+
+/// The shell's PATH as [`path_file`] reads it.
+pub(super) fn path_file_bytes(path: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path).to_vec();
+    #[cfg(not(unix))]
+    return path.to_string_lossy().into_owned().into_bytes();
+}
+
 /// The program named `name` that a search of `path` finds, as a shell's.
 pub(super) fn find_tool(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     let found = std::env::split_paths(path).map(|dir| dir.join(name));
@@ -603,13 +622,13 @@ pub(super) fn plain_name(name: &str) -> bool {
     clippy::disallowed_methods,
     reason = "the wrapper runs without a `GlobalContext` to read the environment through"
 )]
-fn action_path(project: &str, shell: &str, tools: &[String]) -> CargoResult<String> {
+fn action_path(project: &str, shell: &OsStr, tools: &[String]) -> CargoResult<String> {
     let scratch = std::env::var_os("BUCK_SCRATCH_PATH")
         .context("BUCK_SCRATCH_PATH is unset: is buck2 running this action?")?;
     let bin = Path::new(project).join(scratch).join("bin");
     paths::create_dir_all(&bin)?;
     for name in tools {
-        let Some(found) = find_tool(name, std::ffi::OsStr::new(shell)) else {
+        let Some(found) = find_tool(name, shell) else {
             continue;
         };
         let link = bin.join(name);
@@ -631,7 +650,7 @@ fn action_path(project: &str, shell: &str, tools: &[String]) -> CargoResult<Stri
 /// [`TOOL`]s, so learned by name and keyed by what the shell finds, not by
 /// each place it was looked for. Lookups in the system's directories are seen,
 /// but never reported as unlisted.
-fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &str) -> BTreeSet<String> {
+fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &OsStr) -> BTreeSet<String> {
     let system = std::env::join_paths(SYSTEM_PATH).unwrap_or_default();
     let sought = seen.iter().filter_map(|path| {
         let path = Path::new(path);
@@ -641,7 +660,7 @@ fn sought_tools(seen: &BTreeSet<String>, tools: &[String], shell: &str) -> BTree
     });
     sought
         .filter(|name| {
-            let found = find_tool(name, std::ffi::OsStr::new(shell));
+            let found = find_tool(name, shell);
             found.is_some() && found != find_tool(name, &system)
         })
         .map(|name| format!("{TOOL}/{name}"))
@@ -818,13 +837,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
 
     // Given no PATH, the action's is bargo's, of the tools found on the shell's.
-    let shell_path = match env.iter().any(|(key, _)| key == "PATH") {
-        true => None,
-        false => Some(paths::read(&Path::new(project).join(PATH_FILE))?),
+    let shell_path = if env.iter().any(|(key, _)| key == "PATH") {
+        None
+    } else {
+        Some(path_file(project)?)
     };
     #[cfg(unix)]
     if let Some(shell) = &shell_path {
-        let path = action_path(project, shell.trim_end(), &tools)?;
+        let path = action_path(project, shell, &tools)?;
         env.push(("PATH".to_owned(), path));
     }
     #[cfg(not(unix))]
@@ -1129,7 +1149,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             .filter(|path| !seal::is_bargo(Path::new(path)));
         let mut unlisted: Vec<String> = unlisted.cloned().collect();
         if let Some(shell) = &shell_path {
-            unlisted.extend(sought_tools(&seen, &tools, shell.trim_end()));
+            unlisted.extend(sought_tools(&seen, &tools, shell));
         }
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache

@@ -4907,6 +4907,26 @@ fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
     build(101).with_stderr_contains("[..]refused[..]").run();
 }
 
+/// cargo builds whatever bytes PATH holds, and so does bargo: the tools on
+/// it are still found.
+#[cfg(unix)]
+#[cargo_test]
+fn path_that_is_not_utf8_still_builds() {
+    use std::os::unix::ffi::OsStringExt as _;
+    require_buck!();
+    let odd = std::ffi::OsString::from_vec(b"/no/such/\xff".to_vec());
+    let path = std::env::join_paths(
+        std::iter::once(odd.into())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("odd", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+}
+
 #[cargo_test]
 fn action_tool_that_is_not_a_name_is_an_error() {
     require_buck!();
