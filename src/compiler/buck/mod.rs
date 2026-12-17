@@ -435,7 +435,16 @@ fn build(
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
-        let graph = export(runner, &units, &all, &overridden, &lock, &mut trees, &docs)?;
+        // Shared with the job broker's thread, not copied for it.
+        let graph = Arc::new(export(
+            runner,
+            &units,
+            &all,
+            &overridden,
+            &lock,
+            &mut trees,
+            &docs,
+        )?);
         write_project(runner, project, cache.as_ref(), &graph)?;
         recorder.ready()?;
         let failed = project.join(action::FAILED);
@@ -726,7 +735,7 @@ fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
-    graph: &Value,
+    graph: &Arc<Value>,
     units: &BTreeMap<String, &Unit>,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
@@ -756,11 +765,11 @@ fn run_buck2(
             // Found on the broker's thread, while buck2 starts: some 0.4 s
             // of reading directories for midnight-node's 1427 crates, when
             // none was timed; the broker serves who comes first meanwhile.
-            let (graph, roots, sizes) = (graph.clone(), roots(units), Arc::clone(sizes));
+            let (graph, roots, sizes) = (Arc::clone(graph), roots(units), Arc::clone(sizes));
             let record = gctx.cargo_home().as_path_unlocked().join(durations::FILE);
             let priorities = move || {
-                let (times, rate) = durations::read(&record);
-                let (costs, sized) = priority::costs(&roots, &times, rate);
+                let (times, recorded) = durations::read(&record);
+                let (costs, sized) = priority::costs(&roots, &times, &recorded);
                 sizes
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

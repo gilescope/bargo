@@ -30,6 +30,12 @@ pub(super) const META_KEY: &str = " meta";
 struct Record {
     #[serde(default)]
     unit: BTreeMap<String, Entry>,
+    /// Bytes of each unit's crate source, by key, once counted: the rate at
+    /// which units never timed are estimated, without counting again. Apart
+    /// from the times, as a unit only fetched from the cache has a size but
+    /// no time.
+    #[serde(default)]
+    size: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -38,11 +44,6 @@ struct Entry {
     secs: f64,
     /// When it was measured, in seconds since the Unix epoch.
     at: u64,
-    /// Bytes of its crate's Rust source, where they were counted: with
-    /// `secs`, the rate at which the next build estimates units never timed,
-    /// without counting the timed ones' again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bytes: Option<u64>,
 }
 
 /// The key `unit`'s time is kept under.
@@ -53,57 +54,51 @@ pub(super) fn key(unit: &Unit) -> String {
     format!("{package} {name} {kind} {mode:?} {}", unit.profile.name)
 }
 
-/// Puts `new` times in `record`, measured at `now`, with their `sizes`
-/// where counted: a key not there yet at once, one there only once its entry
-/// is [`REFRESH`] old, though a size it lacks is added at once.
+/// Puts `new` times and `sizes` in `record`, measured at `now`: a time not
+/// there yet at once, one there only once its entry is [`REFRESH`] old; a
+/// size whenever it differs. Whether anything changed.
 fn merge(
-    record: &mut BTreeMap<String, Entry>,
+    record: &mut Record,
     new: BTreeMap<String, f64>,
     sizes: &BTreeMap<String, u64>,
     now: u64,
-) {
+) -> bool {
+    let mut changed = false;
     for (key, secs) in new {
-        let bytes = sizes.get(&key).copied();
-        match record.get_mut(&key) {
-            Some(e) if now.saturating_sub(e.at) < REFRESH => e.bytes = e.bytes.or(bytes),
-            _ => {
-                record.insert(
-                    key,
-                    Entry {
-                        secs,
-                        at: now,
-                        bytes,
-                    },
-                );
-            }
+        let stale = record
+            .unit
+            .get(&key)
+            .is_none_or(|e| now.saturating_sub(e.at) >= REFRESH);
+        if stale {
+            record.unit.insert(key, Entry { secs, at: now });
+            changed = true;
         }
     }
+    for (key, bytes) in sizes {
+        changed |= record.size.insert(key.clone(), *bytes) != Some(*bytes);
+    }
+    changed
 }
 
-/// Each key's time, in seconds, from the record at `path`, and the seconds
-/// and bytes of those whose size was counted: none if it is missing or
-/// unreadable, as the next build writes it again.
+/// Each key's time, in seconds, and size, in bytes, from the record at
+/// `path`: none if it is missing or unreadable, as the next build writes it
+/// again.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(super) fn read(path: &Path) -> (BTreeMap<String, f64>, Option<(f64, u64)>) {
+pub(super) fn read(path: &Path) -> (BTreeMap<String, f64>, BTreeMap<String, u64>) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let record: Record = toml::from_str(&text).unwrap_or_default();
-    let (secs, bytes) = record
-        .unit
-        .values()
-        .filter_map(|e| Some((e.secs, e.bytes.filter(|b| *b > 0)?)))
-        .fold((0.0, 0), |(s, b), (secs, bytes)| (s + secs, b + bytes));
     let times = record.unit.into_iter().map(|(k, e)| (k, e.secs)).collect();
-    (times, (bytes > 0).then_some((secs, bytes)))
+    (times, record.size)
 }
 
-/// Merges `new` times, and the `sizes` counted of them, into this machine's
-/// record.
+/// Merges `new` times and `sizes` into this machine's record, which is not
+/// written again when that changes nothing.
 pub(super) fn record(
     gctx: &GlobalContext,
     new: BTreeMap<String, f64>,
     sizes: &BTreeMap<String, u64>,
 ) -> CargoResult<()> {
-    if new.is_empty() {
+    if new.is_empty() && sizes.is_empty() {
         return Ok(());
     }
     let description = "bargo's record of how long units took to build";
@@ -115,7 +110,9 @@ pub(super) fn record(
     file.read_to_string(&mut text)?;
     let mut record: Record = toml::from_str(&text).unwrap_or_default();
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    merge(&mut record.unit, new, sizes, now);
+    if !merge(&mut record, new, sizes, now) {
+        return Ok(());
+    }
     let text = toml::to_string(&record).context("failed to serialize build times")?;
     file.set_len(0)?;
     file.rewind()?;
@@ -136,63 +133,75 @@ mod tests {
     use super::*;
 
     fn entry(secs: f64, at: u64) -> Entry {
-        Entry {
-            secs,
-            at,
-            bytes: None,
-        }
+        Entry { secs, at }
     }
 
     #[test]
     fn a_new_unit_is_kept_at_once() {
-        let mut record = BTreeMap::new();
-        merge(
-            &mut record,
-            BTreeMap::from([("a".to_owned(), 2.0)]),
-            &BTreeMap::new(),
-            100,
+        let mut record = Record::default();
+        let new = BTreeMap::from([("a".to_owned(), 2.0)]);
+        merge(&mut record, new, &BTreeMap::new(), 100);
+        assert_eq!(
+            record.unit,
+            BTreeMap::from([("a".to_owned(), entry(2.0, 100))])
         );
-        assert_eq!(record, BTreeMap::from([("a".to_owned(), entry(2.0, 100))]));
     }
 
     #[test]
-    fn a_unit_s_size_is_kept_with_its_time_and_gives_the_rate() {
-        let mut record = BTreeMap::new();
-        let new = BTreeMap::from([("a".to_owned(), 2.0), ("b".to_owned(), 1.0)]);
+    fn sizes_are_kept_apart_from_times_and_outlive_a_refresh() {
+        let mut record = Record::default();
         let sizes = BTreeMap::from([("a".to_owned(), 400)]);
-        merge(&mut record, new, &sizes, 100);
-        assert_eq!(record["a"].bytes, Some(400));
-        assert_eq!(record["b"].bytes, None);
+        let new = BTreeMap::from([("a".to_owned(), 2.0)]);
+        assert!(merge(&mut record, new.clone(), &sizes, 100));
+        // A week on, `a` is timed again but not sized: its size stays.
+        assert!(merge(
+            &mut record,
+            new.clone(),
+            &BTreeMap::new(),
+            100 + REFRESH
+        ));
+        assert_eq!(record.size["a"], 400);
+        // A size alone, of a unit that did not run, is kept too.
+        let b = BTreeMap::from([("b".to_owned(), 7)]);
+        assert!(merge(&mut record, BTreeMap::new(), &b, 100 + REFRESH));
+        assert_eq!(record.size["b"], 7);
+        // Nothing new: nothing to write.
+        assert!(!merge(&mut record, new, &sizes, 101 + REFRESH));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        let text = toml::to_string(&Record { unit: record }).unwrap();
-        std::fs::write(&path, text).unwrap();
-        // Only the units of known size count towards the rate.
-        assert_eq!(read(&path).1, Some((2.0, 400)));
+        std::fs::write(&path, toml::to_string(&record).unwrap()).unwrap();
+        assert_eq!(
+            read(&path).1,
+            BTreeMap::from([("a".to_owned(), 400), ("b".to_owned(), 7)])
+        );
     }
 
     #[test]
     fn a_unit_s_time_is_replaced_once_a_week_old() {
         let week = REFRESH;
-        let mut record = BTreeMap::from([
+        let unit = BTreeMap::from([
             ("fresh".to_owned(), entry(1.0, 1000)),
             ("old".to_owned(), entry(1.0, 1000)),
         ]);
         let new = BTreeMap::from([("fresh".to_owned(), 5.0), ("old".to_owned(), 5.0)]);
+        let mut record = Record {
+            unit,
+            ..Record::default()
+        };
         let sizes = BTreeMap::new();
         merge(&mut record, new.clone(), &sizes, 1000 + week - 1);
-        assert_eq!(record["fresh"], entry(1.0, 1000));
+        assert_eq!(record.unit["fresh"], entry(1.0, 1000));
         merge(&mut record, new, &sizes, 1000 + week);
-        assert_eq!(record["old"], entry(5.0, 1000 + week));
+        assert_eq!(record.unit["old"], entry(5.0, 1000 + week));
     }
 
     #[test]
     fn a_missing_or_broken_record_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        assert_eq!(read(&path), (BTreeMap::new(), None));
+        assert_eq!(read(&path), (BTreeMap::new(), BTreeMap::new()));
         std::fs::write(&path, "not toml [").unwrap();
-        assert_eq!(read(&path), (BTreeMap::new(), None));
+        assert_eq!(read(&path), (BTreeMap::new(), BTreeMap::new()));
         std::fs::write(&path, "[unit.\"a b\"]\nsecs = 1.5\nat = 3\n").unwrap();
         assert_eq!(read(&path).0, BTreeMap::from([("a b".to_owned(), 1.5)]));
     }

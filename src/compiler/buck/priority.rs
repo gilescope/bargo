@@ -87,53 +87,54 @@ pub(super) type Root = (String, PathBuf, PathBuf, String);
 
 /// What each unit costs to build, in milliseconds: its time on this machine
 /// (`times`, in seconds, by key), or else its crate's source size at the
-/// rate `recorded` (seconds and bytes), else at that of the timed units
-/// here; in bytes when none was timed. Either is closer than cargo's one
-/// cost for all. Also each size counted, by key, to be recorded: only what
-/// was needed, so a build of timed units reads no directory.
+/// rate of this build's timed units; in bytes when none was timed. Either is
+/// closer than cargo's one cost for all. A size is the `recorded` one, else
+/// counted, and only when some unit is untimed: the counted are returned,
+/// by key, to be recorded.
 pub(super) fn costs(
     roots: &[Root],
     times: &BTreeMap<String, f64>,
-    recorded: Option<(f64, u64)>,
+    recorded: &BTreeMap<String, u64>,
 ) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
     let start = std::time::Instant::now();
-    let untimed = roots.iter().any(|(.., key)| !times.contains_key(key));
-    // The timed are sized only for a rate the record does not have.
-    let size_timed = untimed && recorded.is_none();
-    let mut by_path = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
     let mut sized = BTreeMap::new();
-    for (_, path, package, key) in roots {
-        if times.contains_key(key) && !size_timed {
-            continue;
+    if roots.iter().any(|(.., key)| !times.contains_key(key)) {
+        let mut by_path = BTreeMap::new();
+        for (_, path, package, key) in roots {
+            let size = match recorded.get(key) {
+                Some(size) => *size,
+                None => {
+                    let size = *by_path
+                        .entry(path)
+                        .or_insert_with(|| source_size(path, package));
+                    sized.insert(key.clone(), size);
+                    size
+                }
+            };
+            sizes.insert(key, size);
         }
-        let size = *by_path
-            .entry(path)
-            .or_insert_with(|| source_size(path, package));
-        sized.insert(key.clone(), size);
     }
     tracing::debug!(
-        "sizes of {} crate roots read in {:?}",
-        by_path.len(),
+        "sizes of {} crate roots counted in {:?}",
+        sized.len(),
         start.elapsed()
     );
-    // Seconds a byte, so that the untimed are estimated in the same unit as
-    // the timed.
-    let (secs, bytes) = recorded.unwrap_or_else(|| {
-        sized
-            .iter()
-            .filter_map(|(key, size)| Some((*times.get(key)?, *size)))
-            .filter(|(_, size)| *size > 0)
-            .fold((0.0, 0), |(secs, bytes), (s, b)| (secs + s, bytes + b))
-    });
+    // Seconds a byte, from this build's units both timed and sized, so that
+    // the rest are estimated in the same unit as the timed.
+    let (secs, bytes) = sizes
+        .iter()
+        .filter_map(|(key, size)| Some((*times.get(*key)?, *size)))
+        .filter(|(_, size)| *size > 0)
+        .fold((0.0, 0), |(secs, bytes), (s, b)| (secs + s, bytes + b));
     let rate = (bytes > 0).then(|| secs / bytes as f64);
     let ms = |secs: f64| (secs * 1000.0).round() as u64;
     let mut costs = BTreeMap::new();
     for (name, _, _, key) in roots {
-        let size = sized.get(key).copied().unwrap_or_default();
         let cost = match (times.get(key), rate) {
             (Some(secs), _) => ms(*secs),
-            (None, Some(rate)) => ms(size as f64 * rate),
-            (None, None) => size,
+            (None, Some(rate)) => ms(sizes.get(key).copied().unwrap_or_default() as f64 * rate),
+            (None, None) => sizes.get(key).copied().unwrap_or_default(),
         };
         costs.insert(name.clone(), cost);
         if let Some(secs) = times.get(&format!("{key}{}", super::durations::META_KEY)) {
@@ -171,7 +172,7 @@ pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
 fn rust_bytes(dir: &Path) -> u64 {
     let mut size = 0;
     let mut dirs = vec![(dir.to_owned(), true)];
-    while let Some((dir, top)) = dirs.pop() {
+    'dirs: while let Some((dir, top)) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -180,9 +181,7 @@ fn rust_bytes(dir: &Path) -> u64 {
             let name = entry.file_name();
             // Another package's directory, seen from inside it.
             if !top && name == "Cargo.toml" {
-                below.clear();
-                here = 0;
-                break;
+                continue 'dirs;
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
@@ -192,9 +191,10 @@ fn rust_bytes(dir: &Path) -> u64 {
                     below.push((entry.path(), false));
                 }
             } else if Path::new(&name).extension().is_some_and(|e| e == "rs") {
-                let meta = match kind.is_symlink() {
-                    true => std::fs::metadata(entry.path()),
-                    false => entry.metadata(),
+                let meta = if kind.is_symlink() {
+                    std::fs::metadata(entry.path())
+                } else {
+                    entry.metadata()
                 };
                 here += meta.ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
             }
@@ -217,7 +217,7 @@ pub(super) struct Broker {
 
 struct Shared {
     /// Waiters, highest priority first, then first come.
-    queue: Mutex<BTreeMap<(Reverse<u64>, u64), UnixStream>>,
+    queue: Mutex<BTreeMap<(Reverse<u64>, u64), (String, UnixStream)>>,
     /// Each unit's priority, once found: until then all are equal, so the
     /// first come is served first and no token waits on finding them.
     priorities: OnceLock<BTreeMap<String, u64>>,
@@ -226,7 +226,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn queue(&self) -> MutexGuard<'_, BTreeMap<(Reverse<u64>, u64), UnixStream>> {
+    fn queue(&self) -> MutexGuard<'_, BTreeMap<(Reverse<u64>, u64), (String, UnixStream)>> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -261,7 +261,16 @@ impl Broker {
         });
         let finding = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let _ = finding.priorities.set(priorities());
+            let found = priorities();
+            // Under the queue's lock, so that no waiter is queued unranked
+            // after those waiting are ranked.
+            let mut queue = finding.queue();
+            let waiting = std::mem::take(&mut *queue);
+            for ((_, arrival), (unit, stream)) in waiting {
+                let priority = found.get(&unit).copied().unwrap_or(1);
+                queue.insert((Reverse(priority), arrival), (unit, stream));
+            }
+            let _ = finding.priorities.set(found);
         });
         let accepting = Arc::clone(&shared);
         std::thread::spawn(move || accept(&listener, &accepting));
@@ -319,10 +328,12 @@ fn accept(listener: &UnixListener, shared: &Shared) {
         if BufReader::new(&stream).read_line(&mut unit).is_err() {
             continue;
         }
+        unit.truncate(unit.trim_end().len());
+        let mut queue = shared.queue();
         let found = shared.priorities.get();
-        let priority = found.and_then(|p| p.get(unit.trim_end())).copied();
-        let priority = priority.unwrap_or(1);
-        shared.queue().insert((Reverse(priority), arrival), stream);
+        let priority = found.and_then(|p| p.get(&unit)).copied().unwrap_or(1);
+        queue.insert((Reverse(priority), arrival), (unit, stream));
+        drop(queue);
         shared.waiter.notify_one();
     }
 }
@@ -346,7 +357,7 @@ fn give(mut pipe: File, shared: &Shared) {
             return;
         }
         loop {
-            let Some((_, mut waiter)) = shared.queue().pop_first() else {
+            let Some((_, (_, mut waiter))) = shared.queue().pop_first() else {
                 // Every waiter went: the token goes back for whoever comes.
                 let _ = pipe.write_all(&token);
                 break;
@@ -451,7 +462,7 @@ mod tests {
             ("ka".to_owned(), 2.0),
             (format!("ka{}", super::super::durations::META_KEY), 0.5),
         ]);
-        let (got, sized) = costs(&roots, &times, None);
+        let (got, sized) = costs(&roots, &times, &BTreeMap::new());
         // In milliseconds; the others at `a`'s rate, 20 ms a byte.
         let want = BTreeMap::from([
             ("a".to_owned(), 2000),
@@ -463,7 +474,7 @@ mod tests {
         // What was sized, by key, to be recorded beside the times.
         assert_eq!(sized["kb"], 100);
         // Nothing timed: bytes, as before.
-        let (bytes, _) = costs(&roots, &BTreeMap::new(), None);
+        let (bytes, _) = costs(&roots, &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(bytes["c"], 50);
     }
 
@@ -478,15 +489,22 @@ mod tests {
             (name.to_owned(), root, package.clone(), format!("k{name}"))
         };
         let roots = [crate_of("a", 100), crate_of("b", 100)];
-        let times = BTreeMap::from([("ka".to_owned(), 2.0)]);
-        // 10 s over 1000 bytes recorded: 10 ms a byte.
-        let (got, sized) = costs(&roots, &times, Some((10.0, 1000)));
+        // `z`, of another build, is in the record but not in the rate.
+        let times = BTreeMap::from([("ka".to_owned(), 2.0), ("kz".to_owned(), 1000.0)]);
+        let recorded = BTreeMap::from([
+            ("ka".to_owned(), 200),
+            ("kb".to_owned(), 50),
+            ("kz".to_owned(), 1),
+        ]);
+        // `a`'s 2 s over its 200 recorded bytes: 10 ms a byte, and `b` at
+        // its recorded size, its directory not read.
+        let (got, sized) = costs(&roots, &times, &recorded);
         assert_eq!(got["a"], 2000);
-        assert_eq!(got["b"], 1000);
-        assert_eq!(sized.keys().collect::<Vec<_>>(), ["kb"]);
+        assert_eq!(got["b"], 500);
+        assert!(sized.is_empty());
         // Everything timed: nothing is sized.
         let times = BTreeMap::from([("ka".to_owned(), 2.0), ("kb".to_owned(), 1.0)]);
-        let (_, sized) = costs(&roots, &times, None);
+        let (_, sized) = costs(&roots, &times, &BTreeMap::new());
         assert!(sized.is_empty());
     }
 
@@ -564,25 +582,29 @@ mod tests {
         };
         tokens.write_all(b"z").unwrap();
         assert_eq!(first.join().unwrap(), Some(b'z'));
-        ready.send(()).unwrap();
-        while broker.ready().is_none() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
 
+        // Those still waiting when the priorities are found are ranked by
+        // them, whenever they came: here lowest first.
         let (sent, got) = std::sync::mpsc::channel();
-        for unit in ["low", "high", "mid"] {
+        for (n, unit) in ["low", "mid", "high"].into_iter().enumerate() {
             let (project, sent) = (dir.path().to_owned(), sent.clone());
             std::thread::spawn(move || {
                 let byte = take(&project, unit).unwrap().expect("a broker");
                 sent.send((unit, byte)).unwrap();
             });
+            let start = Instant::now();
+            while broker.waiting() <= n {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "waiters never came"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        ready.send(()).unwrap();
         let start = Instant::now();
-        while broker.waiting() < 3 {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "waiters never came"
-            );
+        while broker.ready().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no priorities");
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut order = Vec::new();

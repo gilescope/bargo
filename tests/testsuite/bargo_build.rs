@@ -186,7 +186,7 @@ fn failed_build_still_records_what_ran() {
     // Ended at its first error: its time is not its build's.
     let failed = "app app bin Build dev";
     assert!(
-        !text.contains(failed),
+        !text.contains(&format!("[unit.\"{failed}\"]")),
         "`{failed}`, which failed, in:\n{text}"
     );
 }
