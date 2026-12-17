@@ -1711,9 +1711,13 @@ fn raw_status(status: std::process::ExitStatus) -> i64 {
     reason = "the wrapper runs without a `GlobalContext` to read the environment through"
 )]
 fn unlabelled(project: &str, program: String) -> CargoResult<String> {
-    let at = Path::new(project).join(&program);
+    let mut at = Path::new(project).join(&program);
     if !at.starts_with(Path::new(project).join("buck-out")) {
         return Ok(program);
+    }
+    // Named without `.exe`, which Windows adds when it starts a program.
+    if !at.exists() && at.extension().is_none() {
+        at.as_mut_os_string().push(std::env::consts::EXE_SUFFIX);
     }
     let file = at.file_name().context("a program has a name")?;
     // One directory an action's, as its scratch is.
