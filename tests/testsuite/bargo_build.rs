@@ -1355,7 +1355,7 @@ fn a_new_checkout_starts_from_what_another_learned() {
     let repo = git::init(&a.root());
     git::add(&repo);
     git::commit(&repo);
-    buck(&a, "build")
+    buck(&a, "build -v")
         .with_stderr_contains("[..]Learned build script of `peeks` reads `shared.txt`[..]")
         .run();
 
@@ -1671,7 +1671,7 @@ fn a_file_a_crate_includes_from_outside_its_package_is_keyed() {
     };
     let a_text = format!("a-{}\n", nonce() % 1_000_000);
     let a = includes("a", &a_text);
-    buck(&a, "build")
+    buck(&a, "build -v")
         .with_stderr_contains("[..]Learned `member` reads `shared.txt`[..]")
         .run();
     a.process(a.bin("member")).with_stdout_data(a_text).run();
@@ -1784,7 +1784,7 @@ fn build_script_read_outside_the_workspace_is_learned() {
 
     // The script is refused the file. That is witnessed, the path recorded,
     // and the script run again with it allowed.
-    buck(&p, "build")
+    buck(&p, "build -v")
         .with_stderr_contains("[..]build script of `nosy`[..]outside.txt[..]")
         .run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
@@ -1841,12 +1841,65 @@ fn build_script_reads_of_downloaded_sources_are_not_learned() {
         let p = reads_outside(&file);
 
         buck(&p, "build")
-            .with_stderr_does_not_contain("[..]Learned build script[..]")
+            .with_stderr_does_not_contain("[..]Learned[..]")
             .run();
         p.process(p.bin("nosy"))
             .with_stdout_data("downloaded\n")
             .run();
     }
+}
+
+/// What was learned is one line, as cargo is quiet: the paths are in the
+/// learned file, and listed with `-v`.
+#[cargo_test]
+fn learned_reads_are_one_line_unless_verbose() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let dir = env!("CARGO_MANIFEST_DIR");
+                for name in ["one.txt", "two.txt"] {{
+                    std::fs::read(format!("{{dir}}/../{{name}}")).unwrap();
+                }}
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"chatty\"]\n",
+        )
+        .file("one.txt", "1\n")
+        .file("two.txt", "2\n")
+        .file("chatty/Cargo.toml", &basic_manifest("chatty", "0.1.0"))
+        .file("chatty/build.rs", &script)
+        .file("chatty/src/main.rs", "fn main() {}")
+        .build();
+
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 2 paths read by `chatty`[..]")
+        .with_stderr_does_not_contain("[..]reads `one.txt`[..]")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(
+        learned.contains("\"one.txt\"") && learned.contains("\"two.txt\""),
+        "a path not listed is not kept either:\n{learned}"
+    );
+
+    p.change_file("two.txt", "changed\n");
+    p.change_file("three.txt", "3\n");
+    p.change_file(
+        "chatty/build.rs",
+        &script.replace("\"two.txt\"]", "\"two.txt\", \"three.txt\"]"),
+    );
+    buck(&p, "build -v")
+        .with_stderr_contains("[..]Learned build script of `chatty` reads `three.txt`[..]")
+        .run();
 }
 
 /// `--locked` is about `Cargo.lock`: what a build script reads is still
@@ -1883,7 +1936,7 @@ fn build_script_read_outside_its_package_is_learned_when_locked() {
         .build();
     p.cargo("generate-lockfile").run();
 
-    buck(&p, "build --locked")
+    buck(&p, "build --locked -v")
         .with_stderr_contains("[..]Learned build script of `nosy` reads `shared.txt`[..]")
         .run();
     p.process(p.bin("nosy")).with_stdout_data("shared\n").run();
@@ -3828,7 +3881,7 @@ fn building_one_package_first_does_not_stop_the_rest_starting_from_what_was_lear
         "alone/build.rs",
         r#"fn main() { std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../alone.txt")).unwrap(); }"#,
     );
-    buck(&b, "build -p alone")
+    buck(&b, "build -p alone -v")
         .with_stderr_contains("[..]Learned build script of `alone` reads `alone.txt`[..]")
         .run();
     buck(&b, "build")

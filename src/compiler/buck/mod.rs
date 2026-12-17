@@ -652,7 +652,10 @@ fn learn_reads(
         format!("\n  {name}: `{paths}`")
     });
     let again = again.collect::<String>();
-    let mut learned = false;
+    // Each path at `-v` only: they are all in the learned file, and a script
+    // that searches PATH reads one per entry.
+    let mut learned = 0;
+    let mut readers = BTreeSet::new();
     for (name, paths) in denied {
         let unit = units
             .get(&name)
@@ -668,11 +671,28 @@ fn learn_reads(
                 true => format!("build script of `{}` reads `{path}`", id.name()),
                 false => format!("`{}` reads `{path}`", id.name()),
             };
-            gctx.shell().status("Learned", reads)?;
-            learned = true;
+            gctx.shell()
+                .verbose(|shell| shell.status("Learned", &reads))?;
+            learned += 1;
+            readers.insert(id.name());
         }
     }
-    if !learned {
+    let paths = match learned {
+        1 => "1 path".to_owned(),
+        n => format!("{n} paths"),
+    };
+    match readers.len() {
+        0 => {}
+        1 => {
+            let name = readers.first().unwrap();
+            gctx.shell()
+                .status("Learned", format!("{paths} read by `{name}`"))?;
+        }
+        n => gctx
+            .shell()
+            .status("Learned", format!("{paths} read by {n} packages"))?,
+    }
+    if learned == 0 {
         bail!(
             "build scripts still report paths already learned for them:{again}\n\
              help: set {SEAL_ENV}=off to build without watching them"
