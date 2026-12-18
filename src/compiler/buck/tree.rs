@@ -43,6 +43,8 @@ type Entry = (String, String);
 #[derive(Default)]
 pub(crate) struct Trees {
     listed: BTreeMap<PathBuf, BTreeMap<String, Entry>>,
+    /// Digests already made, by directory: a package's units share one.
+    digests: BTreeMap<PathBuf, String>,
     /// A listing still being made, on a thread of its own.
     listing: Option<(PathBuf, JoinHandle<CargoResult<BTreeMap<String, Entry>>>)>,
 }
@@ -74,6 +76,7 @@ impl Trees {
         let rel = path.strip_prefix(top).expect("`top` holds `path`");
         let rel = rel.to_string_lossy().replace('\\', "/");
         files.remove(&rel);
+        self.digests.clear();
         if std::fs::symlink_metadata(path).is_ok() && !skipped(top, &rel) {
             files.extend(read(path)?.map(|read| (rel, read)));
         }
@@ -94,6 +97,9 @@ impl Trees {
     /// The digest of everything under `dir`: see the module docs.
     pub(super) fn identity(&mut self, dir: &Path) -> CargoResult<String> {
         self.finish_listing()?;
+        if let Some(digest) = self.digests.get(dir) {
+            return Ok(digest.clone());
+        }
         let top = self.listed.keys().find(|top| dir.starts_with(top)).cloned();
         let top = match top {
             Some(top) => top,
@@ -115,7 +121,9 @@ impl Trees {
             hash.update(mode.as_bytes()).update(b"\0");
             hash.update(id.as_bytes()).update(b"\0");
         }
-        Ok(format!("tree-{}", hash.finish_hex()))
+        let digest = format!("tree-{}", hash.finish_hex());
+        self.digests.insert(dir.to_owned(), digest.clone());
+        Ok(digest)
     }
 }
 
