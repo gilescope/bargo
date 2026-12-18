@@ -1754,7 +1754,13 @@ fn export(
     }
     exported.extend(docs.merge_units(runner, units, &base_env)?);
     let mut graph = json!({
-        "bargo": WRAPPER,
+        // Experimental: a remote executor has no `.bargo/bin` link, as it is
+        // not an input; it runs over the machine bargo runs on, so bargo is
+        // where it is here.
+        "bargo": match std::env::var_os("BARGO_REMOTE_EXECUTION") {
+            Some(_) => std::env::current_exe()?.to_string_lossy().into_owned(),
+            None => WRAPPER.to_owned(),
+        },
         "epoch": EPOCH.to_string(),
         // In every action's key: what an unconfined action made it could
         // have forged, so a confined build must never take it.
