@@ -2613,6 +2613,7 @@ fn write_project(
          # restart one started with another; it does for this. Bump it when\n\
          # file_watcher changes.\n\
          daemon_buster = 1\n\
+         digest_algorithms = SHA256\n\
          \n\
          [project]\n\
          ignore = buck-out\n\
