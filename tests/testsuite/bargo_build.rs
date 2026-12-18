@@ -762,16 +762,20 @@ fn a_cache_ca_without_tls_is_refused() {
 fn a_cache_ca_is_given_to_buck2() {
     require_buck!();
     let p = workspace("foo", "45").file("ca.pem", "").build();
-    // The cache here speaks no TLS: the build fails, after the config is written.
+    // The cache here speaks no TLS: buck2 counts that as a miss, and builds.
     buck(&p, "build")
         .env("BARGO_CACHE_ADDRESS", "grpcs://127.0.0.1:9092")
         .env("BARGO_CACHE_CA", "ca.pem")
-        .with_status(101)
-        .with_stderr_contains("[ERROR] buck2 failed[..]")
         .run();
     let config = p.read_file("target/bargo/.buckconfig");
     let want = format!("tls_ca_certs = {}\n", p.root().join("ca.pem").display());
     assert!(config.contains(&want), "{config}");
+    // buck2 takes no `grpcs` scheme ("you should omit it"): `tls` says it.
+    assert!(
+        config.contains("cas_address = 127.0.0.1:9092\n"),
+        "{config}"
+    );
+    assert!(config.contains("tls = true\n"), "{config}");
 }
 
 #[cargo_test]

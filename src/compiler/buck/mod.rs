@@ -2386,6 +2386,7 @@ fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
 
 /// Where the cache is and how to reach it.
 struct Cache<'a> {
+    /// As buck2 takes it.
     address: &'a str,
     tls: bool,
     /// From [`CACHE_CA_ENV`]: absolute, as buck2 reads it from its project.
@@ -2454,6 +2455,8 @@ fn check_cache<'a>(gctx: &GlobalContext, address: &'a str) -> CargoResult<Option
              help: start one, or point {CACHE_ENV} at it (for example {DEFAULT_CACHE})"
         );
     }
+    // buck2 takes no `grpcs` scheme ("you should omit it"): `tls` says it.
+    let address = if tls { host } else { address };
     Ok(Some(Cache {
         address,
         tls,
