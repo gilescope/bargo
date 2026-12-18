@@ -86,6 +86,7 @@ use crate::compiler::FileFlavor;
 use crate::context::GlobalContext;
 use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
+use crate::ops::lockfile::LOCKFILE_NAME;
 use crate::util;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::diagnostic_server;
@@ -99,6 +100,7 @@ use crate::workspace::PackageId;
 use crate::workspace::PackageIdSpec;
 use crate::workspace::PackageIdSpecQuery as _;
 use crate::workspace::TargetKind;
+use crate::workspace::Workspace;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
 use upstream::ScriptTargets;
@@ -307,6 +309,13 @@ const FORWARDED_ENV: &[&str] = &[
     "USER",
 ];
 
+/// The workspace's files, listed while cargo resolves the build, unless
+/// buck2 cannot build it; for [`compile`].
+pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
+    let off = ws.gctx().get_env(BACKEND_ENV).is_ok_and(|v| v == "cargo");
+    (action::runner().is_some() && !off).then(|| tree::Trees::listing(ws.root()))
+}
+
 /// Whether this invocation builds with buck2.
 pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
     let gctx = bcx.gctx;
@@ -353,6 +362,7 @@ fn available(gctx: &GlobalContext) -> CargoResult<()> {
 #[tracing::instrument(skip_all)]
 pub(crate) fn compile<'gctx>(
     mut runner: BuildRunner<'_, 'gctx>,
+    listed: Option<tree::Trees>,
 ) -> CargoResult<Compilation<'gctx>> {
     let gctx = runner.bcx.gctx;
     let _lock = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
@@ -373,7 +383,7 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
-    let built = build(&runner, &fixed);
+    let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
     let built = built.and_then(|unused| {
@@ -406,6 +416,7 @@ pub(crate) fn compile<'gctx>(
 fn build(
     runner: &BuildRunner<'_, '_>,
     fixed: &Receiver<diagnostic_server::Message>,
+    mut trees: tree::Trees,
 ) -> CargoResult<Vec<(Unit, BTreeSet<InternedString>)>> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
@@ -421,7 +432,9 @@ fn build(
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
     // Digests of the packages' directories: the workspace is listed once.
-    let mut trees = tree::Trees::default();
+    // Listed while cargo resolved, which writes the lockfile.
+    let lockfile = runner.bcx.ws.lock_root();
+    trees.reread(&lockfile.as_path_unlocked().join(LOCKFILE_NAME))?;
     trees.identity(root)?;
     let mut lock = Learned::load(gctx, project, &git_head(root))?;
     let mut sources = BTreeMap::new();
@@ -576,8 +589,13 @@ fn build(
             continue;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
+        // Nothing ran or was fetched, as when the daemon held the last
+        // build: buck-out holds nothing new, and is not walked again.
         #[cfg(unix)]
-        if let Some((dir, mode)) = sharing.as_ref().filter(|_| failures.is_empty()) {
+        if let Some((dir, mode)) = sharing
+            .as_ref()
+            .filter(|_| !ran.is_empty() && failures.is_empty())
+        {
             let art = project.join("buck-out/v2/art");
             let shared = share::share(project, &art, dir, *mode)?;
             tracing::debug!("{shared} bytes of outputs now share the cache's");
@@ -2158,6 +2176,65 @@ mod tests {
     use super::fix_ports;
     use super::outlived_the_cache;
     use cargo_util::ProcessBuilder;
+
+    /// Paths in a command become references to the units whose output
+    /// directory they are in: the longest directory that ends where a path
+    /// part does, and a dependency's `.rmeta` from its metadata action.
+    #[test]
+    fn paths_in_a_command_name_the_unit_whose_output_they_are_in() {
+        let dir = |path: &str, unit, inside| super::OutDir {
+            path: path.to_owned(),
+            unit,
+            inside,
+        };
+        let script = Some(super::action::SCRIPT_OUT_DIR);
+        let mut out_dirs = vec![
+            dir("/t/build/a/H1/out", "a", None),
+            dir("/t/build/b/H3", "b", None),
+            dir("/t/build/b/H3/sub", "s", script),
+        ];
+        out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
+        let prefix = super::common_prefix(out_dirs.iter().map(|dir| dir.path.as_str()));
+        let metas = std::collections::BTreeMap::from([("a", "a-meta".to_owned())]);
+        let rewrite = |s: &str| {
+            let mut paths = super::Rewriter {
+                root: "/ws",
+                out_dirs: &out_dirs,
+                prefix: &prefix,
+                own: "x",
+                metas: &metas,
+                metadata_only: false,
+                deps: Vec::new(),
+            };
+            (paths.rewrite(s), paths.deps)
+        };
+        use serde_json::json;
+        assert_eq!(
+            rewrite("--extern a=/t/build/a/H1/out/liba.rmeta"),
+            (json!(["--extern a=", 0, "/liba.rmeta"]), vec!["a-meta"])
+        );
+        assert_eq!(
+            rewrite("/t/build/a/H1/out:/t/build/b/H3=/ws/src"),
+            (
+                json!([
+                    0,
+                    ":",
+                    1,
+                    "=$ROOT/src".replace("$ROOT", super::action::ROOT)
+                ]),
+                vec!["a", "b"]
+            )
+        );
+        let sod = super::action::SCRIPT_OUT_DIR;
+        assert_eq!(
+            rewrite("/t/build/b/H3/sub/x.rs"),
+            (json!([0, format!("/{sod}/x.rs")]), vec!["s"])
+        );
+        assert_eq!(
+            rewrite("/t/build/b/H3subx /t/build/c"),
+            (json!(["/t/build/b/H3subx /t/build/c"]), vec![])
+        );
+    }
 
     #[test]
     fn a_daemon_that_outlived_the_cache_s_copy_is_recognised() {
