@@ -576,8 +576,13 @@ fn build(
             continue;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
+        // Nothing ran or was fetched, as when the daemon held the last
+        // build: buck-out holds nothing new, and is not walked again.
         #[cfg(unix)]
-        if let Some((dir, mode)) = sharing.as_ref().filter(|_| failures.is_empty()) {
+        if let Some((dir, mode)) = sharing
+            .as_ref()
+            .filter(|_| !ran.is_empty() && failures.is_empty())
+        {
             let art = project.join("buck-out/v2/art");
             let shared = share::share(project, &art, dir, *mode)?;
             tracing::debug!("{shared} bytes of outputs now share the cache's");

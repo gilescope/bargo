@@ -111,6 +111,30 @@ fn workspace(name: &str, answer: &str) -> ProjectBuilder {
         )
 }
 
+/// As [`buck`], but with buck2's daemon, which keeps what it knew between
+/// builds; stopped when the returned [`Daemon`] drops.
+fn buck_daemon(p: &Project, args: &str) -> cargo_test_support::Execs {
+    let mut e = buck(p, args);
+    e.env("BARGO_BUCK2_ARGS", "");
+    e
+}
+
+/// Stops `p`'s buck2 daemon when dropped, under the test's HOME, as it was
+/// started: else it is not found, and outlives the test holding what pipes
+/// it inherited.
+struct Daemon<'a>(&'a Project);
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        let project = self.0.root().join("target/bargo");
+        let _ = self
+            .0
+            .process("buck2")
+            .cwd(project)
+            .arg("kill")
+            .exec_with_output();
+    }
+}
+
 fn buck(p: &Project, args: &str) -> cargo_test_support::Execs {
     let mut e = p.cargo(args);
     e.env("BARGO_BACKEND", "buck");
@@ -426,6 +450,31 @@ fn an_output_the_cache_holds_is_linked_to_the_cache_s_copy() {
         .env("BARGO_SHARE_CACHE", "off")
         .run();
     assert!(!linked(&c), "`c` is linked though sharing is off");
+}
+
+/// With buck2's daemon holding the last build, a no-op build runs and
+/// fetches nothing, so nothing in buck-out is new to share: it is not walked
+/// again, which on a large build took longer than buck2 did.
+#[cfg(unix)]
+#[cargo_test]
+fn no_op_build_does_not_look_for_outputs_to_share() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    let _daemon = Daemon(&p);
+    let cache = paths::root().join("cache");
+    std::fs::create_dir_all(cache.join("cas")).unwrap();
+    let build = || {
+        buck_daemon(&p, "build")
+            .env("BARGO_CACHE_DIR", &cache)
+            .env("BARGO_SHARE_CACHE", "link")
+            .run()
+    };
+    build();
+    let state = p.root().join("target/bargo/.bargo/shared.json");
+    let looked = std::fs::metadata(&state).unwrap().modified().unwrap();
+    build();
+    let again = std::fs::metadata(&state).unwrap().modified().unwrap();
+    assert_eq!(looked, again, "buck-out was walked again after a no-op");
 }
 
 /// cargo copies a workspace library's rlib into `target/debug`, where
@@ -3788,20 +3837,7 @@ fn daemon_started_with_other_settings_is_restarted() {
         e.cwd(&project);
         e
     };
-    // Under the test's HOME, as the daemon was started, else it is not
-    // found, and outlives the test holding what pipes it inherited.
-    struct Kill<'a>(&'a Project, &'a Path);
-    impl Drop for Kill<'_> {
-        fn drop(&mut self) {
-            let _ = self
-                .0
-                .process("buck2")
-                .cwd(self.1)
-                .arg("kill")
-                .exec_with_output();
-        }
-    }
-    let _kill = Kill(&p, &project);
+    let _daemon = Daemon(&p);
     // A daemon as an older bargo left it: started without these settings.
     let config = project.join(".buckconfig");
     let ours = std::fs::read_to_string(&config).unwrap();
