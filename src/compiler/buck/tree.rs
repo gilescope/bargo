@@ -21,6 +21,7 @@ use cargo_util::Sha256;
 use sha1::Digest as _;
 use sha1::Sha1;
 
+use super::seal::SYSTEM;
 use crate::util::errors::CargoResult;
 
 /// What a build, or an older bargo's, leaves in a package's directory, which
@@ -160,7 +161,9 @@ fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
         .filter_entry(|e| {
             let name_skipped = SKIPPED.iter().any(|name| e.file_name() == *name);
             let target = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
-            !name_skipped && !target
+            // A package at `/`, as a container's `WORKDIR` can leave it.
+            let system = SYSTEM.iter().any(|dir| e.path() == Path::new(dir));
+            !name_skipped && !target && !system
         });
     for entry in entries {
         // Gone since it was named, as a directory made under one name and
@@ -374,6 +377,7 @@ fn parse_status(status: &[u8], prefix: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::Command;
 
     use super::Trees;
@@ -483,6 +487,25 @@ mod tests {
     fn a_directory_gone_before_its_walk_holds_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(walk(tmp.path(), "gone").unwrap().is_empty());
+    }
+
+    /// A package at `/`, as a container's `WORKDIR` leaves it, holds the
+    /// system's directories, which are not its source: `/proc` cannot even
+    /// be read in some containers.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_at_the_root_is_not_the_system() {
+        assert!(walk(Path::new("/"), "dev").unwrap().is_empty());
+    }
+
+    /// Only the system's own: a package's `dev` is source like any other.
+    #[test]
+    fn a_package_s_own_dev_is_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("dev")).unwrap();
+        std::fs::write(tmp.path().join("dev/a.rs"), "a").unwrap();
+        let files = walk(tmp.path(), "").unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["dev/a.rs"]);
     }
 
     /// A named pipe is no source, and reading one blocks until it is written.

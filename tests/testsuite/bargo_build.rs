@@ -707,6 +707,49 @@ fn plaintext_cache_on_another_host_is_refused() {
         .run();
 }
 
+/// A CA is for checking a server over TLS: with a plaintext address it would
+/// check nothing, and saying nothing would let the user think it did.
+#[cargo_test]
+fn a_cache_ca_without_tls_is_refused() {
+    require_buck!();
+    let p = workspace("foo", "43").file("ca.pem", "").build();
+    buck(&p, "build")
+        .env("BARGO_CACHE_CA", p.root().join("ca.pem"))
+        .with_status(101)
+        .with_stderr_contains("[HELP] use a `grpcs://` address, or unset BARGO_CACHE_CA")
+        .run();
+}
+
+/// buck2 is told to check the cache's certificate against the CA, wherever
+/// the build was started from.
+#[cargo_test]
+fn a_cache_ca_is_given_to_buck2() {
+    require_buck!();
+    let p = workspace("foo", "45").file("ca.pem", "").build();
+    // The cache here speaks no TLS: the build fails, after the config is written.
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "grpcs://127.0.0.1:9092")
+        .env("BARGO_CACHE_CA", "ca.pem")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] buck2 failed[..]")
+        .run();
+    let config = p.read_file("target/bargo/.buckconfig");
+    let want = format!("tls_ca_certs = {}\n", p.root().join("ca.pem").display());
+    assert!(config.contains(&want), "{config}");
+}
+
+#[cargo_test]
+fn a_missing_cache_ca_is_an_error() {
+    require_buck!();
+    let p = workspace("foo", "44").build();
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "grpcs://127.0.0.1:9092")
+        .env("BARGO_CACHE_CA", p.root().join("nope.pem"))
+        .with_status(101)
+        .with_stderr_contains("[..]nope.pem[..]")
+        .run();
+}
+
 /// A copy of a package, in another repository, starts from what the
 /// package's source was learned to read: its script is keyed as before at
 /// once, and comes from the cache instead of running again to be learned.
