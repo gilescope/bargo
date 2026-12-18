@@ -55,7 +55,7 @@ pub(super) const WITNESS_LOAD_ENV: &str = if cfg!(target_os = "macos") {
 /// The operating system and the developer tools. These are not hashed: like
 /// the toolchain, they are taken to be the same for everyone on the machine.
 #[cfg(target_os = "macos")]
-const SYSTEM: &[&str] = &[
+pub(super) const SYSTEM: &[&str] = &[
     "/System",
     "/usr",
     "/bin",
@@ -69,7 +69,7 @@ const SYSTEM: &[&str] = &[
 /// The kernel's own files (`/proc`, `/sys`) besides. The Nix store is named
 /// by content, as the toolchain is by version.
 #[cfg(not(target_os = "macos"))]
-const SYSTEM: &[&str] = &[
+pub(super) const SYSTEM: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
