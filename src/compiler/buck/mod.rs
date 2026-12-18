@@ -1072,12 +1072,12 @@ fn run_buck2(
         if !denied.is_empty() {
             return Ok(Round::Denied(denied));
         }
-        // Failures of actions the cache ran, which kept their reports where
-        // only their output reaches: buck2 prints it once per failure and
-        // again in its summary, so a report may come twice.
-        for line in stderr.lines() {
-            if let Some((_, rest)) = line.split_once(action::FAILURE_LINE) {
-                action::restore_failure(root, rest)?;
+        // A cache that executes keeps a failed action's files where bargo
+        // cannot read them: the action printed them instead.
+        if this_cache().executes {
+            let built = |unit: &str| units.contains_key(unit);
+            for skipped in action::restore_failures(root, &stderr, built)? {
+                gctx.shell().warn(format!("{skipped:#}"))?;
             }
         }
         if root.join(action::FAILED).is_dir() {

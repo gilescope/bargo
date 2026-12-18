@@ -1764,20 +1764,60 @@ fn write_failure(
 /// returns no output of a failed action, only what it printed.
 pub(super) const FAILURE_LINE: &str = "bargo-failed\t";
 
-/// `output`'s failure as one [`FAILURE_LINE`].
+/// The longest [`FAILURE_LINE`]: under the 64 KiB EarthBuild keeps of a
+/// step's output, with room for what else the action printed.
+const FAILURE_LINE_MAX: usize = 48 << 10;
+
+/// `output`'s failure as one [`FAILURE_LINE`] of at most [`FAILURE_LINE_MAX`]
+/// bytes: a longer stream loses its middle, as its start holds the first
+/// error and its end the summary. Not byte for byte: output that is not
+/// UTF-8 is read lossily.
 fn failure_line(unit: &str, output: &std::process::Output) -> CargoResult<String> {
-    let failure = serde_json::json!({
-        "unit": unit,
-        "status": raw_status(output.status),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
-    });
-    Ok(format!("{FAILURE_LINE}{failure}"))
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Escaping can grow text up to six times, so shrink until it fits.
+    let mut keep = FAILURE_LINE_MAX / 2;
+    loop {
+        let failure = serde_json::json!({
+            "unit": unit,
+            "status": raw_status(output.status),
+            "stdout": snip(&stdout, keep),
+            "stderr": snip(&stderr, keep),
+        });
+        let line = format!("{FAILURE_LINE}{failure}");
+        if line.len() <= FAILURE_LINE_MAX || keep == 0 {
+            return Ok(line);
+        }
+        keep /= 2;
+    }
 }
 
-/// Keeps a failure carried by a [`FAILURE_LINE`] (`line` is what follows it)
-/// in `project` as [`save_failure`] would have.
-pub(super) fn restore_failure(project: &Path, line: &str) -> CargoResult<()> {
+/// `text` with its middle cut out when it is longer than `keep` bytes.
+fn snip(text: &str, keep: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= keep {
+        return text.into();
+    }
+    let head = text.floor_char_boundary(keep / 2);
+    let tail = text.ceil_char_boundary(text.len() - keep / 2);
+    let snipped = tail - head;
+    format!(
+        "{}[... {snipped} bytes snipped ...]{}",
+        &text[..head],
+        &text[tail..]
+    )
+    .into()
+}
+
+/// Keeps every failure that buck2's `output` reports in a [`FAILURE_LINE`]
+/// in `project`, as [`save_failure`] would have. A failing script's output
+/// is in `output` too, so a line is taken only at a line's start (past
+/// buck2's indent), well formed and for a unit of this build (`built`);
+/// what looked like a report and was not is returned, to be said.
+pub(super) fn restore_failures(
+    project: &Path,
+    output: &str,
+    built: impl Fn(&str) -> bool,
+) -> CargoResult<Vec<anyhow::Error>> {
     #[derive(serde::Deserialize)]
     struct Failure {
         unit: String,
@@ -1785,25 +1825,39 @@ pub(super) fn restore_failure(project: &Path, line: &str) -> CargoResult<()> {
         stdout: String,
         stderr: String,
     }
-    let f: Failure = serde_json::from_str(line).context("a failed action's report")?;
-    // A file name: what the action printed must not choose a path.
-    let named = !f.unit.is_empty()
-        && f.unit
+    let parse = |report: &str| -> CargoResult<Failure> {
+        let f: Failure = serde_json::from_str(report).context("a failed action's report")?;
+        // A file name: what the action printed must not choose a path.
+        let named = f
+            .unit
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    if !named || f.unit.starts_with('.') {
-        bail!(
-            "a failed action reported the unit `{}`, which is not a unit's name",
-            f.unit
-        );
+        if !named || f.unit.is_empty() || f.unit.starts_with('.') || !built(&f.unit) {
+            bail!(
+                "a failed action's report names `{}`, not a unit of this build",
+                f.unit
+            );
+        }
+        Ok(f)
+    };
+    let mut skipped = Vec::new();
+    // buck2 prints a failure once and again in its summary: twice is once.
+    for line in output.lines() {
+        let Some(report) = line.trim_start().strip_prefix(FAILURE_LINE) else {
+            continue;
+        };
+        match parse(report) {
+            Ok(f) => write_failure(
+                project,
+                &f.unit,
+                f.stdout.as_bytes(),
+                f.stderr.as_bytes(),
+                f.status,
+            )?,
+            Err(e) => skipped.push(e),
+        }
     }
-    write_failure(
-        project,
-        &f.unit,
-        f.stdout.as_bytes(),
-        f.stderr.as_bytes(),
-        f.status,
-    )
+    Ok(skipped)
 }
 
 /// `status` as the operating system reported it, from which
@@ -2148,13 +2202,73 @@ mod tests {
         save_failure(saved_at, "u", &output).unwrap();
         let line = failure_line("u", &output).unwrap();
         assert!(!line.contains('\n'), "one line: {line}");
-        let rest = line.split_once(FAILURE_LINE).unwrap().1;
-        restore_failure(carried.path(), rest).unwrap();
+        let skipped = restore_failures(carried.path(), &line, |_| true).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
         for file in [STDOUT, STDERR, STATUS] {
             let name = format!("u.{file}");
             let read = |at: &Path| std::fs::read(at.join(FAILED).join(&name)).unwrap();
             assert_eq!(read(saved.path()), read(carried.path()), "{name}");
         }
+    }
+
+    /// EarthBuild cuts a step's output at 64 KiB: a longer report would be
+    /// cut short and not parse. The start holds the first error, the end
+    /// cargo's summary, so the middle goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_failure_is_snipped_in_the_middle() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut stderr = b"FIRST ".to_vec();
+        stderr.extend(std::iter::repeat_n(b"\xc3\xa9\n".as_slice(), 50_000).flatten());
+        stderr.extend_from_slice(b" LAST");
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: vec![b'"'; 100_000],
+            stderr,
+        };
+        let line = failure_line("u", &output).unwrap();
+        assert!(line.len() <= FAILURE_LINE_MAX, "{} bytes", line.len());
+        let carried = tempfile::tempdir().unwrap();
+        restore_failures(carried.path(), &line, |_| true).unwrap();
+        let stderr = std::fs::read_to_string(carried.path().join(FAILED).join("u.stderr")).unwrap();
+        assert!(stderr.starts_with("FIRST é"), "{}", &stderr[..20]);
+        assert!(stderr.ends_with("é\n LAST"));
+        assert!(stderr.contains(" bytes snipped ...]"));
+        let stdout = std::fs::read_to_string(carried.path().join(FAILED).join("u.stdout")).unwrap();
+        assert!(stdout.contains(" bytes snipped ...]"));
+    }
+
+    /// A failing script's output passes through to buck2's, so a line that
+    /// looks like a report may not be one: only a well-formed report, at the
+    /// start of a line, for a unit of this build, is kept; the rest is said.
+    #[cfg(unix)]
+    #[test]
+    fn only_reports_of_this_build_s_units_are_kept() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let failed = |unit| std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: format!("error from {unit}\n").into_bytes(),
+        };
+        let line = |unit| failure_line(unit, &failed(unit)).unwrap();
+        let mut output = vec![
+            format!("    {}", line("u")),
+            format!("{FAILURE_LINE}junk"),
+            format!("x {}", line("v")),
+            line("other"),
+            line("u"),
+        ];
+        output.extend(["../x", "a/b", ".h", ""].map(line));
+        let project = tempfile::tempdir().unwrap();
+        let built = |unit: &str| ["u", "v", "../x", "a/b", ".h", ""].contains(&unit);
+        let skipped = restore_failures(project.path(), &output.join("\n"), built).unwrap();
+        assert_eq!(skipped.len(), 6, "{skipped:?}");
+        let mut kept: Vec<_> = std::fs::read_dir(project.path().join(FAILED))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["u.status", "u.stderr", "u.stdout"]);
     }
 
     #[test]
