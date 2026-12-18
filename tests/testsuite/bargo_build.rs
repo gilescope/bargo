@@ -155,6 +155,16 @@ fn build_records_how_long_each_unit_took() {
             "no `{key}` in:\n{text}"
         );
     }
+    // Each crate's source size, counted as the build started, beside: by
+    // the job broker, which only Unix has.
+    #[cfg(unix)]
+    {
+        let key = "util util lib Build dev";
+        assert!(
+            text.contains(&format!("[sizes.\"{key}\"]")),
+            "no size of `{key}` in:\n{text}"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -186,7 +196,7 @@ fn failed_build_still_records_what_ran() {
     // Ended at its first error: its time is not its build's.
     let failed = "app app bin Build dev";
     assert!(
-        !text.contains(failed),
+        !text.contains(&format!("[unit.\"{failed}\"]")),
         "`{failed}`, which failed, in:\n{text}"
     );
 }
@@ -3750,6 +3760,72 @@ fn bargo_installed_elsewhere_hits_cache() {
         .run();
     b.process(b.bin("app"))
         .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+}
+
+#[cargo_test]
+fn buck2_crawls_the_project_rather_than_watch_it() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    buck(&p, "build").run();
+    // macOS's file events report buck2's own writes in buck-out as a missed
+    // change at the project's root, and buck2 then drops all it knew: every
+    // no-op build analysed every target again, some 3.5 s.
+    p.process("buck2")
+        .cwd(p.root().join("target/bargo"))
+        .args(&["--no-buckd", "audit", "config", "buck2.file_watcher"])
+        .with_stdout_contains("[..]fs_hash_crawler[..]")
+        .run();
+}
+
+/// buck2 reads its file watcher only when its daemon starts: a daemon started
+/// before bargo chose the crawler kept watching, and cleared its graph on
+/// every build, until something else restarted it.
+#[cargo_test]
+fn daemon_started_with_other_settings_is_restarted() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    buck(&p, "build").run();
+    let project = p.root().join("target/bargo");
+    let buckd = || {
+        let mut e = p.process("buck2");
+        e.cwd(&project);
+        e
+    };
+    // Under the test's HOME, as the daemon was started, else it is not
+    // found, and outlives the test holding what pipes it inherited.
+    struct Kill<'a>(&'a Project, &'a Path);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .process("buck2")
+                .cwd(self.1)
+                .arg("kill")
+                .exec_with_output();
+        }
+    }
+    let _kill = Kill(&p, &project);
+    // A daemon as an older bargo left it: started without these settings.
+    let config = project.join(".buckconfig");
+    let ours = std::fs::read_to_string(&config).unwrap();
+    let older: String = ours
+        .lines()
+        .filter(|l| !l.starts_with("file_watcher") && !l.starts_with("daemon_buster"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&config, older).unwrap();
+    buckd().args(&["server"]).run();
+    // test-support shows `\` as `/`: status's escaped quotes read `/"`.
+    buckd()
+        .args(&["status"])
+        .with_stdout_contains(r#"[..]daemon_buster/":null[..]"#)
+        .run();
+
+    buck(&p, "build").env("BARGO_BUCK2_ARGS", "").run();
+    buckd()
+        .args(&["status"])
+        .with_stdout_contains(r#"[..]daemon_buster/":/"1/"[..]"#)
         .run();
 }
 

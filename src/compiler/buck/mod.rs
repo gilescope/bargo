@@ -54,6 +54,8 @@ use std::net::ToSocketAddrs as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -503,6 +505,8 @@ fn build(
             &docs,
             &unconfined,
         )?;
+        // Shared with the thread finding priorities, not copied for it.
+        let graph = Arc::new(graph);
         write_project(runner, project, cache.as_ref(), &graph)?;
         recorder.ready()?;
         let failed = project.join(action::FAILED);
@@ -520,7 +524,8 @@ fn build(
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
-        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full)? {
+        let sizes = &recorder.sizes;
+        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full, sizes)? {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -799,10 +804,11 @@ fn roots(units: &BTreeMap<String, &Unit>) -> Vec<priority::Root> {
 fn run_buck2(
     runner: &BuildRunner<'_, '_>,
     root: &Path,
-    graph: &Value,
+    graph: &Arc<Value>,
     units: &BTreeMap<String, &Unit>,
     targets: &[&str],
     full: impl Fn(&str) -> bool,
+    sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
@@ -825,12 +831,18 @@ fn run_buck2(
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
-            // Found on the broker's thread, while buck2 starts: some 0.4 s
-            // of reading directories for midnight-node's 1427 crates.
-            let (graph, roots) = (graph.clone(), roots(units));
+            // Found on a thread of their own while buck2 starts: some 0.4 s
+            // of reading directories for midnight-node's 1427 crates when no
+            // size is recorded; the broker serves who comes first meanwhile.
+            let (graph, roots, sizes) = (Arc::clone(graph), roots(units), Arc::clone(sizes));
             let record = gctx.cargo_home().as_path_unlocked().join(durations::FILE);
             let priorities = move || {
-                let costs = priority::costs(&roots, &durations::read(&record));
+                let (times, recorded) = durations::read(&record, durations::now());
+                let (costs, sized) = priority::costs(&roots, &times, &recorded);
+                sizes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(sized);
                 priority::priorities(&graph, &costs)
             };
             Some(priority::Broker::start(root, &jobserver.path, priorities)?)
@@ -2466,6 +2478,16 @@ fn write_project(
          # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
          # under load slows each compiler 1.4-1.75x; cargo does not lower them.\n\
          macos_qos_class = skip_lowering\n\
+         # buck2's default watcher, on macOS, takes its own writes in\n\
+         # buck-out for a missed change at the root, and drops all it knew:\n\
+         # every no-op build analysed every target again. Set on every system\n\
+         # alike: the project holds only bargo's generated files, the unit\n\
+         # graph the largest, quick to hash on each build.\n\
+         file_watcher = fs_hash_crawler\n\
+         # buck2 reads file_watcher only when its daemon starts, and does not\n\
+         # restart one started with another; it does for this. Bump it when\n\
+         # file_watcher changes.\n\
+         daemon_buster = 1\n\
          \n\
          [project]\n\
          ignore = buck-out\n\
