@@ -600,11 +600,28 @@ fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
     reason = "the wrapper runs without a `GlobalContext` to read the environment through"
 )]
 fn side_file(project: &str, file: &str) -> CargoResult<Vec<u8>> {
-    let name = file.trim_start_matches(".bargo/").to_uppercase();
-    match std::env::var_os(format!("BARGO_SIDE_{name}")) {
+    match std::env::var_os(side_env(file)) {
         Some(value) => Ok(path_file_bytes(&value)),
         None => paths::read_bytes(&Path::new(project).join(file)),
     }
+}
+
+/// The variable a side file's value travels in when the cache executes.
+fn side_env(file: &str) -> String {
+    format!(
+        "BARGO_SIDE_{}",
+        file.trim_start_matches(".bargo/").to_uppercase()
+    )
+}
+
+/// Whether this action runs where the cache put it, not in buck2's project:
+/// its side files came in its environment.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the wrapper runs without a `GlobalContext` to read the environment through"
+)]
+fn run_by_the_cache() -> bool {
+    std::env::var_os(side_env(WORKSPACE_FILE)).is_some()
 }
 
 /// The shell's PATH as [`path_file`] reads it.
@@ -1230,6 +1247,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         && let Some(unit) = &unit
     {
         save_failure(project, unit, &output)?;
+        if run_by_the_cache() {
+            // Kept where bargo cannot look: said instead.
+            writeln!(std::io::stderr().lock(), "{}", failure_line(unit, &output)?)?;
+        }
     }
     if objects_dropped && output.status.success() {
         drop_objects(&out)?;
@@ -1696,12 +1717,78 @@ pub(super) fn with_stdout(stdout: &[u8], stderr: &[u8]) -> CargoResult<Vec<u8>> 
 /// Keeps what a failed action printed and how it ended, for bargo to report
 /// as cargo would: buck2 keeps no output of a failed action.
 fn save_failure(project: &str, unit: &str, output: &std::process::Output) -> CargoResult<()> {
-    let failed = Path::new(project).join(FAILED);
+    let status = raw_status(output.status);
+    write_failure(
+        Path::new(project),
+        unit,
+        &output.stdout,
+        &output.stderr,
+        status,
+    )
+}
+
+fn write_failure(
+    project: &Path,
+    unit: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+    status: i64,
+) -> CargoResult<()> {
+    let failed = project.join(FAILED);
     paths::create_dir_all(&failed)?;
-    write(&failed.join(format!("{unit}.{STDOUT}")), &output.stdout)?;
-    write(&failed.join(format!("{unit}.{STDERR}")), &output.stderr)?;
-    let status = raw_status(output.status).to_string();
-    write(&failed.join(format!("{unit}.{STATUS}")), status.as_bytes())
+    write(&failed.join(format!("{unit}.{STDOUT}")), stdout)?;
+    write(&failed.join(format!("{unit}.{STDERR}")), stderr)?;
+    write(
+        &failed.join(format!("{unit}.{STATUS}")),
+        status.to_string().as_bytes(),
+    )
+}
+
+/// Starts a line of an action's output carrying its failure, when it ran
+/// where bargo cannot read what [`save_failure`] kept: a cache that executes
+/// returns no output of a failed action, only what it printed.
+pub(super) const FAILURE_LINE: &str = "bargo-failed\t";
+
+/// `output`'s failure as one [`FAILURE_LINE`].
+fn failure_line(unit: &str, output: &std::process::Output) -> CargoResult<String> {
+    let failure = serde_json::json!({
+        "unit": unit,
+        "status": raw_status(output.status),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    });
+    Ok(format!("{FAILURE_LINE}{failure}"))
+}
+
+/// Keeps a failure carried by a [`FAILURE_LINE`] (`line` is what follows it)
+/// in `project` as [`save_failure`] would have.
+pub(super) fn restore_failure(project: &Path, line: &str) -> CargoResult<()> {
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        unit: String,
+        status: i64,
+        stdout: String,
+        stderr: String,
+    }
+    let f: Failure = serde_json::from_str(line).context("a failed action's report")?;
+    // A file name: what the action printed must not choose a path.
+    let named = !f.unit.is_empty()
+        && f.unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if !named || f.unit.starts_with('.') {
+        bail!(
+            "a failed action reported the unit `{}`, which is not a unit's name",
+            f.unit
+        );
+    }
+    write_failure(
+        project,
+        &f.unit,
+        f.stdout.as_bytes(),
+        f.stderr.as_bytes(),
+        f.status,
+    )
 }
 
 /// `status` as the operating system reported it, from which
@@ -2010,6 +2097,33 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// A cache that executes runs an action where bargo cannot read the
+    /// files it keeps of a failure, so the failure travels as a line of its
+    /// output, and becomes the same files.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_printed_as_a_line_is_the_failure_saved() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"out\nline two\n".to_vec(),
+            stderr: b"{\"rendered\":\"error[E0425]: x\\n\"}\n".to_vec(),
+        };
+        let saved = tempfile::tempdir().unwrap();
+        let carried = tempfile::tempdir().unwrap();
+        let saved_at = saved.path().to_str().unwrap();
+        save_failure(saved_at, "u", &output).unwrap();
+        let line = failure_line("u", &output).unwrap();
+        assert!(!line.contains('\n'), "one line: {line}");
+        let rest = line.split_once(FAILURE_LINE).unwrap().1;
+        restore_failure(carried.path(), rest).unwrap();
+        for file in [STDOUT, STDERR, STATUS] {
+            let name = format!("u.{file}");
+            let read = |at: &Path| std::fs::read(at.join(FAILED).join(&name)).unwrap();
+            assert_eq!(read(saved.path()), read(carried.path()), "{name}");
+        }
     }
 
     #[test]

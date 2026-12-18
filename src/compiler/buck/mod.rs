@@ -1072,6 +1072,14 @@ fn run_buck2(
         if !denied.is_empty() {
             return Ok(Round::Denied(denied));
         }
+        // Failures of actions the cache ran, which kept their reports where
+        // only their output reaches: buck2 prints it once per failure and
+        // again in its summary, so a report may come twice.
+        for line in stderr.lines() {
+            if let Some((_, rest)) = line.split_once(action::FAILURE_LINE) {
+                action::restore_failure(root, rest)?;
+            }
+        }
         if root.join(action::FAILED).is_dir() {
             // Units failed: reported as cargo reports them.
             return Ok(Round::Failed(read_report(&report).unwrap_or_default()));
