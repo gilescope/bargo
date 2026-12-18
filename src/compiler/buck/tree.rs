@@ -398,6 +398,10 @@ mod tests {
         write(".gitignore", "/target\n*.log\nign/\n");
         write("src/lib.rs", "pub fn a() {}\n");
         write("src/staged.rs", "staged\n");
+        // A build's directory, by its tag, though committed.
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55";
+        write("src/out/CACHEDIR.TAG", tag);
+        write("src/out/tracked.rs", "built\n");
         let git = |args: &[&str]| {
             let ok = Command::new("git")
                 .args(args)
@@ -423,5 +427,6 @@ mod tests {
         assert_eq!(from_git, read);
         assert!(read.contains_key("x.log") && read.contains_key("ign/inside.rs"));
         assert!(!read.keys().any(|p| p.starts_with("target")));
+        assert!(!read.keys().any(|p| p.starts_with("src/out")));
     }
 }
