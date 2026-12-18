@@ -694,6 +694,42 @@ fn build_script_env_is_learned() {
     p.process(p.bin("setting")).with_stdout_data("two\n").run();
 }
 
+/// A script that fails without a variable it says it reads, as openssl-sys
+/// does without `OPENSSL_NO_VENDOR` where OpenSSL cannot be built: cargo
+/// gives it the variable, so bargo runs it again with it, as it would had
+/// the script succeeded.
+#[cargo_test]
+fn a_script_that_fails_without_a_variable_it_reads_gets_it() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "needs"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_NEEDED");
+                    let value = std::env::var("BARGO_TEST_NEEDED").expect("BARGO_TEST_NEEDED");
+                    println!("cargo::rustc-env=NEEDED={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("NEEDED")); }"#,
+        )
+        .build();
+    buck(&p, "build").env("BARGO_TEST_NEEDED", "yes").run();
+    p.process(p.bin("needs")).with_stdout_data("yes\n").run();
+}
+
 #[cargo_test]
 fn plaintext_cache_on_another_host_is_refused() {
     require_buck!();

@@ -97,7 +97,7 @@ pub(super) fn what_ran(root: &Path, buck2_args: &str) -> CargoResult<BTreeMap<St
 /// What a failed action printed and how it ended, by unit name.
 pub(super) struct Failure {
     status: ExitStatus,
-    stdout: Vec<u8>,
+    pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
 }
 
