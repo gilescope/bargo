@@ -2164,6 +2164,65 @@ mod tests {
     use super::outlived_the_cache;
     use cargo_util::ProcessBuilder;
 
+    /// Paths in a command become references to the units whose output
+    /// directory they are in: the longest directory that ends where a path
+    /// part does, and a dependency's `.rmeta` from its metadata action.
+    #[test]
+    fn paths_in_a_command_name_the_unit_whose_output_they_are_in() {
+        let dir = |path: &str, unit, inside| super::OutDir {
+            path: path.to_owned(),
+            unit,
+            inside,
+        };
+        let script = Some(super::action::SCRIPT_OUT_DIR);
+        let mut out_dirs = vec![
+            dir("/t/build/a/H1/out", "a", None),
+            dir("/t/build/b/H3", "b", None),
+            dir("/t/build/b/H3/sub", "s", script),
+        ];
+        out_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.path.len()));
+        let prefix = super::common_prefix(out_dirs.iter().map(|dir| dir.path.as_str()));
+        let metas = std::collections::BTreeMap::from([("a", "a-meta".to_owned())]);
+        let rewrite = |s: &str| {
+            let mut paths = super::Rewriter {
+                root: "/ws",
+                out_dirs: &out_dirs,
+                prefix: &prefix,
+                own: "x",
+                metas: &metas,
+                metadata_only: false,
+                deps: Vec::new(),
+            };
+            (paths.rewrite(s), paths.deps)
+        };
+        use serde_json::json;
+        assert_eq!(
+            rewrite("--extern a=/t/build/a/H1/out/liba.rmeta"),
+            (json!(["--extern a=", 0, "/liba.rmeta"]), vec!["a-meta"])
+        );
+        assert_eq!(
+            rewrite("/t/build/a/H1/out:/t/build/b/H3=/ws/src"),
+            (
+                json!([
+                    0,
+                    ":",
+                    1,
+                    "=$ROOT/src".replace("$ROOT", super::action::ROOT)
+                ]),
+                vec!["a", "b"]
+            )
+        );
+        let sod = super::action::SCRIPT_OUT_DIR;
+        assert_eq!(
+            rewrite("/t/build/b/H3/sub/x.rs"),
+            (json!([0, format!("/{sod}/x.rs")]), vec!["s"])
+        );
+        assert_eq!(
+            rewrite("/t/build/b/H3subx /t/build/c"),
+            (json!(["/t/build/b/H3subx /t/build/c"]), vec![])
+        );
+    }
+
     #[test]
     fn a_daemon_that_outlived_the_cache_s_copy_is_recognised() {
         let stderr = "Action failed: root//:num-traits-build-script-build-6306 (rustc ...)\n\
