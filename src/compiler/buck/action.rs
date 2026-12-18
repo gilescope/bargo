@@ -594,7 +594,7 @@ fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
 
 /// One of the side files in buck2's project, or under remote execution the
 /// action's `BARGO_SIDE_<NAME>`: a remote executor has no such files, and
-/// gets their values in its key instead (experimental).
+/// gets their values in its key instead.
 fn side_file(project: &str, file: &str) -> CargoResult<Vec<u8>> {
     let name = file.trim_start_matches(".bargo/").to_uppercase();
     match std::env::var_os(format!("BARGO_SIDE_{name}")) {
@@ -905,7 +905,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             format!("{project}/.bargo"),
         ];
         // Absent under remote execution, which gets its side files in the
-        // environment (experimental).
+        // environment.
         let side = Path::new(project).join(".bargo");
         if side.exists() {
             given.push(real(&side)?);

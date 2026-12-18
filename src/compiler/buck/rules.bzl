@@ -11,7 +11,7 @@
 
 UnitInfo = provider(fields = ["out"])
 
-# Experimental: under remote execution the executor has none of the side files
+# When the cache executes, the executor has none of the side files
 # in `.bargo`, so their values travel in every action's environment.
 _SIDE = {
     "BARGO_SIDE_" + name.upper(): read_root_config("bargo", "side_" + name, "")
