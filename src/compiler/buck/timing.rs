@@ -77,8 +77,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// Puts each tool's time, from its token to its end, in this machine's
-    /// record ([`durations`]): before a failure is reported, so a build that
+    /// Puts each tool's time, from its token to its end, and the sizes the
+    /// broker counted, in this machine's record ([`durations`]): before a failure is reported, so a build that
     /// fails late still keeps what it measured. Not that of a unit in
     /// `failed`, which ended at its first error.
     pub(super) fn record<T>(

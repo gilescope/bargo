@@ -155,6 +155,12 @@ fn build_records_how_long_each_unit_took() {
             "no `{key}` in:\n{text}"
         );
     }
+    // Each crate's source size, counted as the build started, beside.
+    let key = "util util lib Build dev";
+    assert!(
+        text.contains(&format!("[sizes.\"{key}\"]")),
+        "no size of `{key}` in:\n{text}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3782,16 +3788,20 @@ fn daemon_started_with_other_settings_is_restarted() {
         e.cwd(&project);
         e
     };
-    struct Kill<'a>(&'a Path);
+    // Under the test's HOME, as the daemon was started, else it is not
+    // found, and outlives the test holding what pipes it inherited.
+    struct Kill<'a>(&'a Project, &'a Path);
     impl Drop for Kill<'_> {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("buck2")
+            let _ = self
+                .0
+                .process("buck2")
+                .cwd(self.1)
                 .arg("kill")
-                .current_dir(self.0)
-                .output();
+                .exec_with_output();
         }
     }
-    let _kill = Kill(&project);
+    let _kill = Kill(&p, &project);
     // A daemon as an older bargo left it: started without these settings.
     let config = project.join(".buckconfig");
     let ours = std::fs::read_to_string(&config).unwrap();
@@ -3802,6 +3812,7 @@ fn daemon_started_with_other_settings_is_restarted() {
         .collect();
     std::fs::write(&config, older).unwrap();
     buckd().args(&["server"]).run();
+    // test-support shows `\` as `/`: status's escaped quotes read `/"`.
     buckd()
         .args(&["status"])
         .with_stdout_contains(r#"[..]daemon_buster/":null[..]"#)

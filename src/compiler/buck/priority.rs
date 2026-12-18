@@ -89,8 +89,8 @@ pub(super) type Root = (String, PathBuf, PathBuf, String);
 /// (`times`, in seconds, by key), or else its crate's source size at the
 /// rate of this build's timed units; in bytes when none was timed. Either is
 /// closer than cargo's one cost for all. A size is the `recorded` one, else
-/// counted, and only when some unit is untimed: the counted are returned,
-/// by key, to be recorded.
+/// counted, and only when some unit is untimed: those counted whole are
+/// returned, by key, to be recorded; one not wholly read costs what was.
 pub(super) fn costs(
     roots: &[Root],
     times: &BTreeMap<String, f64>,
@@ -108,8 +108,10 @@ pub(super) fn costs(
                     let size = *by_path
                         .entry(path)
                         .or_insert_with(|| source_size(path, package));
-                    sized.insert(key.clone(), size);
-                    size
+                    if let Ok(size) = size {
+                        sized.insert(key.clone(), size);
+                    }
+                    size.unwrap_or_else(|read| read)
                 }
             };
             sizes.insert(key, size);
@@ -131,10 +133,12 @@ pub(super) fn costs(
     let ms = |secs: f64| (secs * 1000.0).round() as u64;
     let mut costs = BTreeMap::new();
     for (name, _, _, key) in roots {
+        // Sized above whenever some unit is untimed, as this one is.
+        let size = || sizes.get(key).copied().unwrap_or_default();
         let cost = match (times.get(key), rate) {
             (Some(secs), _) => ms(*secs),
-            (None, Some(rate)) => ms(sizes.get(key).copied().unwrap_or_default() as f64 * rate),
-            (None, None) => sizes.get(key).copied().unwrap_or_default(),
+            (None, Some(rate)) => ms(size() as f64 * rate),
+            (None, None) => size(),
         };
         costs.insert(name.clone(), cost);
         if let Some(secs) = times.get(&format!("{key}{}", super::durations::META_KEY)) {
@@ -149,9 +153,14 @@ pub(super) fn costs(
 /// another package's or a build's; any other root, as `src/bin/a.rs` or
 /// `tests/x.rs`, counts itself and its own directory (`src/bin/a/`), as its
 /// neighbours are other crates. A root in `package`'s own directory, as
-/// `build.rs` is, counts alone.
-pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
-    let file = || std::fs::metadata(root).map_or(0, |m| m.len());
+/// `build.rs` is, counts alone. `Err` holds what was read when something
+/// there could not be, a missing path aside.
+pub(super) fn source_size(root: &Path, package: &Path) -> Result<u64, u64> {
+    let file = || match std::fs::metadata(root) {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(_) => Err(0),
+    };
     let Some(dir) = root.parent().filter(|dir| *dir != package) else {
         return file();
     };
@@ -159,8 +168,11 @@ pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
     if !matches!(name, Some("lib.rs" | "main.rs")) {
         let own = root
             .file_stem()
-            .map_or(0, |stem| rust_bytes(&dir.join(stem)));
-        return file() + own;
+            .map_or(Ok(0), |stem| rust_bytes(&dir.join(stem)));
+        return match (file(), own) {
+            (Ok(a), Ok(b)) => Ok(a + b),
+            (a, b) => Err(a.unwrap_or_else(|a| a) + b.unwrap_or_else(|b| b)),
+        };
     }
     rust_bytes(dir)
 }
@@ -168,22 +180,33 @@ pub(super) fn source_size(root: &Path, package: &Path) -> u64 {
 /// Bytes of Rust in `dir` and below, but not in `bin/`, `target/` or
 /// another package. A link to a file counts; one to a directory is not
 /// followed, as it may lead anywhere. One read of each directory, and one
-/// `stat` beside it of each Rust file, are all it asks of the system.
-fn rust_bytes(dir: &Path) -> u64 {
+/// `stat` beside it of each Rust file, are all it asks of the system. `Err`
+/// holds what was read when something could not be, a missing path aside.
+fn rust_bytes(dir: &Path) -> Result<u64, u64> {
     let mut size = 0;
+    let mut whole = true;
     let mut dirs = vec![(dir.to_owned(), true)];
     'dirs: while let Some((dir, top)) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                whole &= e.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
         };
         let (mut here, mut below) = (0, Vec::new());
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                whole = false;
+                continue;
+            };
             let name = entry.file_name();
             // Another package's directory, seen from inside it.
             if !top && name == "Cargo.toml" {
                 continue 'dirs;
             }
             let Ok(kind) = entry.file_type() else {
+                whole = false;
                 continue;
             };
             if kind.is_dir() {
@@ -196,13 +219,18 @@ fn rust_bytes(dir: &Path) -> u64 {
                 } else {
                     entry.metadata()
                 };
-                here += meta.ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+                match meta {
+                    Ok(meta) if meta.is_file() => here += meta.len(),
+                    // A link to nothing, or to a directory.
+                    Ok(_) => {}
+                    Err(e) => whole &= e.kind() == std::io::ErrorKind::NotFound,
+                }
             }
         }
         size += here;
         dirs.append(&mut below);
     }
-    size
+    if whole { Ok(size) } else { Err(size) }
 }
 
 /// Gives the build's jobserver tokens out by priority, for as long as it lives.
@@ -270,7 +298,8 @@ impl Broker {
                 let priority = found.get(&unit).copied().unwrap_or(1);
                 queue.insert((Reverse(priority), arrival), (unit, stream));
             }
-            let _ = finding.priorities.set(found);
+            let set = finding.priorities.set(found);
+            debug_assert!(set.is_ok(), "priorities found twice");
         });
         let accepting = Arc::clone(&shared);
         std::thread::spawn(move || accept(&listener, &accepting));
@@ -315,7 +344,8 @@ impl Drop for Broker {
     }
 }
 
-/// Queues each unit that asks for a token, by its priority.
+/// Queues each unit that asks for a token, by its priority: by arrival
+/// until the priorities are found.
 fn accept(listener: &UnixListener, shared: &Shared) {
     for (arrival, stream) in (0u64..).zip(listener.incoming()) {
         if shared.stop.load(Ordering::SeqCst) {
@@ -479,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_unit_is_not_sized_when_the_record_has_a_rate() {
+    fn a_recorded_size_is_not_counted_again() {
         let dir = tempfile::tempdir().unwrap();
         let package = dir.path().to_owned();
         let crate_of = |name: &str, len: usize| {
@@ -506,6 +536,31 @@ mod tests {
         let times = BTreeMap::from([("ka".to_owned(), 2.0), ("kb".to_owned(), 1.0)]);
         let (_, sized) = costs(&roots, &times, &BTreeMap::new());
         assert!(sized.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_size_not_wholly_read_is_not_recorded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().to_owned();
+        let root = package.join("src/lib.rs");
+        let hidden = package.join("src/m");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(&root, [b' '; 100]).unwrap();
+        std::fs::write(hidden.join("x.rs"), [b' '; 50]).unwrap();
+        let mode = |m| std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read_dir(&hidden).is_ok() {
+            mode(0o755).unwrap();
+            eprintln!("skipping: a directory without permissions is still read here, as root");
+            return;
+        }
+        let roots = [("a".to_owned(), root, package.clone(), "ka".to_owned())];
+        let (_, sized) = costs(&roots, &BTreeMap::new(), &BTreeMap::new());
+        mode(0o755).unwrap();
+        // Counted again next build, rather than kept short for a week.
+        assert!(sized.is_empty(), "{sized:?}");
     }
 
     #[test]
@@ -536,7 +591,7 @@ mod tests {
         write("gen/real.rs", 30);
         std::os::unix::fs::symlink(package.join("gen/real.rs"), package.join("src/m/gen.rs"))
             .unwrap();
-        let size = |root: &str| source_size(&package.join(root), package);
+        let size = |root: &str| source_size(&package.join(root), package).unwrap();
         assert_eq!(size("src/lib.rs"), 180);
         assert_eq!(size("src/bin/a.rs"), 25);
         assert_eq!(size("tests/x.rs"), 3);
@@ -613,6 +668,29 @@ mod tests {
             order.push(got.recv_timeout(Duration::from_secs(10)).unwrap());
         }
         assert_eq!(order, [("high", b'a'), ("mid", b'b'), ("low", b'c')]);
+
+        // Those who come once they are found are ranked as they come.
+        for (n, unit) in ["low", "high"].into_iter().enumerate() {
+            let (project, sent) = (dir.path().to_owned(), sent.clone());
+            std::thread::spawn(move || {
+                let byte = take(&project, unit).unwrap().expect("a broker");
+                sent.send((unit, byte)).unwrap();
+            });
+            let start = Instant::now();
+            while broker.waiting() <= n {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "waiters never came"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut order = Vec::new();
+        for byte in [b'd', b'e'] {
+            tokens.write_all(&[byte]).unwrap();
+            order.push(got.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+        assert_eq!(order, [("high", b'd'), ("low", b'e')]);
     }
 
     #[test]

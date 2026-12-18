@@ -505,7 +505,7 @@ fn build(
             &docs,
             &unconfined,
         )?;
-        // Shared with the job broker's thread, not copied for it.
+        // Shared with the thread finding priorities, not copied for it.
         let graph = Arc::new(graph);
         write_project(runner, project, cache.as_ref(), &graph)?;
         recorder.ready()?;
@@ -831,13 +831,13 @@ fn run_buck2(
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
-            // Found on the broker's thread, while buck2 starts: some 0.4 s
-            // of reading directories for midnight-node's 1427 crates, when
-            // none was timed; the broker serves who comes first meanwhile.
+            // Found on a thread of their own while buck2 starts: some 0.4 s
+            // of reading directories for midnight-node's 1427 crates when no
+            // size is recorded; the broker serves who comes first meanwhile.
             let (graph, roots, sizes) = (Arc::clone(graph), roots(units), Arc::clone(sizes));
             let record = gctx.cargo_home().as_path_unlocked().join(durations::FILE);
             let priorities = move || {
-                let (times, recorded) = durations::read(&record);
+                let (times, recorded) = durations::read(&record, durations::now());
                 let (costs, sized) = priority::costs(&roots, &times, &recorded);
                 sizes
                     .lock()
@@ -2478,14 +2478,15 @@ fn write_project(
          # buck2 lowers its daemon to QoS utility on macOS by default, which\n\
          # under load slows each compiler 1.4-1.75x; cargo does not lower them.\n\
          macos_qos_class = skip_lowering\n\
-         # The default watcher on macOS takes buck2's own writes in buck-out\n\
-         # for a missed change at the root, and drops all it knew: every\n\
-         # no-op build analysed every target again. The project holds only\n\
-         # bargo's few files, quick to hash on each build.\n\
+         # buck2's default watcher, on macOS, takes its own writes in\n\
+         # buck-out for a missed change at the root, and drops all it knew:\n\
+         # every no-op build analysed every target again. Set on every system\n\
+         # alike: the project holds only bargo's generated files, the unit\n\
+         # graph the largest, quick to hash on each build.\n\
          file_watcher = fs_hash_crawler\n\
-         # buck2 reads the two settings above only when its daemon starts;\n\
-         # a change to this restarts one started with others. Bump it when\n\
-         # they change.\n\
+         # buck2 reads file_watcher only when its daemon starts, and does not\n\
+         # restart one started with another; it does for this. Bump it when\n\
+         # file_watcher changes.\n\
          daemon_buster = 1\n\
          \n\
          [project]\n\
