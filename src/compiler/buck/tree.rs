@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread::JoinHandle;
 
 use anyhow::Context as _;
 use cargo_util::Sha256;
@@ -40,22 +41,64 @@ type Entry = (String, String);
 /// Directories already listed, so that a workspace's packages, each a
 /// directory in it, cost one listing between them.
 #[derive(Default)]
-pub(super) struct Trees {
+pub(crate) struct Trees {
     listed: BTreeMap<PathBuf, BTreeMap<String, Entry>>,
+    /// A listing still being made, on a thread of its own.
+    listing: Option<(PathBuf, JoinHandle<CargoResult<BTreeMap<String, Entry>>>)>,
 }
 
 impl Trees {
+    /// Starts listing `dir` now, on a thread of its own, as `git status`
+    /// walks every directory of a checkout: while cargo resolves, not after.
+    pub(crate) fn listing(dir: &Path) -> Trees {
+        let at = dir.to_owned();
+        let listing = std::thread::spawn(move || list(&at));
+        let listing = Some((dir.to_owned(), listing));
+        Trees {
+            listing,
+            ..Trees::default()
+        }
+    }
+
+    /// Reads `path` again, in whichever listing holds it: it may have
+    /// changed since, or be new, or gone.
+    pub(crate) fn reread(&mut self, path: &Path) -> CargoResult<()> {
+        self.finish_listing()?;
+        let Some((top, files)) = self
+            .listed
+            .iter_mut()
+            .find(|(top, _)| path.starts_with(top))
+        else {
+            return Ok(());
+        };
+        let rel = path.strip_prefix(top).expect("`top` holds `path`");
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        files.remove(&rel);
+        if std::fs::symlink_metadata(path).is_ok() && !skipped(top, &rel) {
+            files.extend(read(path)?.map(|read| (rel, read)));
+        }
+        Ok(())
+    }
+
+    /// Waits for the listing started early, if one was.
+    fn finish_listing(&mut self) -> CargoResult<()> {
+        if let Some((at, listing)) = self.listing.take() {
+            let files = listing
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            self.listed.insert(at, files);
+        }
+        Ok(())
+    }
+
     /// The digest of everything under `dir`: see the module docs.
     pub(super) fn identity(&mut self, dir: &Path) -> CargoResult<String> {
+        self.finish_listing()?;
         let top = self.listed.keys().find(|top| dir.starts_with(top)).cloned();
         let top = match top {
             Some(top) => top,
             None => {
-                let files = match from_git(dir)? {
-                    Some(files) => files,
-                    None => walk(dir, "")?,
-                };
-                self.listed.insert(dir.to_owned(), files);
+                self.listed.insert(dir.to_owned(), list(dir)?);
                 dir.to_owned()
             }
         };
@@ -73,6 +116,14 @@ impl Trees {
             hash.update(id.as_bytes()).update(b"\0");
         }
         Ok(format!("tree-{}", hash.finish_hex()))
+    }
+}
+
+/// Every file under `dir`, by git where it can.
+fn list(dir: &Path) -> CargoResult<BTreeMap<String, Entry>> {
+    match from_git(dir)? {
+        Some(files) => Ok(files),
+        None => walk(dir, ""),
     }
 }
 
@@ -104,7 +155,16 @@ fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
             !name_skipped && !target
         });
     for entry in entries {
-        let entry = entry.with_context(|| format!("failed to read `{}`", start.display()))?;
+        // Gone since it was named, as a directory made under one name and
+        // renamed: it holds nothing now.
+        let gone = |e: &walkdir::Error| {
+            e.io_error()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let entry = match entry {
+            Err(e) if gone(&e) => continue,
+            entry => entry.with_context(|| format!("failed to read `{}`", start.display()))?,
+        };
         if entry.file_type().is_dir() {
             continue;
         }
@@ -368,6 +428,53 @@ mod tests {
         let alone = Trees::default().identity(&top.join("sub")).unwrap();
         assert_eq!(inside, alone);
         assert_ne!(inside, whole);
+    }
+
+    /// A listing started early, on a thread of its own, digests as one
+    /// made when asked for: of the directory, and of one inside it.
+    #[test]
+    fn a_listing_started_early_digests_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        std::fs::create_dir_all(top.join("sub/src")).unwrap();
+        std::fs::write(top.join("a.rs"), "a").unwrap();
+        std::fs::write(top.join("sub/src/lib.rs"), "lib").unwrap();
+        let mut early = Trees::listing(top);
+        let mut late = Trees::default();
+        assert_eq!(early.identity(top).unwrap(), late.identity(top).unwrap());
+        let sub = top.join("sub");
+        assert_eq!(early.identity(&sub).unwrap(), late.identity(&sub).unwrap());
+    }
+
+    /// A file written while the listing is made, as cargo writes its
+    /// lockfile while it resolves, counts once read again.
+    #[test]
+    fn a_file_read_again_counts_as_it_now_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path();
+        std::fs::write(top.join("a.rs"), "a").unwrap();
+        let mut early = Trees::listing(top);
+        let lock = top.join("Cargo.lock");
+        std::fs::write(&lock, "written while listing").unwrap();
+        early.reread(&lock).unwrap();
+        assert_eq!(
+            early.identity(top).unwrap(),
+            Trees::default().identity(top).unwrap()
+        );
+        std::fs::remove_file(&lock).unwrap();
+        early.reread(&lock).unwrap();
+        assert_eq!(
+            early.identity(top).unwrap(),
+            Trees::default().identity(top).unwrap()
+        );
+    }
+
+    /// A directory gone by the time it is walked, as cargo's target
+    /// directory made under another name and renamed, holds nothing.
+    #[test]
+    fn a_directory_gone_before_its_walk_holds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(walk(tmp.path(), "gone").unwrap().is_empty());
     }
 
     /// A named pipe is no source, and reading one blocks until it is written.

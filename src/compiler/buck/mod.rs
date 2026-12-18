@@ -86,6 +86,7 @@ use crate::compiler::FileFlavor;
 use crate::context::GlobalContext;
 use crate::diagnostics::GlobalDiagnosticStats;
 use crate::diagnostics::rules::unused_dependencies;
+use crate::ops::lockfile::LOCKFILE_NAME;
 use crate::util;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::diagnostic_server;
@@ -99,6 +100,7 @@ use crate::workspace::PackageId;
 use crate::workspace::PackageIdSpec;
 use crate::workspace::PackageIdSpecQuery as _;
 use crate::workspace::TargetKind;
+use crate::workspace::Workspace;
 use upstream::ArtifactInfo;
 use upstream::LinkConsumer;
 use upstream::ScriptTargets;
@@ -307,6 +309,13 @@ const FORWARDED_ENV: &[&str] = &[
     "USER",
 ];
 
+/// The workspace's files, listed while cargo resolves the build, unless
+/// buck2 cannot build it; for [`compile`].
+pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
+    let off = ws.gctx().get_env(BACKEND_ENV).is_ok_and(|v| v == "cargo");
+    (action::runner().is_some() && !off).then(|| tree::Trees::listing(ws.root()))
+}
+
 /// Whether this invocation builds with buck2.
 pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
     let gctx = bcx.gctx;
@@ -353,6 +362,7 @@ fn available(gctx: &GlobalContext) -> CargoResult<()> {
 #[tracing::instrument(skip_all)]
 pub(crate) fn compile<'gctx>(
     mut runner: BuildRunner<'_, 'gctx>,
+    listed: Option<tree::Trees>,
 ) -> CargoResult<Compilation<'gctx>> {
     let gctx = runner.bcx.gctx;
     let _lock = gctx.acquire_package_cache_lock(CacheLockMode::Shared)?;
@@ -373,7 +383,7 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
-    let built = build(&runner, &fixed);
+    let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
     let built = built.and_then(|unused| {
@@ -406,6 +416,7 @@ pub(crate) fn compile<'gctx>(
 fn build(
     runner: &BuildRunner<'_, '_>,
     fixed: &Receiver<diagnostic_server::Message>,
+    mut trees: tree::Trees,
 ) -> CargoResult<Vec<(Unit, BTreeSet<InternedString>)>> {
     let gctx = runner.bcx.gctx;
     let root = runner.bcx.ws.root();
@@ -421,7 +432,9 @@ fn build(
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
     // Digests of the packages' directories: the workspace is listed once.
-    let mut trees = tree::Trees::default();
+    // Listed while cargo resolved, which writes the lockfile.
+    let lockfile = runner.bcx.ws.lock_root();
+    trees.reread(&lockfile.as_path_unlocked().join(LOCKFILE_NAME))?;
     trees.identity(root)?;
     let mut lock = Learned::load(gctx, project, &git_head(root))?;
     let mut sources = BTreeMap::new();
