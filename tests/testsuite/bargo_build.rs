@@ -6,7 +6,13 @@
 
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -15,8 +21,13 @@ use crate::prelude::*;
 use cargo_test_support::Project;
 use cargo_test_support::ProjectBuilder;
 use cargo_test_support::basic_manifest;
+use cargo_test_support::git;
 use cargo_test_support::paths;
 use cargo_test_support::project;
+#[cfg(unix)]
+use cargo_util::Sha256;
+#[cfg(target_os = "linux")]
+use landlock::{ABI, AccessFs, AccessNet, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _};
 
 const DEFAULT_CACHE: &str = "grpc://127.0.0.1:9092";
 
@@ -129,6 +140,58 @@ fn builds_workspace_and_runs() {
 }
 
 #[cargo_test]
+fn build_records_how_long_each_unit_took() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+
+    // No shared cache: from it nothing would run, so nothing be timed.
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+
+    let record = paths::home().join(".cargo/bargo-durations.toml");
+    let text = std::fs::read_to_string(&record).expect("a record of build times");
+    for key in ["util util lib Build dev", "app app bin Build dev"] {
+        assert!(
+            text.contains(&format!("[unit.\"{key}\"]")),
+            "no `{key}` in:\n{text}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&record).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the record is readable by others");
+    }
+}
+
+#[cargo_test]
+fn failed_build_still_records_what_ran() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+    // `app` fails to compile, after `util` has built.
+    p.change_file("app/src/main.rs", "fn main() { not_a_number }");
+
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .with_status(101)
+        .with_stderr_contains("[..]not_a_number[..]")
+        .run();
+
+    let record = paths::home().join(".cargo/bargo-durations.toml");
+    let text = std::fs::read_to_string(&record).expect("a record of build times");
+    let key = "util util lib Build dev";
+    assert!(
+        text.contains(&format!("[unit.\"{key}\"]")),
+        "no `{key}` in:\n{text}"
+    );
+    // Ended at its first error: its time is not its build's.
+    let failed = "app app bin Build dev";
+    assert!(
+        !text.contains(failed),
+        "`{failed}`, which failed, in:\n{text}"
+    );
+}
+
+#[cargo_test]
 fn second_checkout_hits_cache() {
     require_buck!();
     // The same sources in two directories: the second must compile nothing.
@@ -160,6 +223,246 @@ fn second_checkout_hits_cache() {
     assert!(
         fetched.is_empty(),
         "intermediate outputs were downloaded: {fetched:?}"
+    );
+}
+
+/// What actions built unconfined (`BARGO_CONFINE=off`) could have forged, so
+/// a confined build never takes it: confinement is in every action's key.
+/// Unconfined builds still share with each other.
+#[cargo_test]
+fn unconfined_results_are_never_taken_by_a_confined_build() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -v -p app")
+        .env("BARGO_CONFINE", "off")
+        .run();
+
+    // Unconfined too: it reuses what `a` built.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v -p app")
+        .env("BARGO_CONFINE", "off")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+
+    // Confined: nothing unconfined is taken.
+    let c = workspace("c", &answer).build();
+    buck(&c, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
+        .run();
+}
+
+/// On macOS a binary's debug info is left in the object files it was linked
+/// from, which it names by path. One from the cache must not name the
+/// checkout that linked it: it brings a `.dSYM` of its own, and names its
+/// objects relative to where it was linked.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
+    require_buck!();
+    if Command::new("lldb").arg("--version").output().is_err() {
+        eprintln!("skipping: no lldb on PATH");
+        return;
+    }
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build -p app").run();
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    std::fs::remove_dir_all(a.root()).unwrap();
+
+    let bin = b.bin("app");
+    assert!(
+        bin.with_extension("dSYM").is_dir(),
+        "no `app.dSYM` beside {}",
+        bin.display()
+    );
+    let nm = Command::new("nm").arg("-ap").arg(&bin).output().unwrap();
+    let nm = String::from_utf8(nm.stdout).unwrap();
+    // The standard library's are the toolchain's, the same on every checkout.
+    let absolute: Vec<&str> = nm
+        .lines()
+        .filter(|line| line.contains(" OSO "))
+        .filter_map(|line| line.split_whitespace().last())
+        .filter(|path| path.starts_with('/') && !path.contains("/lib/rustlib/"))
+        .collect();
+    assert!(
+        absolute.is_empty(),
+        "objects named by absolute path: {absolute:?}"
+    );
+    let lldb = Command::new("lldb")
+        .args(["-b", "-o", "breakpoint set -n app::main"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let lldb = String::from_utf8_lossy(&lldb.stdout);
+    assert!(
+        lldb.contains("at main.rs:1"),
+        "lldb found no line for `main`:\n{lldb}"
+    );
+}
+
+/// rustc's dep-info names its outputs and sources by absolute path. Kept as
+/// written, a crate compiled again in another checkout (after a cache miss)
+/// differs from the cached one, and so does every dependent's key.
+#[cargo_test]
+fn dep_info_kept_does_not_name_the_checkout() {
+    require_buck!();
+    let p = workspace("depinfo", "42").build();
+    buck(&p, "build").run();
+
+    let root = p.root();
+    let root = root.to_str().unwrap();
+    let named: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo/buck-out/v2/art"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "d"))
+        .filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(root)))
+        .map(|e| e.path().display().to_string())
+        .collect();
+    assert!(named.is_empty(), "dep-info naming {root}: {named:#?}");
+}
+
+/// The object files rustc leaves beside a library on macOS hold nothing
+/// its rlib does not: binaries name the rlib's members, and an executable
+/// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_library_s_loose_objects_are_dropped_unless_kept() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let objects = |p: &Project| -> Vec<String> {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().to_string_lossy().contains("__util-util-"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "o"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+
+    let dropped = workspace("dropped", &answer).build();
+    buck(&dropped, "build").run();
+    assert!(
+        objects(&dropped).is_empty(),
+        "objects kept: {:?}",
+        objects(&dropped)
+    );
+    dropped
+        .process(dropped.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    let kept = workspace("kept", &answer).build();
+    buck(&kept, "build").env("BARGO_LIB_OBJECTS", "keep").run();
+    assert!(!objects(&kept).is_empty(), "no objects with the switch off");
+}
+
+/// An output that is in the cache is linked to the cache's copy of it, so a
+/// checkout's outputs cost no more disk than the cache already does.
+#[cfg(unix)]
+#[cargo_test]
+fn an_output_the_cache_holds_is_linked_to_the_cache_s_copy() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    // A cache directory laid out as bazbuck-local's: `cas/<hh>/<sha256>`.
+    let bytes = std::fs::read(a.bin("app")).unwrap();
+    let hex = Sha256::new().update(&bytes).finish_hex();
+    let cache = paths::root().join("cache");
+    let blob = cache.join("cas").join(&hex[..2]).join(&hex);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, &bytes).unwrap();
+    let ino = std::fs::metadata(&blob).unwrap().ino();
+    let linked = |p: &Project| {
+        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .any(|e| e.metadata().unwrap().ino() == ino)
+    };
+
+    let b = workspace("b", &answer).build();
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    assert!(linked(&b), "no output of `b` is linked to the cache's copy");
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+    // buck2 is not upset by the swap, nor by its read-only file.
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.change_file("app/src/main.rs", "fn main() { println!(\"changed\"); }");
+    buck(&b, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "link")
+        .run();
+    b.process(b.bin("app")).with_stdout_data("changed\n").run();
+    assert_eq!(
+        std::fs::read(&blob).unwrap(),
+        bytes,
+        "the cache's copy changed"
+    );
+
+    let c = workspace("c", &answer).build();
+    buck(&c, "build")
+        .env("BARGO_CACHE_DIR", &cache)
+        .env("BARGO_SHARE_CACHE", "off")
+        .run();
+    assert!(!linked(&c), "`c` is linked though sharing is off");
+}
+
+/// cargo copies a workspace library's rlib into `target/debug`, where
+/// nothing reads it. On a cache hit that copy is the only reason to download
+/// it, so bargo does not make one unless `BARGO_UPLIFT_RLIBS=on`.
+#[cargo_test]
+fn a_workspace_rlib_is_not_uplifted_unless_asked() {
+    require_buck!();
+    let answer = (nonce() % 1_000_000_000).to_string();
+    let rlibs = |p: &Project, dir: &str| -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(p.root().join(dir))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+            .map(|e| e.path().to_path_buf())
+            .collect()
+    };
+    let a = workspace("a", &answer).build();
+    buck(&a, "build").run();
+    assert!(
+        rlibs(&a, "target/debug").is_empty(),
+        "uplifted: {:?}",
+        rlibs(&a, "target/debug")
+    );
+
+    // From the cache: the library is not downloaded at all.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        rlibs(&b, "target").is_empty(),
+        "downloaded: {:?}",
+        rlibs(&b, "target")
+    );
+    b.process(b.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+
+    buck(&b, "build").env("BARGO_UPLIFT_RLIBS", "on").run();
+    assert!(
+        !rlibs(&b, "target/debug").is_empty(),
+        "not uplifted when asked"
     );
 }
 
@@ -289,7 +592,7 @@ fn links_metadata_reaches_dependent_build_script() {
 }
 
 #[cargo_test]
-fn build_script_env_is_learned_into_bargo_lock() {
+fn build_script_env_is_learned() {
     require_buck!();
     let p = project()
         .file(
@@ -321,10 +624,10 @@ fn build_script_env_is_learned_into_bargo_lock() {
     // from the script's output, records it, and runs the script again with it.
     buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
     p.process(p.bin("setting")).with_stdout_data("one\n").run();
-    let lock = p.read_file("Bargo.lock");
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
-        lock.contains("BARGO_TEST_SETTING"),
-        "Bargo.lock does not record the variable:\n{lock}"
+        learned.contains("BARGO_TEST_SETTING"),
+        "the variable is not recorded:\n{learned}"
     );
 
     // From then on the variable's value is part of the script's cache key.
@@ -345,12 +648,22 @@ fn plaintext_cache_on_another_host_is_refused() {
         .run();
 }
 
+/// A copy of a package, in another repository, starts from what the
+/// package's source was learned to read: its script is keyed as before at
+/// once, and comes from the cache instead of running again to be learned.
 #[cargo_test]
-fn bargo_lock_is_not_an_input_of_the_root_package() {
+fn a_copy_of_a_package_starts_from_what_its_source_learned() {
     require_buck!();
     // The cache outlives the test run: without something new to compile, an
     // earlier run's upload would hide a miss.
     let main = format!(r#"fn main() {{ println!("rootpkg {}"); }}"#, nonce());
+    // Outside both copies: learned, it runs the script again.
+    let outside = paths::root().join("copied.txt");
+    std::fs::write(&outside, "copied\n").unwrap();
+    let script = format!(
+        "fn main() {{ /* {} */ std::fs::read({outside:?}).unwrap(); }}",
+        nonce()
+    );
     let package = |name: &str| {
         project()
             .at(name)
@@ -364,20 +677,26 @@ fn bargo_lock_is_not_an_input_of_the_root_package() {
                 "#,
             )
             .file("src/main.rs", &main)
-            // Something to learn, so that a `Bargo.lock` is written.
-            .file(
-                "build.rs",
-                r#"fn main() { println!("cargo::rerun-if-env-changed=ROOTPKG_7141"); }"#,
-            )
+            .file("build.rs", &script)
+            .build()
     };
-    // The first checkout builds before its `Bargo.lock` exists.
-    let a = package("a").build();
+    // Not the repository the tests run in, nor one another's.
+    let repository = |p: &Project| {
+        git(&p.root(), &["init", "-q"]);
+        git(&p.root(), &["add", "."]);
+        git(
+            &p.root(),
+            &["commit", "-q", "-m", &p.root().display().to_string()],
+        );
+    };
+    let a = package("a");
+    repository(&a);
     buck(&a, "build").run();
-    let lock = a.read_file("Bargo.lock");
 
-    // The second has one from the start, as a clone of a repository does.
-    let b = package("b").file("Bargo.lock", &lock).build();
+    let b = package("b");
+    repository(&b);
     buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned[..]")
         // Compile the script, run it, compile the binary: all from the cache.
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
@@ -422,16 +741,620 @@ fn reads_outside(outside: &std::path::Path) -> Project {
         .build()
 }
 
-/// Where paths outside a workspace that build scripts look at are recorded.
-fn observed_file() -> std::path::PathBuf {
-    paths::home().join(".cargo/bargo-observed.toml")
+/// Where what a checkout's build scripts were learned to read is recorded:
+/// in its target directory, never in the workspace.
+fn learned_file(p: &Project) -> std::path::PathBuf {
+    p.root().join("target/bargo/.bargo/learned.toml")
+}
+
+/// Writes [`learned_file`] as bargo does: readable by its owner alone.
+fn write_learned(p: &Project, text: &str) {
+    let path = learned_file(p);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// bargo writes nothing into the workspace, so a `Bargo.lock` there came
+/// with the repository: it is not read, and a path it names is never keyed.
+#[cargo_test]
+fn a_bargo_lock_in_the_workspace_is_not_read() {
+    require_buck!();
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "secret\n").unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("planted", "0.1.0"))
+        .file("build.rs", "fn main() {}")
+        .file("src/main.rs", "fn main() {}")
+        .file(
+            "Bargo.lock",
+            &format!(
+                "version = 3\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+                 read = [{:?}, \"../outside.txt\"]\n",
+                outside.canonicalize().unwrap()
+            ),
+        )
+        .build();
+    buck(&p, "build -v")
+        .with_stderr_does_not_contain("[..]outside.txt[..]")
+        .run();
+}
+
+/// [`learned_file`] holds this machine's paths, so only bargo may write it.
+/// Git checks files out readable by all, never as bargo writes this one: one
+/// that came with the checkout is ignored, not trusted.
+#[cfg(unix)]
+#[cargo_test]
+fn observed_file_bargo_did_not_write_is_ignored() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("planted", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let path = learned_file(&p);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let planted = "version = 3\n\n[[package]]\nname = \"planted\"\nversion = \"0.1.0\"\n\
+                   read = [\"/etc/hosts\"]\n";
+    std::fs::write(&path, planted).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    buck(&p, "build")
+        .with_stderr_contains("[WARNING] ignored `[..]learned.toml`: bargo did not write it[..]")
+        .run();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "rewritten as bargo's own");
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("/etc/hosts")
+    );
+}
+
+/// bargo writes its project under the target directory. A link there that
+/// came with the checkout would send those writes anywhere: refused.
+#[cfg(unix)]
+#[cargo_test]
+fn bargo_s_directory_that_is_a_link_is_refused() {
+    require_buck!();
+    let elsewhere = paths::root().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let bargo = p.root().join("target/bargo");
+    std::fs::create_dir_all(&bargo).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, bargo.join(".bargo")).unwrap();
+
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `[..].bargo` is a link, not a directory bargo made[..]")
+        .run();
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
 /// Why the sealing tests cannot run here, if they cannot.
 fn seal_skip_reason() -> Option<String> {
+    let watched = cfg!(target_os = "macos") || cfg!(all(target_os = "linux", target_env = "gnu"));
     skip_reason().or_else(|| {
-        (!cfg!(target_os = "macos")).then(|| "build scripts are only sealed on macOS".to_string())
+        (!watched).then(|| "build scripts are only watched on macOS and glibc Linux".to_string())
     })
+}
+
+/// `strict` denies with `sandbox-exec`, which only macOS has.
+fn strict_skip_reason() -> Option<String> {
+    seal_skip_reason().or_else(|| {
+        (!cfg!(target_os = "macos")).then(|| "`BARGO_SEAL=strict` is macOS only".to_string())
+    })
+}
+
+/// Why confinement cannot be tested here, if it cannot.
+fn confine_skip_reason() -> Option<String> {
+    let confinable = cfg!(any(target_os = "macos", target_os = "linux", windows));
+    skip_reason()
+        .or_else(|| {
+            (!confinable).then(|| "confinement is macOS, Linux and Windows only".to_string())
+        })
+        .or_else(|| landlock_gap().map(str::to_owned))
+}
+
+/// Why this Linux kernel's Landlock cannot confine all bargo asks of it:
+/// writes, truncation and TCP, as bargo probes it.
+#[cfg(target_os = "linux")]
+fn landlock_gap() -> Option<&'static str> {
+    let full = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_write(ABI::V3))
+        .and_then(|ruleset| ruleset.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
+        .and_then(|ruleset| ruleset.create());
+    full.is_err()
+        .then_some("this kernel's Landlock cannot confine writes and TCP (Linux 6.7 on)")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn landlock_gap() -> Option<&'static str> {
+    None
+}
+
+/// Whether bargo warns here that actions run unconfined, wholly or in part:
+/// on Windows, where only writes are confined, once per machine.
+fn unconfinable_here() -> bool {
+    !cfg!(any(target_os = "macos", target_os = "linux")) || landlock_gap().is_some()
+}
+
+/// What a confined [`tries_to_get_out`] gets: nothing, but on Windows the
+/// network, as a Low integrity token confines only writes there.
+fn got_only_the_network() -> &'static str {
+    if cfg!(windows) {
+        "got [network,listen]\n"
+    } else {
+        "got []\n"
+    }
+}
+
+/// A build script that tries the network, at a port the test listens on, and
+/// to listen itself, as one serving forged results would; and to write
+/// `targets`; its binary prints what it managed.
+fn tries_to_get_out(targets: &[&Path], listener: &std::net::TcpListener) -> Project {
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let mut got = Vec::new();
+                if std::net::TcpStream::connect(("127.0.0.1", {port})).is_ok() {{
+                    got.push("network".to_string());
+                }}
+                if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {{
+                    got.push("listen".to_string());
+                }}
+                let targets: &[&str] = &{targets:?};
+                for target in targets {{
+                    if std::fs::write(target, "planted").is_ok() {{
+                        got.push(target.to_string());
+                    }}
+                }}
+                let out = std::env::var("OUT_DIR").unwrap();
+                std::fs::write(format!("{{out}}/own.txt"), "fine").expect("its own output");
+                println!("cargo::rustc-env=GOT={{}}", got.join(","));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file("Cargo.toml", &basic_manifest("escape", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("got [{}]", env!("GOT")); }"#,
+        )
+        .build()
+}
+
+/// A crafted repository's build script, or a proc macro, runs as the user.
+/// Confined, it can neither reach the network, the cache on this machine
+/// included, nor write outside the build: not the home directory, not
+/// bargo's own files, which run every action. On Windows only the writes
+/// are confined.
+#[cargo_test]
+fn build_script_is_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = paths::root().join("outside.txt");
+    // `project()`'s root.
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data(got_only_the_network())
+        .run();
+    assert!(!outside.exists());
+    assert!(!bargo_s.exists());
+}
+
+/// A confined script resolves its own package's path, as clippy and many
+/// build scripts do (`fs::canonicalize`): on Windows that reads every
+/// directory on the way, above the workspace too.
+#[cargo_test]
+fn confined_script_resolves_its_own_path() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            // {nonce}
+            /// Whether `at` opens with `access`: the directory itself, as
+            /// `canonicalize` opens it before asking for its name, or the
+            /// mount manager, which names its drive.
+            #[cfg(windows)]
+            fn opens(at: &std::path::Path, access: u32) -> String {{
+                use std::os::windows::fs::OpenOptionsExt;
+                let open = std::fs::OpenOptions::new()
+                    .access_mode(access)
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(at);
+                match open {{
+                    Ok(_) => format!(" ({{access:#x}} opens)"),
+                    Err(e) => format!(" ({{access:#x}}: {{e}})"),
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn opens(_: &std::path::Path, _: u32) -> String {{
+                String::new()
+            }}
+            /// What `drive` links to, which needs `\GLOBAL??`.
+            #[cfg(windows)]
+            fn links_to(drive: &str) -> String {{
+                unsafe extern "system" {{
+                    fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+                }}
+                let name: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+                let mut target = [0u16; 512];
+                // SAFETY: `name` is NUL-terminated; `target` holds 512.
+                let n = unsafe {{ QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), 512) }};
+                match n {{
+                    0 => format!(" ({{drive}}: {{}})", std::io::Error::last_os_error()),
+                    _ => {{
+                        let end = target.iter().position(|&c| c == 0).unwrap_or(0);
+                        format!(" ({{drive}} is {{}})", String::from_utf16_lossy(&target[..end]))
+                    }}
+                }}
+            }}
+            #[cfg(not(windows))]
+            fn links_to(_: &str) -> String {{
+                String::new()
+            }}
+            fn main() {{
+                let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                let denied: Vec<String> = dir
+                    .ancestors()
+                    .filter_map(|at| std::fs::canonicalize(at).err().map(|e| format!("{{}}: {{e}}{{}}", at.display(), opens(at, 0))))
+                    .collect();
+                let manager = std::path::Path::new(r"\\.\MountPointManager");
+                let drive: String = dir.to_string_lossy().chars().take(2).collect();
+                let denied: Vec<String> = match denied.is_empty() || !cfg!(windows) {{
+                    true => denied,
+                    false => denied.into_iter().chain([format!("mount manager{{}}{{}}{{}}", opens(manager, 0), opens(manager, 0x0010_0080), links_to(&drive))]).collect(),
+                }};
+                println!("cargo::rustc-env=DENIED={{}}", denied.join(" | "));
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("resolves", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("denied [{}]", env!("DENIED")); }"#,
+        )
+        .build();
+    let built = buck(&p, "build")
+        .env("CARGO_LOG", "cargo::compiler::buck::appcontainer=debug")
+        .exec_with_output()
+        .unwrap();
+    let out = p.process(p.bin("resolves")).exec_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out != "denied []\n" && cfg!(windows) {
+        // What bargo granted, and what it could not.
+        eprintln!("{}", String::from_utf8_lossy(&built.stderr));
+        // What each directory on the way lets whom do, from outside.
+        for dir in p.root().ancestors() {
+            let acl = std::process::Command::new("icacls").arg(dir).output();
+            if let Ok(acl) = acl {
+                eprintln!("{}", String::from_utf8_lossy(&acl.stdout));
+            }
+        }
+    }
+    assert_eq!(out, "denied []\n");
+}
+
+/// Only bargo decides that a build is `cargo fix`'s: a repository's `[env]`
+/// naming its servers opens neither their port nor the workspace.
+#[cargo_test]
+fn env_config_naming_fix_servers_opens_nothing() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let source = paths::root().join("foo/src/planted.rs");
+    let p = tries_to_get_out(&[&source], &listener);
+    p.change_file(
+        ".cargo/config.toml",
+        &format!(
+            "[env]\n\
+             __CARGO_FIX_PLZ = \"{address}\"\n\
+             __CARGO_FIX_DIAGNOSTICS_SERVER = \"{address}\"\n"
+        ),
+    );
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data(got_only_the_network())
+        .run();
+    assert!(!source.exists());
+}
+
+/// A confined script that runs `$CARGO`, as substrate's wasm-builder does,
+/// has it work offline: what it needs was fetched before the build, and
+/// asking the network would only fail.
+#[cargo_test]
+fn confined_script_s_cargo_is_offline() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                // {nonce}
+                fn main() {{
+                    let offline = std::env::var("CARGO_NET_OFFLINE").unwrap_or_default();
+                    println!("cargo::rustc-env=OFFLINE={{offline}}");
+                }}
+            "#,
+                nonce = nonce(),
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("offline [{}]", env!("OFFLINE")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data("offline [true]\n")
+        .run();
+}
+
+/// `BARGO_CONFINE=off`, from the environment alone, for a script that needs
+/// out: one that downloads what it builds.
+#[cargo_test]
+fn confine_off_lets_a_script_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[], &listener);
+    buck(&p, "build").env("BARGO_CONFINE", "off").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data("got [network,listen]\n")
+        .run();
+}
+
+/// A workspace whose `app` and its dependency `escape` each have a build
+/// script writing a file outside the build: `app.txt` and `escape.txt`.
+fn two_scripts_get_out() -> Project {
+    let script = |name: &str| {
+        let target = paths::root().join(format!("{name}.txt"));
+        format!(
+            "fn main() {{ // {}\n let wrote = std::fs::write({target:?}, \"planted\");\n \
+             println!(\"cargo::warning={name}.txt: {{wrote:?}}\"); }}",
+            nonce()
+        )
+    };
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                escape = { path = "escape" }
+            "#,
+        )
+        .file("build.rs", &script("app"))
+        .file("src/main.rs", "fn main() {}")
+        .file("escape/Cargo.toml", &basic_manifest("escape", "0.1.0"))
+        .file("escape/build.rs", &script("escape"))
+        .file("escape/src/lib.rs", "")
+        .build()
+}
+
+/// `BARGO_UNCONFINED` names the packages trusted to run unconfined, as
+/// `-p` does; every other package's actions stay confined.
+#[cargo_test]
+fn unconfined_names_only_the_packages_let_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = two_scripts_get_out();
+    buck(&p, "build")
+        .env("BARGO_UNCONFINED", "escape@0.1.0")
+        .with_stderr_contains("[..]Unconfined escape v0.1.0 ([..]) (BARGO_UNCONFINED)")
+        .with_stderr_contains("[WARNING] escape@0.1.0: escape.txt: Ok(())")
+        .run();
+    assert!(paths::root().join("escape.txt").exists());
+    assert!(!paths::root().join("app.txt").exists());
+}
+
+/// Only the user names what runs unconfined: a repository's `[env]` can't.
+#[cargo_test]
+fn env_config_naming_unconfined_packages_lets_nothing_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = two_scripts_get_out();
+    p.change_file(
+        ".cargo/config.toml",
+        "[env]\nBARGO_UNCONFINED = \"app,escape\"\n",
+    );
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]Unconfined[..]")
+        .run();
+    assert!(!paths::root().join("escape.txt").exists());
+    assert!(!paths::root().join("app.txt").exists());
+}
+
+/// A name that matches no package in the build is a mistake worth saying.
+#[cargo_test]
+fn unconfined_naming_no_package_is_an_error() {
+    require_buck!();
+    let p = two_scripts_get_out();
+    buck(&p, "build")
+        .env("BARGO_UNCONFINED", "nosuch")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] BARGO_UNCONFINED names `nosuch`, which is not in this build[..]",
+        )
+        .run();
+}
+
+/// Where nothing confines actions (no Landlock, no `sandbox-exec`)
+/// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
+/// Where confinement works it says nothing.
+#[cargo_test]
+fn build_that_cannot_confine_warns() {
+    if let Some(reason) = skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let warning = "[WARNING] actions run [..]confined: [..]";
+    if !unconfinable_here() {
+        buck(&p, "build")
+            .with_stderr_does_not_contain(warning)
+            .run();
+    } else {
+        buck(&p, "build").with_stderr_contains(warning).run();
+    }
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "off")
+        .with_stderr_does_not_contain("[..]unconfined[..]")
+        .run();
+}
+
+/// On Windows, where only actions' writes are confined, bargo says so once
+/// per machine, and where to build for more.
+#[cargo_test]
+fn windows_says_once_that_only_writes_are_confined() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    if !cfg!(windows) {
+        eprintln!("skipping: only writes are confined on Windows alone");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_stderr_contains("[WARNING] actions run only partly confined: [..]writes[..]")
+        .with_stderr_contains("[..]WSL2[..]")
+        .run();
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]partly confined[..]")
+        .run();
+}
+
+/// A confined script that fails for being denied says it was confined: the
+/// script rarely says why it wanted what was denied.
+#[cargo_test]
+fn confined_script_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Writable but for the confinement.
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("fails", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!("fn main() {{ std::fs::write({outside:?}, \"\").unwrap() }}"),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .with_stderr_contains(
+            "[HELP] if it needs more, and you trust it, name its package in \
+             BARGO_UNCONFINED, as `-p` does: what it builds then is kept apart from \
+             confined builds'",
+        )
+        .run();
+}
+
+/// A proc macro runs in rustc, confined as a build script is, and failing
+/// for a denial says so too.
+#[cargo_test]
+fn confined_proc_macro_failing_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "user"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                writes = { path = "writes" }
+            "#,
+        )
+        .file("src/main.rs", "writes::writes!(); fn main() {}")
+        .file(
+            "writes/Cargo.toml",
+            r#"
+                [package]
+                name = "writes"
+                version = "0.1.0"
+                edition = "2021"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "writes/src/lib.rs",
+            &format!(
+                r#"
+                    // {nonce}
+                    #[proc_macro]
+                    pub fn writes(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+                        std::fs::write({outside:?}, "").unwrap();
+                        Default::default()
+                    }}
+                "#,
+                nonce = nonce(),
+            ),
+        )
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .run();
+    assert!(!outside.exists());
 }
 
 // These run `strict`: whether a denial is also learned depends on the
@@ -439,7 +1362,7 @@ fn seal_skip_reason() -> Option<String> {
 
 #[cargo_test]
 fn sealed_build_script_cannot_read_outside_the_workspace() {
-    if let Some(reason) = seal_skip_reason() {
+    if let Some(reason) = strict_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }
@@ -456,18 +1379,18 @@ fn sealed_build_script_cannot_read_outside_the_workspace() {
 }
 
 #[cargo_test]
-fn path_in_bargo_lock_is_readable_and_keyed() {
-    if let Some(reason) = seal_skip_reason() {
+fn path_in_observed_file_is_readable_and_keyed() {
+    if let Some(reason) = strict_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }
     let outside = paths::root().join("outside.txt");
     std::fs::write(&outside, "first\n").unwrap();
     let p = reads_outside(&outside);
-    p.change_file(
-        "Bargo.lock",
+    write_learned(
+        &p,
         &format!(
-            "version = 1\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            "version = 3\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             outside.canonicalize().unwrap()
         ),
     );
@@ -483,6 +1406,456 @@ fn path_in_bargo_lock_is_readable_and_keyed() {
     p.process(p.bin("nosy")).with_stdout_data(second).run();
 }
 
+/// A new checkout starts from what another checkout on this machine
+/// learned, so its scripts are keyed as there at once and come
+/// from the cache, instead of running to be learned again.
+#[cargo_test]
+fn a_new_checkout_starts_from_what_another_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let checkout = |name: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+            .file("shared.txt", &shared)
+            .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+            .file(
+                "peeks/build.rs",
+                r#"
+                    fn main() {
+                        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                        let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                        println!("cargo::rustc-env=SHARED={}", text.trim());
+                    }
+                "#,
+            )
+            .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+            .build()
+    };
+    let a = checkout("a");
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build -v")
+        .with_stderr_contains("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .run();
+
+    let b = git_clone(&a, "b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `peeks` reads `shared.txt`[..]")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(shared).run();
+}
+
+/// A tool installed in cargo's `bin` that a script runs or reads is keyed:
+/// upgrading it runs the script again, not gives the old tool's output.
+#[cargo_test]
+fn a_tool_in_cargo_s_bin_is_keyed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tool = paths::home().join(".cargo/bin/tool");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    let old = format!("old-{}", nonce() % 1_000_000);
+    std::fs::write(&tool, &old).unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("runs", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+                    let text = std::fs::read_to_string(home.join(".cargo/bin/tool")).unwrap();
+                    println!("cargo::rustc-env=TOOL={text}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("TOOL")); }"#,
+        )
+        .build();
+    buck(&p, "build").run();
+    p.process(p.bin("runs"))
+        .with_stdout_data(format!("{old}\n"))
+        .run();
+
+    let new = format!("new-{}", nonce() % 1_000_000);
+    std::fs::write(&tool, &new).unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("runs"))
+        .with_stdout_data(format!("{new}\n"))
+        .run();
+}
+
+/// A clone of `from`'s repository, as another checkout of it.
+fn git_clone(from: &Project, name: &str) -> Project {
+    let p = project().at(name).no_manifest().build();
+    let status = std::process::Command::new("git")
+        .args(["clone", "-q"])
+        .arg(from.root())
+        .arg(p.root())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    p
+}
+
+/// Only a package of the same source starts from what another learned:
+/// another project's package of the same name and version reads its own
+/// files, whose paths would be keyed here.
+#[cargo_test]
+fn another_repository_s_reads_do_not_start_a_checkout() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let peeks = |at: &str, build: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+            .file("shared.txt", at)
+            .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+            .file("peeks/build.rs", build)
+            .file("peeks/src/main.rs", "fn main() {}")
+            .build()
+    };
+    let reads = r#"
+        fn main() {
+            let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+            std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+        }
+    "#;
+    let a = peeks("a", reads);
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+
+    let b = peeks("b", "fn main() {}");
+    let repo = git::init(&b.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let c = peeks("c", "fn main() {}");
+    for p in [&b, &c] {
+        buck(p, "build").run();
+        let learned = std::fs::read_to_string(learned_file(p)).unwrap_or_default();
+        assert!(
+            !learned.contains("shared.txt"),
+            "another project's read: {learned}"
+        );
+    }
+}
+
+/// What a script reads changes from commit to commit: a new checkout starts
+/// from what was learned at its own commit, not from the latest learned at
+/// another, which would key it differently from its siblings.
+#[cargo_test]
+fn a_new_checkout_starts_from_what_was_learned_at_its_commit() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let one = format!("one-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+        .file("which.txt", "one.txt")
+        .file("one.txt", &one)
+        .file("two.txt", "two\n")
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
+                    let which = std::fs::read_to_string(root.join("which.txt")).unwrap();
+                    let text = std::fs::read_to_string(root.join(which.trim())).unwrap();
+                    println!("cargo::rustc-env=READ={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("READ")); }"#)
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let clone = |name: &str| git_clone(&a, name);
+    buck(&a, "build").run();
+
+    // Another commit, whose script reads another file: learned last.
+    let c = clone("c");
+    c.change_file("which.txt", "two.txt");
+    let mut repo = git2::Repository::open(c.root()).unwrap();
+    git::add(&repo);
+    let mut config = repo.config().unwrap();
+    config.set_str("user.name", "name").unwrap();
+    config.set_str("user.email", "email@example.com").unwrap();
+    git::commit(&mut repo);
+    buck(&c, "build").run();
+
+    let b = clone("b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `peeks`[..]")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(one).run();
+}
+
+/// A checkout that learned nothing new still shares what it knows, as one
+/// whose own record predates the machine's does.
+#[cargo_test]
+fn a_checkout_shares_its_commit_s_reads_once_even_if_nothing_is_new() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\"]\n")
+        .file("shared.txt", &shared)
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                    let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                    println!("cargo::rustc-env=SHARED={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+    // As if the machine's record were lost: `a` learns nothing new from here
+    // on, its own record knowing it all.
+    let learned = paths::home().join(".cargo/bargo-learned.toml");
+    std::fs::remove_file(&learned).unwrap();
+    std::fs::remove_dir_all(a.root().join("target")).unwrap();
+    buck(&a, "build").run();
+    let text = std::fs::read_to_string(&learned).unwrap_or_default();
+    assert!(text.contains("shared.txt"), "not shared: {text:?}");
+}
+
+/// cargo and rustup look for configuration in every directory above the
+/// workspace. Every script's key holds those lookups, relative to the
+/// workspace, without learning them: learned, they would name how deep one
+/// checkout sits, and a project elsewhere with packages of the same names
+/// would have them in its key.
+#[cargo_test]
+fn reads_above_the_workspace_are_keyed_without_learning() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let looks_up = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("up", "0.1.0"))
+            .file(
+                "build.rs",
+                r#"
+                    fn main() {
+                        let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                        let found = std::fs::File::open(dir.join("../.cargo/config.toml")).is_ok();
+                        println!("cargo::rustc-env=FOUND={found}");
+                    }
+                "#,
+            )
+            .file("src/main.rs", r#"fn main() { println!("{}", env!("FOUND")); }"#)
+            .build()
+    };
+    let one = looks_up("one/ws");
+    buck(&one, "build")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+    one.process(one.bin("up")).with_stdout_data("false\n").run();
+    // Keyed on it, though never learned: its script runs again.
+    let config = one.root().join("../.cargo/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "# nothing\n").unwrap();
+    buck(&one, "build").run();
+    one.process(one.bin("up")).with_stdout_data("true\n").run();
+
+    let two = looks_up("two/ws");
+    buck(&two, "build -v")
+        .with_stderr_does_not_contain("[..]/one/[..]")
+        .run();
+    two.process(two.bin("up")).with_stdout_data("false\n").run();
+}
+
+/// A path one checkout's script looks at is that checkout's: another's key
+/// does not change when it is learned.
+#[cargo_test]
+fn a_path_learned_in_one_checkout_does_not_change_another_s_key() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let reads = |name: &str, outside: &std::path::Path| {
+        std::fs::write(outside, format!("{name}-{}\n", nonce() % 1_000_000)).unwrap();
+        project()
+            .at(name)
+            .file("Cargo.toml", &basic_manifest("reads", "0.1.0"))
+            .file("which.txt", outside.to_str().unwrap())
+            .file(
+                "build.rs",
+                r#"
+                    fn main() {
+                        let which = std::fs::read_to_string("which.txt").unwrap();
+                        let text = std::fs::read_to_string(which.trim()).unwrap();
+                        println!("cargo::rustc-env=READ={}", text.trim());
+                    }
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("READ")); }"#,
+            )
+            .build()
+    };
+    let a = reads("a", &paths::root().join("outside-a.txt"));
+    buck(&a, "build").run();
+    let b = reads("b", &paths::root().join("outside-b.txt"));
+    buck(&b, "build").run();
+
+    // Unchanged: as it was before `b` learned its path.
+    buck(&a, "build -v")
+        .with_stderr_contains("[..]remote: 0, local: 0)[..]")
+        .run();
+}
+
+/// A crate may read files outside its package (`include_str!`), which its
+/// key does not cover: learned from rustc's dep-info, they are keyed, so that
+/// another checkout with other contents there does not get this one's build.
+#[cargo_test]
+fn a_file_a_crate_includes_from_outside_its_package_is_keyed() {
+    require_buck!();
+    let includes = |name: &str, text: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n")
+            .file("shared.txt", text)
+            .file("member/Cargo.toml", &basic_manifest("member", "0.1.0"))
+            .file(
+                "member/src/main.rs",
+                r#"fn main() { print!("{}", include_str!("../../shared.txt")); }"#,
+            )
+            .build()
+    };
+    let a_text = format!("a-{}\n", nonce() % 1_000_000);
+    let a = includes("a", &a_text);
+    buck(&a, "build -v")
+        .with_stderr_contains("[..]Learned `member` reads `shared.txt`[..]")
+        .run();
+    a.process(a.bin("member")).with_stdout_data(a_text).run();
+
+    let b_text = format!("b-{}\n", nonce() % 1_000_000);
+    let b = includes("b", &b_text);
+    buck(&b, "build").run();
+    b.process(b.bin("member"))
+        .with_stdout_data(b_text.clone())
+        .run();
+
+    // And in the same checkout, when the file changes.
+    let changed = format!("changed-{}\n", nonce() % 1_000_000);
+    b.change_file("shared.txt", &changed);
+    buck(&b, "build").run();
+    b.process(b.bin("member")).with_stdout_data(changed).run();
+}
+
+/// A script running cargo, as Substrate's `wasm-builder` does, looks for
+/// `.cargo/config.toml` in every directory above its `OUT_DIR`: bargo's own
+/// project directory among them. Learned, that path must then be allowed.
+#[cargo_test]
+fn build_script_looking_into_bargo_s_project_is_learned_and_allowed() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // A member, as the runtime is: its directory is the script's to read,
+    // and `target/` is not in it.
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"nested\"]\n")
+        .file("nested/Cargo.toml", &basic_manifest("nested", "0.1.0"))
+        .file(
+            "nested/build.rs",
+            r#"
+                fn main() {
+                    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                    let found = out
+                        .ancestors()
+                        .filter(|dir| std::fs::File::open(dir.join(".cargo/config.toml")).is_ok())
+                        .count();
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "nested/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    // As many as cargo's job queue finds: none in bargo's project, the
+    // same above the workspace.
+    let ours = p.process(p.bin("nested")).exec_with_output().unwrap();
+    buck(&p, "build").env("BARGO_BACKEND", "cargo").run();
+    p.process(p.bin("nested"))
+        .with_stdout_data(String::from_utf8(ours.stdout).unwrap())
+        .run();
+}
+
+/// A script that runs `$CARGO` reads bargo's own executable. What bargo's
+/// actions do is keyed by its epoch, not by its bytes: were the executable
+/// recorded, every rebuild of bargo would miss the cache for the script and
+/// all that depends on it.
+#[cargo_test]
+fn bargo_itself_is_not_learned_as_a_script_s_read() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", "[workspace]\nmembers = [\"runs\"]\n")
+        .file("runs/Cargo.toml", &basic_manifest("runs", "0.1.0"))
+        .file(
+            "runs/build.rs",
+            r#"
+                fn main() {
+                    let cargo = std::env::var("CARGO").unwrap();
+                    let out = std::process::Command::new(cargo).arg("--version").output().unwrap();
+                    assert!(out.status.success());
+                }
+            "#,
+        )
+        .file("runs/src/main.rs", "fn main() {}")
+        .build();
+
+    buck(&p, "build").run();
+    // The executable, and what macOS looks at beside it when it starts.
+    let exe = crate::utils::cargo_exe();
+    let dir = exe.parent().unwrap();
+    let bargo = [exe.clone(), dir.to_path_buf(), dir.join("Info.plist")];
+    let recorded = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    let recorded: Vec<_> = bargo
+        .iter()
+        .filter(|path| recorded.contains(&format!("\"{}\"", path.display())))
+        .collect();
+    assert!(recorded.is_empty(), "bargo recorded as read: {recorded:?}");
+}
+
 #[cargo_test]
 fn build_script_read_outside_the_workspace_is_learned() {
     if let Some(reason) = seal_skip_reason() {
@@ -495,17 +1868,132 @@ fn build_script_read_outside_the_workspace_is_learned() {
 
     // The script is refused the file. That is witnessed, the path recorded,
     // and the script run again with it allowed.
-    buck(&p, "build")
+    buck(&p, "build -v")
         .with_stderr_contains("[..]build script of `nosy`[..]outside.txt[..]")
         .run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
-    // A path outside the workspace is this machine's, not the project's.
-    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    let observed = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
         observed.contains("outside.txt"),
         "the path is not recorded:\n{observed}"
     );
-    assert!(!p.root().join("Bargo.lock").exists());
+}
+
+/// The machine's record from another version of bargo is not carried on
+/// when this one shares to it: its facts were learned otherwise.
+#[cargo_test]
+fn record_of_another_version_is_not_carried_on() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    let repo = git::init(&p.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let record = paths::home().join(".cargo/bargo-learned.toml");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        "version = 2\n\n[[entry]]\nat = \"0123\"\nname = \"stale\"\nversion = \"0.1.0\"\n\
+         source = \"stale\"\nread = [\"/stale/path\"]\n",
+    )
+    .unwrap();
+
+    buck(&p, "build").run();
+    let shared = std::fs::read_to_string(&record).unwrap();
+    assert!(shared.contains("outside.txt"), "not shared: {shared}");
+    assert!(!shared.contains("/stale/path"), "carried on: {shared}");
+}
+
+/// A build that fails keeps what its scripts were learned to read, so this
+/// checkout's next build need not learn it again; but no other checkout
+/// starts from it until a build succeeds.
+#[cargo_test]
+fn failed_build_keeps_what_it_learned_but_shares_it_only_once_built() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    p.change_file("src/main.rs", "fn main() { broken }");
+    let repo = git::init(&p.root());
+    git::add(&repo);
+    git::commit(&repo);
+    let record = paths::home().join(".cargo/bargo-learned.toml");
+
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+    let kept = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(kept.contains("outside.txt"), "not kept: {kept:?}");
+    let shared = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(!shared.contains("outside.txt"), "shared: {shared:?}");
+
+    p.change_file(
+        "src/main.rs",
+        r#"fn main() { println!("{}", env!("FOUND")); }"#,
+    );
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+    let shared = std::fs::read_to_string(&record).unwrap_or_default();
+    assert!(shared.contains("outside.txt"), "not shared: {shared:?}");
+}
+
+/// What another version of bargo learned, in this checkout's own file, is
+/// not used: learned again.
+#[cargo_test]
+fn learned_file_of_another_version_is_learned_again() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "first\n").unwrap();
+    let p = reads_outside(&outside);
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(learned.contains("version = 3"), "{learned}");
+    write_learned(&p, &learned.replace("version = 3", "version = 2"));
+    // Nor from the record, which the first build shared to.
+    let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 1 path read by `nosy`")
+        .run();
+}
+
+/// A path above the workspace is this machine's, not the workspace's: it
+/// is learned as the path it is, not as `../` from the workspace, which
+/// would name another file in a checkout elsewhere.
+#[cargo_test]
+fn build_script_read_above_the_workspace_is_learned_as_this_machine_s() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    std::fs::write(paths::root().join("above.txt"), "above\n").unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../above.txt")).unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("above", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    let above = paths::root().join("above.txt").canonicalize().unwrap();
+    assert!(learned.contains(&format!("{above:?}")), "{learned}");
+    assert!(!learned.contains("\"../above.txt\""), "{learned}");
 }
 
 #[cargo_test]
@@ -528,7 +2016,7 @@ fn build_script_reads_of_downloaded_sources_are_not_learned() {
         let p = reads_outside(&file);
 
         buck(&p, "build")
-            .with_stderr_does_not_contain("[..]Learned build script[..]")
+            .with_stderr_does_not_contain("[..]Learned[..]")
             .run();
         p.process(p.bin("nosy"))
             .with_stdout_data("downloaded\n")
@@ -536,8 +2024,63 @@ fn build_script_reads_of_downloaded_sources_are_not_learned() {
     }
 }
 
+/// What was learned is one line, as cargo is quiet: the paths are in the
+/// learned file, and listed with `-v`.
 #[cargo_test]
-fn build_script_read_outside_its_package_is_refused_when_locked() {
+fn learned_reads_are_one_line_unless_verbose() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let dir = env!("CARGO_MANIFEST_DIR");
+                for name in ["one.txt", "two.txt"] {{
+                    std::fs::read(format!("{{dir}}/../{{name}}")).unwrap();
+                }}
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"chatty\"]\n",
+        )
+        .file("one.txt", "1\n")
+        .file("two.txt", "2\n")
+        .file("chatty/Cargo.toml", &basic_manifest("chatty", "0.1.0"))
+        .file("chatty/build.rs", &script)
+        .file("chatty/src/main.rs", "fn main() {}")
+        .build();
+
+    buck(&p, "build")
+        .with_stderr_contains("[..]Learned 2 paths read by `chatty`[..]")
+        .with_stderr_does_not_contain("[..]reads `one.txt`[..]")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(
+        learned.contains("\"one.txt\"") && learned.contains("\"two.txt\""),
+        "a path not listed is not kept either:\n{learned}"
+    );
+
+    p.change_file("two.txt", "changed\n");
+    p.change_file("three.txt", "3\n");
+    p.change_file(
+        "chatty/build.rs",
+        &script.replace("\"two.txt\"]", "\"two.txt\", \"three.txt\"]"),
+    );
+    buck(&p, "build -v")
+        .with_stderr_contains("[..]Learned build script of `chatty` reads `three.txt`[..]")
+        .run();
+}
+
+/// `--locked` is about `Cargo.lock`: what a build script reads is still
+/// learned, into the target directory.
+#[cargo_test]
+fn build_script_read_outside_its_package_is_learned_when_locked() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -556,22 +2099,10 @@ fn build_script_read_outside_its_package_is_refused_when_locked() {
     let p = project()
         .file(
             "Cargo.toml",
-            r#"
-                [workspace]
-                resolver = "3"
-                members = ["nosy"]
-            "#,
+            "[workspace]\nresolver = \"3\"\nmembers = [\"nosy\"]\n",
         )
         .file("shared.txt", "shared\n")
-        .file(
-            "nosy/Cargo.toml",
-            r#"
-                [package]
-                name = "nosy"
-                version = "0.1.0"
-                edition = "2024"
-            "#,
-        )
+        .file("nosy/Cargo.toml", &basic_manifest("nosy", "0.1.0"))
         .file("nosy/build.rs", &script)
         .file(
             "nosy/src/main.rs",
@@ -579,23 +2110,15 @@ fn build_script_read_outside_its_package_is_refused_when_locked() {
         )
         .build();
     p.cargo("generate-lockfile").run();
-    // --locked holds an existing `Bargo.lock`; a missing one would be written.
-    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
 
-    // A file elsewhere in the workspace is the project's business, and
-    // `Bargo.lock` is where it would be recorded.
-    buck(&p, "build --locked")
-        .with_status(101)
-        .with_stderr_contains("[..]build script of `nosy`[..]shared.txt[..]")
-        .with_stderr_contains("[..]--locked[..]")
+    buck(&p, "build --locked -v")
+        .with_stderr_contains("[..]Learned build script of `nosy` reads `shared.txt`[..]")
         .run();
-
-    buck(&p, "build").run();
     p.process(p.bin("nosy")).with_stdout_data("shared\n").run();
-    let lock = p.read_file("Bargo.lock");
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
-        lock.contains("read = [\"shared.txt\"]"),
-        "Bargo.lock does not record the path relative to the workspace:\n{lock}"
+        learned.contains("\"shared.txt\""),
+        "the path is not recorded relative to the workspace:\n{learned}"
     );
 }
 
@@ -637,7 +2160,7 @@ fn check_for_a_missing_file_is_recorded_and_keyed() {
     // would be served from the cache after the file had appeared.
     buck(&p, "build").run();
     p.process(p.bin("peeks")).with_stdout_data("false\n").run();
-    let observed = std::fs::read_to_string(observed_file()).unwrap();
+    let observed = std::fs::read_to_string(learned_file(&p)).unwrap();
     assert!(
         observed.contains("maybe.txt"),
         "the path that was looked for is not recorded:\n{observed}"
@@ -799,6 +2322,8 @@ fn build_script_shares_the_build_jobserver() {
     p.process(p.bin("shares")).with_stdout_data("yes\n").run();
 }
 
+// Pipelining is Unix only.
+#[cfg(unix)]
 #[cargo_test]
 fn library_dependents_compile_against_metadata_only() {
     require_buck!();
@@ -871,8 +2396,23 @@ fn library_dependents_compile_against_metadata_only() {
         .iter()
         .find(|u| name(u).starts_with("base-") && name(u).ends_with("-meta"))
         .unwrap_or_else(|| panic!("no metadata action for `base`: {}", unit("base-base-")));
+    // One rustc for both: the metadata action hands it on, still generating
+    // code, so no unstable flag, and no `RUSTC_BOOTSTRAP` to allow one.
     let emits = |u: &serde_json::Value| u["args"].to_string();
-    assert!(emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    assert!(!emits(base_meta).contains("-Zno-codegen"), "{base_meta}");
+    assert_eq!(
+        base_meta["handoff"],
+        base_meta["name"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches("-meta"),
+        "{base_meta}"
+    );
+    assert_eq!(base_meta["handoff_meta"], true, "{base_meta}");
+    assert!(
+        base_meta["env"].get("RUSTC_BOOTSTRAP").is_none(),
+        "{base_meta}"
+    );
     let meta_name = base_meta["name"].as_str().unwrap();
     let mid = unit("mid-mid-");
     let deps: Vec<&str> = mid["deps"]
@@ -886,6 +2426,512 @@ fn library_dependents_compile_against_metadata_only() {
         [meta_name],
         "`mid` should depend on `base`'s metadata only"
     );
+}
+
+/// A workspace of `base`, `mid` on it and `app` on `mid`, whose sources
+/// carry `nonce`, so that nothing an earlier run cached is reused.
+fn pipelined_workspace(nonce: u128) -> cargo_test_support::ProjectBuilder {
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            &format!("pub fn n() -> u128 {{ {nonce} }}"),
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u128 { base::n() + 1 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+}
+
+/// What is left in the hand-off directory, where a pipelined library's
+/// rustc finishes after its metadata action has ended.
+fn handoff_leftovers(p: &Project) -> Vec<std::path::PathBuf> {
+    let dir = p.root().join("target/bargo/buck-out/bargo-handoff");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// As under cargo, a pipelined library is compiled once: the action its
+/// dependents wait for ends at its metadata, and the action that links it
+/// takes the rest from the same rustc.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelined_library_compiles_once() {
+    require_buck!();
+    let nonce = nonce() % 1_000_000_000;
+    let p = pipelined_workspace(nonce).build();
+    // Logs each crate rustc compiles. Unconfined, to write outside buck-out.
+    let log = p.root().join("rustc.log");
+    let wrapper = p.root().join("log-rustc");
+    let script = format!(
+        "#!/bin/sh\n\
+         prev=\nfor arg; do\n\
+           [ \"$prev\" = --crate-name ] && echo \"$arg\" >> '{}'\n\
+           prev=$arg\n\
+         done\n\
+         exec \"$@\"\n",
+        log.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    buck(&p, "build")
+        .env("BARGO_PIPELINE", "on")
+        .env("BARGO_CONFINE", "off")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("{}\n", nonce + 1))
+        .run();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    let base = log.lines().filter(|name| *name == "base").count();
+    assert_eq!(base, 1, "`base` should be compiled once:\n{log}");
+    let left = handoff_leftovers(&p);
+    assert!(left.is_empty(), "hand-off slots left behind: {left:?}");
+}
+
+/// Pipelining is on unless `BARGO_PIPELINE=off`, as cargo pipelines.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelining_is_on_by_default() {
+    require_buck!();
+    let p = pipelined_workspace(nonce() % 1_000_000_000).build();
+    let metas = |p: &Project| {
+        let graph: serde_json::Value =
+            serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+        let units = graph["units"].as_array().unwrap().clone();
+        let names = units.iter().map(|u| u["name"].as_str().unwrap().to_owned());
+        names.filter(|name| name.ends_with("-meta")).count()
+    };
+
+    buck(&p, "build").run();
+    assert_ne!(metas(&p), 0, "no library was pipelined by default");
+
+    buck(&p, "build").env("BARGO_PIPELINE", "off").run();
+    assert_eq!(metas(&p), 0, "`BARGO_PIPELINE=off` still pipelined");
+}
+
+/// A library compiled against metadata waits for no dependency's code
+/// generation, indirect ones included: as `--extern`, the `-L dependency=`
+/// directories it searches are the metadata actions'.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelined_library_waits_for_no_dependency_s_codegen() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "top", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("base/src/lib.rs", "pub fn n() -> u32 { 2 }")
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "top/Cargo.toml",
+            r#"
+                [package]
+                name = "top"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file("top/src/lib.rs", "pub fn n() -> u32 { mid::n() + 1 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                top = { path = "../top" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", top::n()); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    p.process(p.bin("app")).with_stdout_data("7\n").run();
+
+    let graph: serde_json::Value =
+        serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+    let units = graph["units"].as_array().unwrap();
+    let names: Vec<&str> = units.iter().map(|u| u["name"].as_str().unwrap()).collect();
+    let pipelined = |dep: &str| names.contains(&format!("{dep}-meta").as_str());
+    for unit in units {
+        let name = unit["name"].as_str().unwrap();
+        // Libraries alone: a binary links, and needs every rlib.
+        if !name.starts_with("top-top-") {
+            continue;
+        }
+        let deps = unit["deps"].as_array().unwrap();
+        let full: Vec<&str> = deps
+            .iter()
+            .map(|d| d.as_str().unwrap())
+            .filter(|d| pipelined(d))
+            .collect();
+        assert!(
+            full.is_empty(),
+            "`{name}` waits for code generation of {full:?}"
+        );
+    }
+}
+
+/// `check` builds metadata alone: nothing is handed off, and no code is
+/// generated once its actions have ended.
+#[cargo_test]
+fn pipelined_check_starts_no_codegen() {
+    require_buck!();
+    let p = pipelined_workspace(nonce() % 1_000_000_000).build();
+
+    buck(&p, "check").env("BARGO_PIPELINE", "on").run();
+
+    let left = handoff_leftovers(&p);
+    assert!(left.is_empty(), "`check` handed off: {left:?}");
+    let rlibs: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    assert!(rlibs.is_empty(), "`check` generated code: {rlibs:?}");
+}
+
+// Pipelining is Unix only.
+#[cfg(unix)]
+#[cargo_test]
+fn pipelined_library_whose_generated_code_names_out_dir_links() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        // As cranelift-assembler-x64 does: generated code that names a file
+        // beside it by its path in `OUT_DIR`.
+        .file(
+            "base/build.rs",
+            r#"
+                fn main() {
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(
+                        format!("{out}/files.rs"),
+                        format!("pub const FILES: &[&str] = &[\"{out}/files.rs\"];"),
+                    )
+                    .unwrap();
+                }
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            r#"
+                include!(concat!(env!("OUT_DIR"), "/files.rs"));
+                pub fn n() -> usize { FILES.len() * 2 }
+            "#,
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> usize { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{} {}", mid::n(), base::FILES[0].ends_with("/files.rs")); }"#,
+        )
+        .build();
+
+    // `mid` compiles against `base`'s metadata-only twin and `app` links
+    // `base`'s full build: both must see `OUT_DIR` at one path, or their
+    // crate hashes differ and rustc refuses the pair.
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6 true\n").run();
+}
+
+#[cargo_test]
+fn pipelined_library_using_const_random_links() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["const-random-macro", "base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "const-random-macro/Cargo.toml",
+            r#"
+                [package]
+                name = "const-random-macro"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        // As const-random-macro does: seeded when it is compiled, else
+        // random in every compile that calls it.
+        .file(
+            "const-random-macro/src/lib.rs",
+            r#"
+                use proc_macro::TokenStream;
+                #[proc_macro]
+                pub fn const_random(_: TokenStream) -> TokenStream {
+                    let value: u128 = match option_env!("CONST_RANDOM_SEED") {
+                        Some(seed) => seed.bytes().map(u128::from).sum(),
+                        None => std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos(),
+                    };
+                    format!("{value}u128").parse().unwrap()
+                }
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                const-random-macro = { path = "../const-random-macro" }
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            r#"
+                pub const TAG: u128 = const_random_macro::const_random!();
+                pub fn n() -> u128 { TAG % 1 + 2 }
+            "#,
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u128 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    // `base`'s two actions each expand `const_random!`: unseeded, they
+    // disagree, and `mid`, compiled against one, cannot link with the other.
+    buck(&p, "build").env("BARGO_PIPELINE", "on").run();
+    p.process(p.bin("app")).with_stdout_data("6\n").run();
+    // The seed is this machine's own: some crates key hashers with it.
+    #[cfg(unix)]
+    {
+        let seed = paths::home().join(".cargo/bargo-const-random-seed");
+        let mode = std::fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "`{}`", seed.display());
+    }
+}
+
+#[cargo_test]
+fn pipelining_does_not_allow_features_on_stable() {
+    require_buck!();
+    if cargo_test_support::is_nightly() {
+        // A nightly toolchain allows `#![feature]`, under cargo too.
+        eprintln!("skipped: on a nightly toolchain `#![feature]` is allowed");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["base", "mid", "app"]
+            "#,
+        )
+        .file(
+            "base/Cargo.toml",
+            r#"
+                [package]
+                name = "base"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "base/src/lib.rs",
+            "#![feature(rustc_attrs)]\npub fn n() -> u32 { 2 }",
+        )
+        .file(
+            "mid/Cargo.toml",
+            r#"
+                [package]
+                name = "mid"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                base = { path = "../base" }
+            "#,
+        )
+        .file("mid/src/lib.rs", "pub fn n() -> u32 { base::n() * 3 }")
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                mid = { path = "../mid" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mid::n()); }"#,
+        )
+        .build();
+
+    // bargo needs `RUSTC_BOOTSTRAP` for its own `-Z` flag; the crate must
+    // not get nightly features from it, as cargo on stable gives none.
+    buck(&p, "build")
+        .env("BARGO_PIPELINE", "on")
+        .with_status(101)
+        .with_stderr_contains("[..]rustc_attrs[..]")
+        .run();
 }
 
 #[cargo_test]
@@ -1573,12 +3619,14 @@ fn script_output_naming_its_checkout_is_used_from_another() {
 fn git(dir: &std::path::Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
-        // Not the machine's own hooks and signing.
+        // Not the machine's own hooks, signing and ignored files.
         .args([
             "-c",
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
         ])
         .args(args)
         .current_dir(dir)
@@ -1643,11 +3691,8 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
     git(&a.root(), &["add", "."]);
     git(&a.root(), &["commit", "-q", "-m", "first"]);
     buck(&a, "build").run();
-    // What the build learned about the workspace, committed as a project would.
-    git(&a.root(), &["add", "Bargo.lock"]);
-    git(&a.root(), &["commit", "-q", "-m", "learned"]);
-    buck(&a, "build").run();
 
+    // What `a` learned reaches the clone through this machine's record.
     let b = paths::root().join("b");
     git(&paths::root(), &["clone", "-q", "a", "b"]);
     let b = Project::from_template(&b);
@@ -1656,6 +3701,25 @@ fn build_script_reading_git_and_cargo_state_is_shared_by_clones() {
         .with_stderr_contains("[..]Commands: 3 (cached: 3, remote: 0, local: 0)[..]")
         .run();
     b.process(b.bin("stamped")).with_stdout_data("7").run();
+}
+
+/// Waits out Linux's "Text file busy": a test thread that forks while
+/// `program` is still open for writing hands the child the open file, and
+/// running it fails until that child has gone on to exec.
+fn wait_until_executable(program: &Path) {
+    for _ in 0..100 {
+        match std::process::Command::new(program)
+            .arg("--version")
+            .output()
+        {
+            // ETXTBSY on Linux.
+            Err(err) if err.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => return,
+        }
+    }
+    panic!("`{}` stayed busy", program.display());
 }
 
 #[cargo_test]
@@ -1672,6 +3736,7 @@ fn bargo_installed_elsewhere_hits_cache() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     let bargo = elsewhere.join("bargo");
     std::fs::copy(crate::utils::cargo_exe(), &bargo).unwrap();
+    wait_until_executable(&bargo);
     let b = workspace("b", &answer).build();
     b.process(&bargo)
         .arg("build")
@@ -1876,8 +3941,12 @@ fn as_cargo_runs_under_rustup_like_its_proxy() {
 fn doc_builds_with_buck2_by_default() {
     require_buck!();
     let p = workspace("foo", "14").build();
-    p.cargo("doc --no-deps")
-        .env_remove("BARGO_BACKEND")
+    let mut doc = p.cargo("doc --no-deps");
+    if unconfinable_here() {
+        // Its own warning, not the one about the backend.
+        doc.env("BARGO_CONFINE", "off");
+    }
+    doc.env_remove("BARGO_BACKEND")
         .env("BARGO_BUCK2_ARGS", "--no-buckd")
         .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: [..]")
@@ -1887,7 +3956,7 @@ fn doc_builds_with_buck2_by_default() {
     assert!(p.root().join("target/doc/app/index.html").is_file());
 }
 
-/// A script that reads `BARGO_TEST_SETTING`, which bargo learns into `Bargo.lock`.
+/// A script that reads `BARGO_TEST_SETTING`, which bargo learns.
 fn setting_project(name: &str) -> Project {
     let p = project()
         .at(name)
@@ -1911,38 +3980,8 @@ fn setting_project(name: &str) -> Project {
             r#"fn main() { println!("{}", env!("SETTING")); }"#,
         )
         .build();
-    // --locked is about Bargo.lock here, not Cargo.lock.
     p.cargo("generate-lockfile").run();
     p
-}
-
-/// CI builds with --locked, and a project new to bargo has no `Bargo.lock`:
-/// writing one changes nothing that is built, so it is written, with a nudge.
-#[cargo_test]
-fn locked_writes_a_missing_bargo_lock_with_a_warning() {
-    require_buck!();
-    let p = setting_project("first");
-    buck(&p, "build --locked")
-        .env("BARGO_TEST_SETTING", "one")
-        .with_stderr_contains("[WARNING] wrote `Bargo.lock`, new, although --locked was passed[..]")
-        .run();
-    assert!(p.read_file("Bargo.lock").contains("BARGO_TEST_SETTING"));
-}
-
-/// Once `Bargo.lock` exists, --locked keeps it as it is: a script newly
-/// reading something stops a CI build.
-#[cargo_test]
-fn locked_refuses_to_change_an_existing_bargo_lock() {
-    require_buck!();
-    let p = setting_project("second");
-    p.change_file("Bargo.lock", "# Generated by bargo.\nversion = 1\n");
-    buck(&p, "build --locked")
-        .env("BARGO_TEST_SETTING", "one")
-        .with_status(101)
-        .with_stderr_contains(
-            "[ERROR] cannot update the lock file `[..]Bargo.lock` because --locked was passed[..]",
-        )
-        .run();
 }
 
 /// A workspace that is a buck2 project of its own builds on buck2 too:
@@ -1961,18 +4000,69 @@ fn own_buckconfig_is_left_alone() {
 }
 
 /// Upstream may not want bargo's files: a build leaves nothing in the
-/// workspace but `Bargo.lock` and the target directory.
+/// workspace but the target directory, even when it learns something.
 #[cargo_test]
-fn a_build_leaves_only_bargo_lock_and_target() {
+fn a_build_leaves_only_target() {
     require_buck!();
-    let p = workspace("foo", "13").build();
+    let p = setting_project("leaves");
     let before = entries(&p.root());
-    buck(&p, "build").run();
+    buck(&p, "build").env("BARGO_TEST_SETTING", "one").run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(learned.contains("BARGO_TEST_SETTING"), "{learned}");
     buck(&p, "doc").run();
-    let mut added: Vec<String> = entries(&p.root()).difference(&before).cloned().collect();
-    // Only a build script's reads go in `Bargo.lock`, and this has none.
-    added.retain(|name| name != "Cargo.lock" && name != "Bargo.lock");
+    let added: Vec<String> = entries(&p.root()).difference(&before).cloned().collect();
     assert_eq!(added, ["target"]);
+}
+
+/// A package built alone in a new checkout does not stop the others from
+/// starting from what was learned of them: the full build after it learns
+/// nothing, instead of running their scripts again round after round.
+#[cargo_test]
+fn building_one_package_first_does_not_stop_the_rest_starting_from_what_was_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let shared = format!("shared-{}\n", nonce() % 1_000_000);
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", "[workspace]\nmembers = [\"peeks\", \"alone\"]\n")
+        .file("shared.txt", &shared)
+        .file("peeks/Cargo.toml", &basic_manifest("peeks", "0.1.0"))
+        .file(
+            "peeks/build.rs",
+            r#"
+                fn main() {
+                    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+                    let text = std::fs::read_to_string(dir.join("../shared.txt")).unwrap();
+                    println!("cargo::rustc-env=SHARED={}", text.trim());
+                }
+            "#,
+        )
+        .file("peeks/src/main.rs", r#"fn main() { println!("{}", env!("SHARED")); }"#)
+        .file("alone/Cargo.toml", &basic_manifest("alone", "0.1.0"))
+        .file("alone.txt", "alone\n")
+        .file("alone/build.rs", "fn main() {}")
+        .file("alone/src/main.rs", "fn main() {}")
+        .build();
+    let repo = git::init(&a.root());
+    git::add(&repo);
+    git::commit(&repo);
+    buck(&a, "build").run();
+
+    let b = git_clone(&a, "b");
+    // Something new to learn in the package built alone.
+    b.change_file(
+        "alone/build.rs",
+        r#"fn main() { std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../alone.txt")).unwrap(); }"#,
+    );
+    buck(&b, "build -p alone -v")
+        .with_stderr_contains("[..]Learned build script of `alone` reads `alone.txt`[..]")
+        .run();
+    buck(&b, "build")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+    b.process(b.bin("peeks")).with_stdout_data(shared).run();
 }
 
 /// Every name in `dir`, its subdirectories' included, relative to it; not
@@ -2101,8 +4191,12 @@ fn compare_with_job_queue(p: &Project, steps: &[Step<'_>], canon: fn(&str) -> St
                 Step::Run(args) => {
                     let mut e = buck(p, args);
                     e.env("BARGO_BACKEND", backend);
-                    // Only what cargo would print.
+                    // Only what cargo would print: not the warning that
+                    // actions run unconfined, where Landlock cannot confine.
                     e.env_remove("BARGO_SHOW_BUCK2");
+                    if unconfinable_here() {
+                        e.env("BARGO_CONFINE", "off");
+                    }
                     let out = e.build_command().output().unwrap();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     transcript.push_str(&format!("$ cargo {args}  [{}]\n", out.status));
@@ -2552,6 +4646,43 @@ fn editing_a_sister_git_checkout_rebuilds_it() {
     p.process(p.bin("app")).with_stdout_data("edited 2\n").run();
 }
 
+/// Under `cargo fix` only the crates it fixes may write the workspace: not
+/// a build script, nor the repository or bargo's files.
+#[cargo_test]
+fn fix_lets_only_the_fixed_crates_write_the_workspace() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let source = paths::root().join("foo/src/planted.rs");
+    let git = paths::root().join("foo/.git/planted");
+    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let p = tries_to_get_out(&[&source, &git, &bargo_s], &listener);
+    std::fs::create_dir_all(p.root().join(".git")).unwrap();
+    buck(&p, "fix --allow-no-vcs").run();
+    buck(&p, "build").run();
+    p.process(p.bin("escape"))
+        .with_stdout_data(got_only_the_network())
+        .run();
+    assert!(!source.exists() && !git.exists() && !bargo_s.exists());
+}
+
+/// A misspelt setting is refused, never taken as `on` or `off`.
+#[cargo_test]
+fn confine_setting_unknown_is_refused() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_CONFINE", "no")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_CONFINE=no is not a setting\n[..]")
+        .run();
+}
+
 /// `cargo fix` on buck2 too, not on the job queue beside it, which would
 /// keep a second copy of every artifact. Its rustc proxies report to cargo
 /// over TCP, and edit the sources.
@@ -2594,4 +4725,462 @@ fn a_local_cache_gets_many_narrow_connections() {
         config.contains("max_concurrency_per_connection = 25\n"),
         "{config}"
     );
+}
+
+/// A directory of executable scripts, each `(name, body)`, for PATH.
+#[cfg(unix)]
+fn tool_dir(dir: &str, tools: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = paths::root().join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, body) in tools {
+        let tool = dir.join(name);
+        std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+/// The test's PATH with `dirs` before it.
+#[cfg(unix)]
+fn path_with(dirs: &[&Path]) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let all = dirs
+        .iter()
+        .map(|dir| dir.to_path_buf())
+        .chain(std::env::split_paths(&inherited));
+    std::env::join_paths(all).unwrap()
+}
+
+/// A package whose build script runs `bargotool`, found on PATH, and whose
+/// binary prints what it printed, and the PATH the script was given.
+#[cfg(unix)]
+fn runs_tool(at: &str, nonce: u128) -> Project {
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                let tool = std::process::Command::new("bargotool").output();
+                let tool = tool.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+                println!("cargo::rustc-env=TOOL={{}}", tool.unwrap_or_else(|_| "none".into()));
+                println!("cargo::rustc-env=SEEN_PATH={{}}", std::env::var("PATH").unwrap());
+            }}
+        "#
+    );
+    project()
+        .at(at)
+        .file("Cargo.toml", &basic_manifest("tooled", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("tool {}\npath {}", env!("TOOL"), env!("SEEN_PATH")); }"#,
+        )
+        .build()
+}
+
+/// What is on the shell's PATH is not in any action's key, only what a tool
+/// found there is: a checkout built from a shell with another directory on
+/// PATH takes every result from the cache.
+#[cfg(unix)]
+#[cargo_test]
+fn actions_share_the_cache_whatever_else_is_on_path() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let other = tool_dir("other", &[]);
+    let nonce = nonce();
+    let a = runs_tool("a", nonce);
+    buck(&a, "build -v").env("PATH", path_with(&[&tools])).run();
+    let b = runs_tool("b", nonce);
+    buck(&b, "build -v")
+        .env("PATH", path_with(&[&other, &tools]))
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
+        .run();
+}
+
+/// HOME is not in an action's key: another user's build, or one with HOME
+/// elsewhere, shares the cache. A script still sees it, and what it reads
+/// there is learned and keyed as any read is.
+#[cfg(unix)]
+#[cargo_test]
+fn actions_share_the_cache_whatever_home_is() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let script = |nonce: u128| {
+        format!(
+            r#"fn main() {{ /* {nonce} */ println!("cargo::rustc-env=SEEN_HOME={{}}", std::env::var("HOME").unwrap()); }}"#
+        )
+    };
+    let homed = |at: &str, nonce: u128| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("homed", "0.1.0"))
+            .file("build.rs", &script(nonce))
+            .file(
+                "src/main.rs",
+                r#"fn main() { println!("{}", env!("SEEN_HOME")); }"#,
+            )
+            .build()
+    };
+    let other = paths::root().join("other-home");
+    std::fs::create_dir_all(&other).unwrap();
+    let nonce = nonce();
+    let a = homed("a", nonce);
+    buck(&a, "build -v").run();
+    let b = homed("b", nonce);
+    buck(&b, "build -v")
+        .env("HOME", &other)
+        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
+        .run();
+    let c = homed("c", nonce + 1);
+    buck(&c, "build").env("HOME", &other).run();
+    let out = std::process::Command::new(c.bin("homed")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.trim(), other.to_str().unwrap());
+}
+
+/// A build script finds on PATH the tool the shell would, as under cargo; it
+/// is learned by name, and keyed by what that name finds, not by where else
+/// it was looked for.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_runs_the_tool_the_shell_would_and_is_keyed_by_it() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let one = tool_dir("one", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    buck(&p, "build").env("PATH", path_with(&[&one])).run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool one")
+        .run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
+    assert!(learned.contains("\"@PATH@/bargotool\""), "{learned}");
+    assert!(!learned.contains(one.to_str().unwrap()), "{learned}");
+
+    // Another earlier on PATH is another tool.
+    let two = tool_dir("two", &[("bargotool", "echo two")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&two, &one]))
+        .run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool two")
+        .run();
+
+    // As is the same one, changed.
+    tool_dir("two", &[("bargotool", "echo three")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&two, &one]))
+        .run();
+    p.process(p.bin("tooled"))
+        .with_stdout_contains("tool three")
+        .run();
+}
+
+/// A build script's PATH holds the system's directories and the tools it was
+/// learned to use, not the shell's; `BARGO_ACTION_PATH=inherit` gives it the
+/// shell's, in its key, as before.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_s_path_is_not_the_shell_s() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    // Not through the test's matchers, which name the test's root `[ROOT]`.
+    let seen = |p: &Project| {
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    buck(&p, "build").env("PATH", path_with(&[&tools])).run();
+    let out = seen(&p);
+    assert!(out.contains("tool one"), "{out}");
+    assert!(!out.contains(tools.to_str().unwrap()), "{out}");
+
+    buck(&p, "build")
+        .env("PATH", path_with(&[&tools]))
+        .env("BARGO_ACTION_PATH", "inherit")
+        .run();
+    let out = seen(&p);
+    assert!(out.contains(tools.to_str().unwrap()), "{out}");
+}
+
+/// A script bargo does not watch could not learn what it runs, so it gets the
+/// shell's PATH; and under `inherit` the PATH is in every key, so another
+/// PATH runs it again.
+#[cfg(unix)]
+#[cargo_test]
+fn unwatched_or_inheriting_script_gets_the_shell_s_path() {
+    require_buck!();
+    let tools = tool_dir("tools", &[("bargotool", "echo one")]);
+    let other = tool_dir("other", &[]);
+    let p = runs_tool("foo", nonce());
+    let seen = |p: &Project| {
+        let out = std::process::Command::new(p.bin("tooled"))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    buck(&p, "build")
+        .env("PATH", path_with(&[&tools]))
+        .env("BARGO_SEAL", "off")
+        .run();
+    let out = seen(&p);
+    assert!(out.contains(tools.to_str().unwrap()), "{out}");
+
+    let inherit = |dirs: &[&Path]| {
+        let mut build = buck(&p, "build -v");
+        build
+            .env("PATH", path_with(dirs))
+            .env("BARGO_ACTION_PATH", "inherit");
+        build
+    };
+    inherit(&[&tools]).run();
+    inherit(&[&other, &tools])
+        .with_stderr_does_not_contain("[..]Commands: [..] local: 0)[..]")
+        .run();
+}
+
+/// A directory on PATH named relative to where bargo runs is found from
+/// there, as the shell would, not from where the action runs.
+#[cfg(unix)]
+#[cargo_test]
+fn relative_directory_on_path_is_found_from_where_bargo_runs() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    tool_dir("tools", &[("bargotool", "echo one")]);
+    let p = runs_tool("foo", nonce());
+    let path = std::env::join_paths(
+        std::iter::once(std::path::PathBuf::from("../tools"))
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    buck(&p, "build").env("PATH", &path).run();
+    let out = std::process::Command::new(p.bin("tooled"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("tool one"), "{out}");
+}
+
+/// A tool the shell's PATH finds in the system's directories, where every
+/// action finds it anyway, is not learned.
+#[cfg(unix)]
+#[cargo_test]
+fn tool_the_system_s_directories_hold_is_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    // Only what builds, then the system's: `env` is the system's.
+    let inherited = std::env::var_os("PATH").unwrap();
+    let needed = std::env::split_paths(&inherited)
+        .filter(|dir| dir.join("buck2").is_file() || dir.join("rustc").is_file())
+        .filter(|dir| !dir.join("env").exists());
+    let path = std::env::join_paths(needed.chain(["/usr/bin".into(), "/bin".into()])).unwrap();
+    let script = format!(
+        r#"fn main() {{ /* {} */ std::process::Command::new("env").output().unwrap(); }}"#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("sys", "0.1.0"))
+        .file("build.rs", &script)
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+    let learned = std::fs::read_to_string(learned_file(&p)).unwrap_or_default();
+    assert!(!learned.contains("@PATH@/env"), "{learned}");
+}
+
+/// A linker named by its path is keyed by what is there: rustc runs it
+/// wherever PATH points.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_named_by_path_is_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let dir = tool_dir(
+        "linkers",
+        &[("bargolinker", &format!("exec {} \"$@\"", cc.display()))],
+    );
+    let flags = format!("-C linker={}", dir.join("bargolinker").display());
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    buck(&p, "build").env("RUSTFLAGS", &flags).run();
+
+    tool_dir("linkers", &[("bargolinker", "echo refused >&2; exit 7")]);
+    buck(&p, "build")
+        .env("RUSTFLAGS", &flags)
+        .with_status(101)
+        .with_stderr_contains("[..]refused[..]")
+        .run();
+}
+
+/// A script that runs `rustc` by name gets the build's rustc, which its key
+/// names, not another the shell's PATH finds first.
+#[cfg(unix)]
+#[cargo_test]
+fn build_script_s_rustc_is_the_build_s() {
+    require_buck!();
+    let rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("rustc"))
+        .find(|rustc| rustc.is_file())
+        .expect("a `rustc` on PATH");
+    let other = tool_dir("other", &[("rustc", "echo other rustc")]);
+    let script = format!(
+        r#"
+            fn main() {{
+                // {}
+                let out = std::process::Command::new("rustc").arg("-V").output().unwrap();
+                let out = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                println!("cargo::rustc-env=RAN={{out}}");
+            }}
+        "#,
+        nonce()
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("ran", "0.1.0"))
+        .file("build.rs", &script)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("RAN")); }"#,
+        )
+        .build();
+    buck(&p, "build")
+        .env("PATH", path_with(&[&other]))
+        .env("RUSTC", &rustc)
+        .run();
+    let out = std::process::Command::new(p.bin("ran")).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.starts_with("rustc "), "{out}");
+}
+
+/// rustc finds the linker, `cc`, on the shell's PATH as under cargo, and what
+/// it finds is in the key of what it links.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_on_path_is_used_and_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let linker = tool_dir(
+        "linker",
+        &[("cc", &format!("exec {} \"$@\"", cc.display()))],
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    buck(&p, "build").env("PATH", path_with(&[&linker])).run();
+
+    tool_dir("linker", &[("cc", "echo refused >&2; exit 7")]);
+    buck(&p, "build")
+        .env("PATH", path_with(&[&linker]))
+        .with_status(101)
+        .with_stderr_contains("[..]refused[..]")
+        .run();
+}
+
+/// A linker named in `RUSTFLAGS`, as rustc takes it in one argument, and a
+/// tool it runs that `BARGO_ACTION_TOOLS` names: each is given and keyed.
+#[cfg(unix)]
+#[cargo_test]
+fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
+    require_buck!();
+    let cc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cc"))
+        .find(|cc| cc.is_file())
+        .expect("a `cc` on PATH");
+    let linker = format!("bargoextra && exec {} \"$@\"", cc.display());
+    let tools = tool_dir(
+        "linkers",
+        &[("bargolinker", &linker), ("bargoextra", "true")],
+    );
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .build();
+    let build = |status| {
+        let mut build = buck(&p, "build");
+        build
+            .env("PATH", path_with(&[&tools]))
+            .env("RUSTFLAGS", "-Clinker=bargolinker")
+            .env("BARGO_ACTION_TOOLS", "bargoextra")
+            .with_status(status);
+        build
+    };
+    build(0).run();
+
+    tool_dir("linkers", &[("bargoextra", "echo refused >&2; exit 7")]);
+    build(101).with_stderr_contains("[..]refused[..]").run();
+}
+
+/// cargo builds whatever bytes PATH holds, and so does bargo: the tools on
+/// it are still found.
+#[cfg(unix)]
+#[cargo_test]
+fn path_that_is_not_utf8_still_builds() {
+    use std::os::unix::ffi::OsStringExt as _;
+    require_buck!();
+    let odd = std::ffi::OsString::from_vec(b"/no/such/\xff".to_vec());
+    let path = std::env::join_paths(
+        std::iter::once(odd.into())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("odd", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("PATH", &path).run();
+}
+
+/// On every system, Windows too, where actions always get the shell's PATH.
+#[cargo_test]
+fn action_path_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_PATH", "sometimes")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_ACTION_PATH=sometimes is not a setting")
+        .run();
+}
+
+#[cargo_test]
+fn action_tool_that_is_not_a_name_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_ACTION_TOOLS", "mold,/opt/mold/bin/mold")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] BARGO_ACTION_TOOLS names `/opt/mold/bin/mold`, which is not a tool's name\n\
+             [HELP] name a program as a shell finds it on PATH, as `mold`",
+        )
+        .run();
 }

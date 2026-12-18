@@ -37,10 +37,15 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     # Everything but the outputs goes in a file: a big crate's command
     # overflows Windows' 32 KiB command line. JSON, as arguments hold newlines.
     args = ["--epoch", ctx.attrs.epoch, "--unit", ctx.attrs.name]
+    if ctx.attrs.unconfined:
+        args.append("--unconfined")
     if ctx.attrs.script:
         args.append("--script")
     if ctx.attrs.seal != None:
-        args += ["--seal", ctx.attrs.seal]
+        # The seal's own epoch, in the key of sealed scripts alone: raised when
+        # what the seal gives a script unrecorded shrinks, so no result run
+        # under the wider seal is used. 1: cargo's `bin` is no longer given.
+        args += ["--seal", ctx.attrs.seal, "--seal-epoch", "1"]
     if ctx.attrs.strict:
         args.append("--strict")
     for read in ctx.attrs.reads:
@@ -53,6 +58,18 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--linked", crate]
     if ctx.attrs.pages != None:
         args += ["--pages", ctx.attrs.pages]
+    if ctx.attrs.drop_objects:
+        args.append("--drop-objects")
+    if ctx.attrs.dsym:
+        args.append("--dsym")
+    if ctx.attrs.package != None:
+        args += ["--package", ctx.attrs.package]
+    if ctx.attrs.handoff != None:
+        args += ["--handoff", ctx.attrs.handoff]
+    if ctx.attrs.handoff_meta:
+        args.append("--handoff-meta")
+    for port in ctx.attrs.fix_ports:
+        args += ["--fix-port", str(port)]
     for parts in ctx.attrs.script_outputs:
         args += ["--script-output", _resolve(parts, deps)]
     if ctx.attrs.cwd != None:
@@ -101,6 +118,10 @@ bargo_unit = rule(
         "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
+        # Runs the action unconfined (`BARGO_CONFINE=off`, or its package
+        # named by `BARGO_UNCONFINED`); in its key, so a confined build never
+        # takes what an unconfined one made.
+        "unconfined": attrs.bool(default = False),
         # Paths a unit reads, each followed by `=` and what was there when
         # the command was written: its package's directory, and the paths
         # outside it a sealed build script reads.
@@ -110,6 +131,22 @@ bargo_unit = rule(
         # A build script to run, rather than a rustc invocation.
         # Sealed without reporting what it was denied.
         "strict": attrs.bool(default = False),
+        # Deletes the object files rustc leaves beside a library on macOS.
+        "drop_objects": attrs.bool(default = False),
+        # Makes an executable's `.dSYM` and drops the objects it was made from.
+        "dsym": attrs.bool(default = False),
+        # The ports on this machine of `cargo fix`'s servers, which its rustc
+        # proxy reports to: set by bargo for the units it fixes, never from
+        # a unit's environment, which a repository's `[env]` adds to.
+        "fix_ports": attrs.list(attrs.int(), default = []),
+        # A pipelined library's two actions share one rustc, which the first
+        # of them to run starts and both take their outputs from: named by
+        # the library's unit. The metadata action ends at its `.rmeta`.
+        "handoff": attrs.option(attrs.string(), default = None),
+        "handoff_meta": attrs.bool(default = False),
+        # The package's directory, for a crate of the workspace: what it
+        # reads outside it is reported.
+        "package": attrs.option(attrs.string(), default = None),
         "script": attrs.bool(default = False),
         # Output directories of the build scripts whose output this unit uses.
         "script_outputs": attrs.list(attrs.list(_PART), default = []),
@@ -133,6 +170,7 @@ def bargo_units(graph):
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
             epoch = graph["epoch"],
+            unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),
@@ -145,5 +183,11 @@ def bargo_units(graph):
             script_outputs = unit.get("script_outputs", []),
             seal = unit.get("seal"),
             strict = unit.get("strict", False),
+            drop_objects = unit.get("drop_objects", False),
+            dsym = unit.get("dsym", False),
+            fix_ports = unit.get("fix_ports", []),
+            handoff = unit.get("handoff"),
+            handoff_meta = unit.get("handoff_meta", False),
+            package = unit.get("package"),
             visibility = ["PUBLIC"],
         )

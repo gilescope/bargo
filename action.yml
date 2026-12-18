@@ -89,11 +89,17 @@ runs:
 
     - name: Restore the build cache
       # The full action, not restore/save: its post step saves the cache when the job ends.
+      # Keyed by what decides most results, the dependencies and bargo's rules, not by
+      # run: an exact hit is not saved again, so a job saves only when they change,
+      # rather than every run, which overran the repository's 10 GB and evicted all.
+      # Each job restores its own first: another job's results are mostly not its own.
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bargo-cache
-        key: bargo-cache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: bargo-cache-${{ runner.os }}-${{ runner.arch }}-
+        key: bargo-cache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/Cargo.lock', 'src/compiler/buck/**') }}
+        restore-keys: |
+          bargo-cache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+          bargo-cache-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Start bazel-remote
       if: steps.os.outputs.br != ''

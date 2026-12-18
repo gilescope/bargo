@@ -3,6 +3,49 @@
 A drop-in `cargo` that builds with [buck2] and a shared, content-addressed
 cache: same subcommands, same flags, same output.
 
+It aims for a trifecta over vanilla `cargo`:
+
+* **Performance:** what was built once, anywhere, is not built again.
+* **Disk efficiency:** checkouts share one copy of each output, not a
+  `target/` each.
+* **Security:** build scripts and proc macros run confined, more than
+  under `cargo`, where they run as you with no limits at all. Not yet
+  fully: see [What is confined](#what-is-confined) before relying on it.
+
+## What is confined
+
+A build script or proc macro from a repository you build runs as you.
+bargo narrows what it can do; it is not yet a sandbox you can trust with
+a hostile repository.
+
+| It can...                              | macOS | Linux  | Windows | WSL2   |
+| -------------------------------------- | ----- | ------ | ------- | ------ |
+| read your files (`~/.ssh`, tokens)     | yes   | yes    | yes     | yes    |
+| make TCP connections                   | no    | no [1] | yes     | no [1] |
+| send UDP, use Unix sockets             | no    | yes    | yes     | yes    |
+| write outside the build                | no    | no [2] | no [3]  | no [2] |
+| overwrite other crates' build outputs  | yes   | yes    | yes     | yes    |
+| start programs outside its confinement | maybe | yes    | maybe   | yes    |
+| run unconfined from the repo's config  | yes   | yes    | yes     | yes    |
+
+[1] Linux 6.7 or later; bargo warns where the kernel cannot.
+[2] Not itself; but through a Unix socket it can ask a service to, such as
+`systemd --user` or Docker, which also start programs for it.
+[3] Except a file both labelled Low integrity and granting Everyone or
+your logon session, which few are.
+
+The last row: a repository's `.cargo/config.toml` can name a program, such
+as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
+cargo does.
+
+So today a script can still read a secret and, on Linux and Windows, send
+it out. Each `yes` above is planned work; this table changes as it lands.
+`BARGO_UNCONFINED=v8,foo@1.2` lets the packages it names, as `-p` does,
+out of confinement, and `BARGO_CONFINE=off` turns it off for all. Both are
+read from the environment alone, never from a repository's config. A
+package let out is trusted as cargo trusts every package: while it runs
+it can write anywhere you can, the shared cache included.
+
 ## Why
 
 bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after
@@ -16,9 +59,19 @@ So bargo leaves `rustc` alone and fixes the build instead:
 
 * Every action is keyed on the content of its inputs, not on mtimes or
   paths, so five agents in five checkouts of one project share one cache.
+* An action does not get your shell's PATH, which would put every
+  directory on it in the key. It gets the system's directories and links
+  to the tools it uses, keyed by what they are: rustc, its linker, and what
+  a build script was learned to run. A build script bargo cannot watch
+  still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
+  tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
+  your PATH, keyed, as before. Windows actions always get your PATH.
+  Your HOME is given but not keyed; what a script reads there is.
 * Results are reused across checkouts, branches and machines through a
   remote cache (bazel-remote, or any REAPI server).
-* Nothing is written into the workspace but `Bargo.lock`.
+* Nothing is written into the workspace: what build scripts were learned
+  to read is kept in the target directory, and shared between checkouts
+  on this machine by each package's source.
 
 [buck2]: https://buck2.build/
 

@@ -4,6 +4,11 @@ on:
   pull_request:
     branches:
       - "**"
+  # bargo: a PR restores only its own caches and the default branch's, so
+  # without a run here each PR's build cache starts empty.
+  push:
+    branches:
+      - master
 
 defaults:
   run:
@@ -295,9 +300,18 @@ jobs:
     - name: Upstream tests on buck2
       if: matrix.name == 'Linux x86_64 stable'
       continue-on-error: true
+      # A hang otherwise holds the job to its 6-hour limit.
+      timeout-minutes: 30
       run: cargo test -p cargo --test testsuite -- --skip close_output_during_drain
       env:
         BARGO_TEST_BACKEND: buck
+        # Cargo's own tests have build scripts call back to the test over
+        # TCP, which confinement denies, and the test then waits forever:
+        # confinement has its own tests in bargo_build.
+        BARGO_CONFINE: "off"
+        # Thousands of throwaway test crates would evict the results worth
+        # keeping from the job's size-capped cache.
+        BARGO_CACHE_ADDRESS: "off"
     # The testsuite generates a huge amount of data, and fetch-smoke-test was
     # running out of disk space.
     - name: Clear test output

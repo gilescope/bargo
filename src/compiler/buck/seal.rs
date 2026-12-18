@@ -4,7 +4,7 @@
 //! when its result is stale. bargo watches instead: a script runs with a
 //! [witness](WITNESS_LIB) loaded into it that writes down every path it, and
 //! what it starts, looks at. A path outside what every script is
-//! [given] is recorded in `Bargo.lock`, and what is at that path - a
+//! [given] is [learned](super::learned), and what is at that path - a
 //! file's hash, a directory's entry names, or nothing - joins the script's
 //! cache key. Looking and not finding counts: a result cached without it would
 //! still be served after the file had appeared.
@@ -15,8 +15,16 @@
 //! Watching is not stopping. `strict` mode instead denies a script
 //! everything it was not given, with `sandbox-exec`, and records nothing.
 //!
-//! macOS only. The witness does not see inside Apple's own binaries, such as
-//! `/bin/sh` and the `/usr/bin/cc` shim; see `witness.c`.
+//! macOS and glibc Linux. On macOS the witness does not see inside Apple's
+//! own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim (`witness.c`);
+//! on Linux, not inside statically linked programs (`witness_linux.c`).
+//! `strict` is macOS only.
+//!
+//! Apart from watching, every action is [confined](confinement): on macOS
+//! with `sandbox-exec`, no network, and writes only to the build's own
+//! directories; on Linux with Landlock, as far as the kernel's goes: writes
+//! as on macOS, and TCP (Linux 6.7 on), but not UDP nor sockets that are
+//! files, such as Docker's.
 
 use std::collections::BTreeSet;
 use std::path::Component;
@@ -29,15 +37,24 @@ pub(super) const UNLISTED: &str = "bargo-unlisted";
 
 pub(super) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The witness library, relative to the workspace root.
-pub(super) const WITNESS_LIB: &str = ".bargo/libbargo_witness.dylib";
+/// The witness library, relative to bargo's project.
+pub(super) const WITNESS_LIB: &str = if cfg!(target_os = "macos") {
+    ".bargo/libbargo_witness.dylib"
+} else {
+    ".bargo/libbargo_witness.so"
+};
 /// Tells the witness where to write.
 pub(super) const WITNESS_LOG_ENV: &str = "BARGO_WITNESS_LOG";
 /// Loads the witness into a process and, through the environment, its children.
-pub(super) const WITNESS_LOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+pub(super) const WITNESS_LOAD_ENV: &str = if cfg!(target_os = "macos") {
+    "DYLD_INSERT_LIBRARIES"
+} else {
+    "LD_PRELOAD"
+};
 
 /// The operating system and the developer tools. These are not hashed: like
 /// the toolchain, they are taken to be the same for everyone on the machine.
+#[cfg(target_os = "macos")]
 const SYSTEM: &[&str] = &[
     "/System",
     "/usr",
@@ -49,8 +66,30 @@ const SYSTEM: &[&str] = &[
     "/Library",
     "/Applications",
 ];
+/// The kernel's own files (`/proc`, `/sys`) besides. The Nix store is named
+/// by content, as the toolchain is by version.
+#[cfg(not(target_os = "macos"))]
+const SYSTEM: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/etc",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/run",
+    "/var",
+    "/nix/store",
+];
 /// Other names for parts of [`SYSTEM`].
+#[cfg(target_os = "macos")]
 const SYSTEM_LINKS: &[&str] = &["/var", "/etc"];
+#[cfg(not(target_os = "macos"))]
+const SYSTEM_LINKS: &[&str] = &[];
 /// Not part of the system: whatever was installed there is somebody's choice.
 const NOT_SYSTEM: &str = "/usr/local";
 
@@ -79,6 +118,24 @@ pub(super) fn given(path: &str, given: &[String]) -> bool {
     system || given.iter().any(|dir| path.starts_with(dir) || above(dir))
 }
 
+/// Whether `path` is a bargo executable, the directory it is in, or the
+/// `Info.plist` macOS looks for beside it: what a script running `$CARGO`
+/// reads of bargo. Never part of a key: what bargo's actions do is keyed by
+/// its epoch, and its bytes change with every build of it.
+pub(super) fn is_bargo(path: &Path) -> bool {
+    let exe = |dir: &Path| {
+        ["bargo", "bargo.exe"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+    };
+    let name = path.file_name().and_then(|name| name.to_str());
+    match name {
+        Some("bargo" | "bargo.exe") => path.is_file(),
+        Some("Info.plist") => path.parent().is_some_and(exe),
+        _ => path.is_dir() && exe(path),
+    }
+}
+
 /// The paths the witness wrote to `log`, which is removed.
 pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
     let seen = std::fs::read(log).unwrap_or_default();
@@ -101,6 +158,46 @@ fn normalize(path: &str) -> Option<String> {
         }
     }
     Some(normal.to_str()?.to_owned())
+}
+
+/// A `sandbox-exec` profile that denies nothing, for [`confinement`] to add to.
+pub(super) const ALLOW_ALL: &str = "(version 1)\n(allow default)\n";
+
+/// A rule of where a confined action may write: later rules win.
+#[derive(Debug, PartialEq)]
+pub(super) enum Write {
+    Allow(String),
+    Deny(String),
+}
+
+/// `sandbox-exec` rules that confine an action, whatever a crafted
+/// repository's build script or proc macro tries: no network, the cache on
+/// this machine included, beyond `cargo fix`'s servers at `ports` on this
+/// machine, and writes only as `writes` lets: each path writable if `true`,
+/// the later of two that cover a path deciding. Appended to a profile, as
+/// later rules win.
+///
+/// Not denied: talking to other programs through the system's services,
+/// beyond asking Launch Services to open something or Apple events to script
+/// it, either of which would run it outside.
+pub(super) fn confinement(writes: &[Write], ports: &[u16]) -> String {
+    let mut rules = "(deny network*)\n(deny file-write* (subpath \"/\"))\n".to_owned();
+    for port in ports {
+        rules += &format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n");
+    }
+    // `/dev/null`, terminals and the descriptors a process is handed.
+    rules += "(allow file-write* (subpath \"/dev\"))\n";
+    for write in writes {
+        let (rule, path) = match write {
+            Write::Allow(path) => ("allow", path),
+            Write::Deny(path) => ("deny", path),
+        };
+        rules += &format!("({rule} file-write* (subpath \"{}\"))\n", quote(path));
+    }
+    rules += "(deny mach-lookup\n\
+              \x20 (global-name \"com.apple.coreservices.launchservicesd\")\n\
+              \x20 (global-name \"com.apple.coreservices.appleevents\"))\n";
+    rules
 }
 
 /// A `sandbox-exec` profile that denies every read except the system,
