@@ -179,12 +179,16 @@ fn build_records_how_long_each_unit_took() {
             "no `{key}` in:\n{text}"
         );
     }
-    // Each crate's source size, counted as the build started, beside.
-    let key = "util util lib Build dev";
-    assert!(
-        text.contains(&format!("[sizes.\"{key}\"]")),
-        "no size of `{key}` in:\n{text}"
-    );
+    // Each crate's source size, counted as the build started, beside: by
+    // the job broker, which only Unix has.
+    #[cfg(unix)]
+    {
+        let key = "util util lib Build dev";
+        assert!(
+            text.contains(&format!("[sizes.\"{key}\"]")),
+            "no size of `{key}` in:\n{text}"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
