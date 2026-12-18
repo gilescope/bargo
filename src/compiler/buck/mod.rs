@@ -2007,6 +2007,26 @@ fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> Carg
     })
 }
 
+/// Under remote execution, the side files as `[bargo]` settings, which
+/// `rules.bzl` puts in every action's environment (experimental).
+fn side_config(project: &Path) -> CargoResult<String> {
+    if std::env::var_os("BARGO_REMOTE_EXECUTION").is_none() {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    for file in [
+        action::WORKSPACE_FILE,
+        action::PATH_FILE,
+        action::HOME_FILE,
+        action::RUSTC_FILE,
+    ] {
+        let value = paths::read(&project.join(file))?;
+        let name = file.trim_start_matches(".bargo/");
+        out.push_str(&format!("side_{name} = {}\n", value.trim_end()));
+    }
+    Ok(out)
+}
+
 /// Where actions find bargo, relative to buck2's project: a link to the
 /// running bargo. Its path is in every action's key, so it is the same
 /// wherever bargo is installed; what bargo's actions do is keyed by
@@ -2597,6 +2617,30 @@ fn write_project(
 ) -> CargoResult<()> {
     let root = runner.bcx.ws.root();
     let buckconfig = project.join(".buckconfig");
+    // Before the config, which under remote execution carries them.
+    paths::create_dir_all(project.join(".bargo"))?;
+    paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
+    let shell = shell_path(runner.bcx.gctx);
+    paths::write_if_changed(
+        project.join(action::PATH_FILE),
+        action::path_file_bytes(&shell),
+    )?;
+    let home = runner.bcx.gctx.get_env_os("HOME").unwrap_or_default();
+    paths::write_if_changed(
+        project.join(action::HOME_FILE),
+        action::path_file_bytes(home),
+    )?;
+    // A bare name, as cargo runs it, is what the shell's PATH finds.
+    let rustc = &runner.bcx.rustc().path;
+    let rustc = match rustc.parent() {
+        Some(dir) if dir.as_os_str().is_empty() => rustc
+            .to_str()
+            .and_then(|name| action::find_tool(name, &shell))
+            .unwrap_or_else(|| rustc.clone()),
+        _ => std::path::absolute(rustc)?,
+    };
+    let rustc = action::path_file_bytes(rustc.as_os_str());
+    paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
     let config = format!(
         "{GENERATED}\
          [cells]\n\
@@ -2629,11 +2673,13 @@ fn write_project(
          \n\
          [bargo]\n\
          cache = {on}\n\
-         remote = {remote}\n",
+         remote = {remote}\n\
+         {side}",
         on = cache.is_some(),
         // Experimental: the cache runs every action itself, as EarthBuild's
         // `WITH RE` does, which takes no results it did not produce.
         remote = cache.is_some() && std::env::var_os("BARGO_REMOTE_EXECUTION").is_some(),
+        side = side_config(project)?,
     );
     let config = match cache {
         None => config,
@@ -2686,28 +2732,6 @@ fn write_project(
     paths::write_if_changed(platforms.join(BUILDFILE), PLATFORM_BUILD_FILE)?;
     paths::write_if_changed(project.join(".bargo/platforms/defs.bzl"), PLATFORM)?;
     paths::write_if_changed(project.join(".bargo/units.json"), units)?;
-    paths::write_if_changed(project.join(action::WORKSPACE_FILE), utf8(root)?)?;
-    let shell = shell_path(runner.bcx.gctx);
-    paths::write_if_changed(
-        project.join(action::PATH_FILE),
-        action::path_file_bytes(&shell),
-    )?;
-    let home = runner.bcx.gctx.get_env_os("HOME").unwrap_or_default();
-    paths::write_if_changed(
-        project.join(action::HOME_FILE),
-        action::path_file_bytes(home),
-    )?;
-    // A bare name, as cargo runs it, is what the shell's PATH finds.
-    let rustc = &runner.bcx.rustc().path;
-    let rustc = match rustc.parent() {
-        Some(dir) if dir.as_os_str().is_empty() => rustc
-            .to_str()
-            .and_then(|name| action::find_tool(name, &shell))
-            .unwrap_or_else(|| rustc.clone()),
-        _ => std::path::absolute(rustc)?,
-    };
-    let rustc = action::path_file_bytes(rustc.as_os_str());
-    paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {

@@ -11,6 +11,14 @@
 
 UnitInfo = provider(fields = ["out"])
 
+# Experimental: under remote execution the executor has none of the side files
+# in `.bargo`, so their values travel in every action's environment.
+_SIDE = {
+    "BARGO_SIDE_" + name.upper(): read_root_config("bargo", "side_" + name, "")
+    for name in ["workspace", "path", "home", "rustc"]
+}
+_SIDE = {k: v for k, v in _SIDE.items() if v}
+
 # Stands for this unit's own output directory in the arguments file, which,
 # an input, cannot name an output; the wrapper puts `--out` in its place.
 _OWN_OUT = "@BARGO_OUT@"
@@ -88,6 +96,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
         allow_cache_upload = True,
+        env = _SIDE,
     )
     return [
         DefaultInfo(default_output = out, sub_targets = {"stderr": [DefaultInfo(default_output = stderr)]}),

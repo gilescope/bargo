@@ -585,11 +585,22 @@ fn is_executable(_: &Path) -> bool {
 /// The shell's PATH, as bargo's front wrote it to `file` ([`PATH_FILE`],
 /// [`RUSTC_FILE`]): its bytes, as a path need not be UTF-8.
 fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
-    let bytes = paths::read_bytes(&Path::new(project).join(file))?;
+    let bytes = side_file(project, file)?;
     #[cfg(unix)]
     return Ok(std::os::unix::ffi::OsStringExt::from_vec(bytes));
     #[cfg(not(unix))]
     return Ok(String::from_utf8_lossy(&bytes).into_owned().into());
+}
+
+/// One of the side files in buck2's project, or under remote execution the
+/// action's `BARGO_SIDE_<NAME>`: a remote executor has no such files, and
+/// gets their values in its key instead (experimental).
+fn side_file(project: &str, file: &str) -> CargoResult<Vec<u8>> {
+    let name = file.trim_start_matches(".bargo/").to_uppercase();
+    match std::env::var_os(format!("BARGO_SIDE_{name}")) {
+        Some(value) => Ok(path_file_bytes(&value)),
+        None => paths::read_bytes(&Path::new(project).join(file)),
+    }
 }
 
 /// The shell's PATH as [`path_file`] reads it.
@@ -710,7 +721,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let project = project
         .to_str()
         .context("buck2's project path is not UTF-8")?;
-    let workspace = paths::read(&Path::new(project).join(WORKSPACE_FILE))?;
+    let workspace = String::from_utf8(side_file(project, WORKSPACE_FILE)?)
+        .context("the workspace path is not UTF-8")?;
     let roots = Roots {
         project: project.to_owned(),
         workspace: workspace.trim_end().to_owned(),
