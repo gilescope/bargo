@@ -3179,6 +3179,45 @@ fn a_build_script_sees_its_wrappers_environment() {
     buck(&p, "auditable build").run();
 }
 
+/// As [`a_build_script_sees_its_wrappers_environment`], with a stub wrapper
+/// and a variable named in `BARGO_WRAPPER_ENV`, so it runs everywhere.
+#[cfg(unix)]
+#[cargo_test]
+fn a_build_script_sees_a_named_wrapper_variable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "wrapped"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"fn main() {
+                if std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some() {
+                    std::env::var("BARGO_TEST_WRAPPER_VAR").expect("BARGO_TEST_WRAPPER_VAR");
+                }
+            }"#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let wrapper = p.root().join("wrap-rustc");
+    std::fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    buck(&p, "build")
+        .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+        .env("BARGO_WRAPPER_ENV", "BARGO_TEST_WRAPPER_VAR")
+        .env("BARGO_TEST_WRAPPER_VAR", "1")
+        .run();
+}
+
 /// The first zlib stream in `binary` that inflates to cargo-auditable's JSON.
 fn embedded_audit_data(binary: &[u8]) -> Option<String> {
     (0..binary.len().saturating_sub(2))

@@ -2348,6 +2348,8 @@ fn at_path_end(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cargo_util::ProcessBuilder;
+
     use super::FIX_SERVER_ENV;
     use super::at_path_end;
     use super::failed_uploads;
@@ -2403,16 +2405,14 @@ mod tests {
             assert_eq!(super::action::side_bytes(value.as_ref()).unwrap(), *bytes);
         }
     }
-    use cargo_util::ProcessBuilder;
 
     /// Inside an EarthBuild step with an action service, bargo uses it with
     /// no settings: its address, its CA, and actions run by the service,
     /// which keeps only results it produced.
     #[test]
     fn an_earthbuild_step_finds_its_cache() {
-        let pick = |address, executes, earthbuild| pick_cache(address, executes, earthbuild);
         assert_eq!(
-            pick(None, false, true),
+            pick_cache(None, false, true),
             CachePick {
                 address: EARTHBUILD_CACHE,
                 ca: Some(EARTHBUILD_CA),
@@ -2421,7 +2421,7 @@ mod tests {
         );
         // Nothing found: the local cache, as before.
         assert_eq!(
-            pick(None, false, false),
+            pick_cache(None, false, false),
             CachePick {
                 address: DEFAULT_CACHE,
                 ca: None,
@@ -2430,17 +2430,17 @@ mod tests {
         );
         // An address someone set wins, and is not assumed to execute.
         assert_eq!(
-            pick(Some("grpc://127.0.0.1:1"), false, true),
+            pick_cache(Some("grpc://127.0.0.1:1"), false, true),
             CachePick {
                 address: "grpc://127.0.0.1:1",
                 ca: None,
                 executes: false,
             }
         );
-        assert!(pick(Some("grpcs://h:1"), true, false).executes);
+        assert!(pick_cache(Some("grpcs://h:1"), true, false).executes);
         // No cache, nothing to execute: actions keep their usual keys.
-        assert!(!pick(Some(super::CACHE_OFF), true, false).executes);
-        assert!(!pick(Some(super::CACHE_OFF), false, true).executes);
+        assert!(!pick_cache(Some(super::CACHE_OFF), true, false).executes);
+        assert!(!pick_cache(Some(super::CACHE_OFF), false, true).executes);
     }
 
     /// Settings are `on` or `off`: `0` must not mean on.
