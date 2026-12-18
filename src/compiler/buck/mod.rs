@@ -1615,7 +1615,9 @@ fn export(
                 env.insert((*key).to_owned(), json!([value]));
             }
         }
-        if !script && wrapped {
+        // Scripts too: cargo gives a script the wrapper, and one that runs
+        // cargo itself, as substrate-wasm-builder's does, runs the wrapper.
+        if wrapped {
             for (key, value) in gctx.env().filter(|(key, _)| wrapper_reads(key)) {
                 env.insert(key.to_owned(), json!([value]));
             }

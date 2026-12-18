@@ -3140,6 +3140,45 @@ fn rustc_workspace_wrapper_sees_the_environment_it_relies_on() {
     );
 }
 
+#[cargo_test]
+fn a_build_script_sees_its_wrappers_environment() {
+    require_buck!();
+    // substrate-wasm-builder's script runs cargo itself, which runs the
+    // `RUSTC_WORKSPACE_WRAPPER` cargo gives scripts: cargo-auditable, which
+    // panics without the variables `cargo auditable` set.
+    let auditable = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("cargo-auditable"))
+        .find(|path| path.is_file());
+    if auditable.is_none() {
+        eprintln!("skipping buck2 backend test: cargo-auditable is not on PATH");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "nested"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("nonce.txt", &nonce().to_string())
+        .file(
+            "build.rs",
+            r#"fn main() {
+                if std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some() {
+                    std::env::var("CARGO_AUDITABLE_ORIG_ARGS").expect("CARGO_AUDITABLE_ORIG_ARGS");
+                }
+            }"#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    buck(&p, "auditable build").run();
+}
+
 /// The first zlib stream in `binary` that inflates to cargo-auditable's JSON.
 fn embedded_audit_data(binary: &[u8]) -> Option<String> {
     (0..binary.len().saturating_sub(2))
