@@ -900,11 +900,16 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             real(Path::new(cwd.as_deref().unwrap_or(root)))?,
             real(&out)?,
             real(&Path::new(project).join("buck-out"))?,
-            real(&Path::new(project).join(".bargo"))?,
             // As given, if reached through a link.
             format!("{project}/buck-out"),
             format!("{project}/.bargo"),
         ];
+        // Absent under remote execution, which gets its side files in the
+        // environment (experimental).
+        let side = Path::new(project).join(".bargo");
+        if side.exists() {
+            given.push(real(&side)?);
+        }
         // Downloaded sources are named by version or commit, so Cargo.lock
         // fixes what is in them: recording what `cargo metadata` in a script
         // reads there would put every dependency's files in its key. Not

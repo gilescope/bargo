@@ -1542,7 +1542,11 @@ fn export(
                 .with_context(|| format!("`{key}` is not UTF-8"))?;
             let value = if key == "CARGO" {
                 // Where bargo is installed differs between machines.
-                json!([format!("{}/{WRAPPER}", action::PROJECT)])
+                match std::env::var_os("BARGO_REMOTE_EXECUTION") {
+                    // Experimental: see the graph's `bargo`.
+                    Some(_) => json!([std::env::current_exe()?.to_string_lossy()]),
+                    None => json!([format!("{}/{WRAPPER}", action::PROJECT)]),
+                }
             } else if key == paths::dylib_path_envvar() {
                 // Build-directory entries would name cargo's layout, which is
                 // not built. Inherited entries are the caller's, as a program
