@@ -567,6 +567,22 @@ fn build(
             let unit = units[name];
             if !failures.is_empty() && outputs.get(name).is_none_or(|o| o.out.is_none()) {
                 // Failed, or never ran because something it needs failed.
+                // One that failed may have named a variable it reads first,
+                // and failed for want of it: cargo would have given it.
+                // Output it could not finish may not parse: its own failure
+                // is the one to report, not that.
+                let out_dir = runner.files().out_dir(unit);
+                let parsed = failures.get(name).and_then(|failure| {
+                    let stdout = action::load_stdout(&failure.stdout, &out_dir, &roots).ok()?;
+                    parse_script_output(runner, unit, &stdout, &out_dir).ok()
+                });
+                if let Some(parsed) = parsed {
+                    let learned =
+                        lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
+                    if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+                        again = true;
+                    }
+                }
                 continue;
             }
             let out = out_of(name)?.out.as_ref();
@@ -585,7 +601,9 @@ fn build(
             }
             scripts.push((name, unit, project.join(out), parsed));
         }
-        if again && failures.is_empty() {
+        // A failed script given a variable it lacked is run again; a failure
+        // that is not about the environment fails again, as it would have.
+        if again {
             continue;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
