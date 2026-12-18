@@ -230,7 +230,7 @@ const EPOCH: u32 = 10;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
-/// Unix only.
+/// Unix only, and not under a cache that executes ([`pipeline_for`]).
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
@@ -260,12 +260,16 @@ const PARTLY_SAID: &str = "bargo-partly-confined";
 /// Allows a cache on another host to be used without TLS.
 const CACHE_INSECURE_ENV: &str = "BARGO_CACHE_INSECURE";
 /// A PEM file of the CAs that a `grpcs://` cache's certificate is checked
-/// against, for one that is not signed by a public CA: EarthBuild's `WITH RE`
-/// mints its own (`/run/earthbuild/ca.pem`).
+/// against, for one that is not signed by a public CA: EarthBuild's action
+/// service (`WITH RE`, `EARTH_RE=always`) mints its own, which bargo finds
+/// without this ([`EARTHBUILD_CA`]).
 const CACHE_CA_ENV: &str = "BARGO_CACHE_CA";
-/// Set when the cache runs each action itself rather than taking results
+/// `on` when the cache runs each action itself rather than taking results
 /// bargo uploads, as EarthBuild's action service does: it keeps only results
-/// it produced. Implied when bargo finds that service.
+/// it produced. Implied when bargo finds that service. Such a cache runs an
+/// action over this machine's files, so keys then hold this machine's paths
+/// (bargo's, the workspace's, PATH and HOME): results are shared only where
+/// those match, as between EarthBuild steps of one image.
 const CACHE_EXECUTES_ENV: &str = "BARGO_CACHE_EXECUTES";
 /// The CA of the action service an EarthBuild step is given (`WITH RE`, or
 /// `EARTH_RE=always`); its presence is how bargo finds the service.
@@ -283,23 +287,18 @@ struct CachePick<'a> {
 
 /// An address someone set wins; otherwise the EarthBuild step's service, and
 /// otherwise the local cache.
+/// With no cache, nothing executes.
 fn pick_cache(address: Option<&str>, executes: bool, earthbuild: bool) -> CachePick<'_> {
-    match address {
-        Some(address) => CachePick {
-            address,
-            ca: None,
-            executes,
-        },
-        None if earthbuild => CachePick {
-            address: EARTHBUILD_CACHE,
-            ca: Some(EARTHBUILD_CA),
-            executes: true,
-        },
-        None => CachePick {
-            address: DEFAULT_CACHE,
-            ca: None,
-            executes,
-        },
+    let (address, ca, executes) = match address {
+        Some(address) => (address, None, executes),
+        None if earthbuild => (EARTHBUILD_CACHE, Some(EARTHBUILD_CA), true),
+        None => (DEFAULT_CACHE, None, executes),
+    };
+    let executes = executes && address != CACHE_OFF;
+    CachePick {
+        address,
+        ca,
+        executes,
     }
 }
 
@@ -308,8 +307,8 @@ fn pick_cache(address: Option<&str>, executes: bool, earthbuild: bool) -> CacheP
 enum Pipeline {
     On,
     Off,
-    /// Asked for, and not possible here.
-    Ignored,
+    /// Asked for, and not possible here, for this reason.
+    Ignored(&'static str),
 }
 
 /// [`Pipeline`] from the setting. A library's two actions share one rustc
@@ -321,30 +320,72 @@ fn pipeline_for(setting: Option<&str>, unix: bool, executes: bool) -> CargoResul
         None if possible => Pipeline::On,
         None | Some("off") => Pipeline::Off,
         Some("on") if possible => Pipeline::On,
-        Some("on") => Pipeline::Ignored,
+        Some("on") if executes => Pipeline::Ignored(
+            "the cache runs a library's two actions apart, and they share one rustc",
+        ),
+        Some("on") => Pipeline::Ignored("pipelining needs a Unix system"),
         Some(other) => bail!(
             "{PIPELINE_ENV}={other} is not a setting\n\
-             help: use `on`, the default, or `off` to compile a library's dependents \
-             only once its code is generated"
+             help: use `on` (the default, but on Unix and with a cache that does not \
+             execute) or `off` to compile a library's dependents only once its code \
+             is generated"
         ),
     })
 }
 
-/// [`pick_cache`] for this process.
+/// [`CACHE_EXECUTES_ENV`] as set.
+fn executes_setting(value: Option<&str>) -> CargoResult<bool> {
+    match value {
+        None | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(other) => bail!(
+            "{CACHE_EXECUTES_ENV}={other} is not a setting\n\
+             help: use `on` for a cache that runs each action itself, or `off`"
+        ),
+    }
+}
+
+/// [`pick_cache`] for this process, from its environment and whether an
+/// EarthBuild service is here.
 #[expect(
     clippy::disallowed_methods,
     reason = "read where no `GlobalContext` is, as rules are written; the same process environment"
 )]
-fn this_cache() -> CachePick<'static> {
-    static PICK: std::sync::OnceLock<(Option<String>, bool, bool)> = std::sync::OnceLock::new();
-    let (address, executes, earthbuild) = PICK.get_or_init(|| {
-        (
-            std::env::var(CACHE_ENV).ok(),
-            std::env::var_os(CACHE_EXECUTES_ENV).is_some(),
-            Path::new(EARTHBUILD_CA).is_file(),
-        )
-    });
-    pick_cache(address.as_deref(), *executes, *earthbuild)
+fn read_cache_settings() -> CargoResult<(Option<String>, bool, bool)> {
+    let var = |name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(v)) => bail!("{name}={v:?} is not UTF-8"),
+    };
+    let address = var(CACHE_ENV)?;
+    let executes = executes_setting(var(CACHE_EXECUTES_ENV)?.as_deref())?;
+    let earthbuild = match std::fs::metadata(EARTHBUILD_CA) {
+        Ok(meta) => meta.is_file(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to look for `{EARTHBUILD_CA}`"));
+        }
+    };
+    Ok((address, executes, earthbuild))
+}
+
+/// [`pick_cache`] for this process, read once.
+fn this_cache() -> CargoResult<CachePick<'static>> {
+    static READ: std::sync::OnceLock<Result<(Option<String>, bool, bool), String>> =
+        std::sync::OnceLock::new();
+    let read = READ.get_or_init(|| read_cache_settings().map_err(|e| format!("{e:#}")));
+    let (address, executes, earthbuild) = read.as_ref().map_err(|e| anyhow::format_err!("{e}"))?;
+    Ok(pick_cache(address.as_deref(), *executes, *earthbuild))
+}
+
+/// The bargo actions run, when it is not [`WRAPPER`]: a cache that executes
+/// has no `.bargo/bin` link, as it is not an input; it runs over the machine
+/// bargo runs on, so bargo is where it is here.
+fn running_bargo() -> CargoResult<Option<String>> {
+    Ok(match this_cache()?.executes {
+        true => Some(std::env::current_exe()?.to_string_lossy().into_owned()),
+        false => None,
+    })
 }
 
 const GENERATED: &str = "# Generated by bargo. Do not edit.\n";
@@ -367,12 +408,15 @@ cache_platform(\n    \
 
 /// Environment a `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` reads, which
 /// cargo's own rustc inherits from the shell and an action does not. Forwarded
-/// to rustc units when a wrapper is set; a name ending in `*` is a prefix.
+/// to rustc units and build scripts when a wrapper is set, as a script that
+/// runs cargo runs the wrapper too; a name ending in `*` is a prefix.
 /// Each value is part of the cache key, rightly: it changes what the wrapper does.
 const WRAPPER_ENV: &[&str] = &[
     // `cargo auditable build`, which embeds the dependency list in binaries.
     "CARGO_AUDITABLE_*",
     "AUDITABLE_*",
+    // Read by cargo-auditable for the dependency list, when cargo writes one.
+    "CARGO_SBOM_PATH",
 ];
 
 /// More [`WRAPPER_ENV`] names, comma-separated, for wrappers bargo does not know.
@@ -440,7 +484,7 @@ fn available(gctx: &GlobalContext) -> CargoResult<()> {
              help: install buck2, or set {BACKEND_ENV}=cargo to build with cargo's job queue"
         );
     }
-    check_cache(gctx, this_cache())?;
+    check_cache(gctx, this_cache()?)?;
     Ok(())
 }
 
@@ -515,7 +559,7 @@ fn build(
         workspace: utf8(root)?.to_owned(),
     };
     let units = named_units(runner)?;
-    let cache = check_cache(gctx, this_cache())?;
+    let cache = check_cache(gctx, this_cache()?)?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
@@ -1074,7 +1118,7 @@ fn run_buck2(
         }
         // A cache that executes keeps a failed action's files where bargo
         // cannot read them: the action printed them instead.
-        if this_cache().executes {
+        if this_cache()?.executes {
             let built = |unit: &str| units.contains_key(unit);
             for skipped in action::restore_failures(root, &stderr, built)? {
                 gctx.shell().warn(format!("{skipped:#}"))?;
@@ -1121,7 +1165,7 @@ fn warn_cache_uploads(gctx: &GlobalContext, stderr: &str) -> CargoResult<()> {
     let Some((failed, reason)) = failed_uploads(stderr) else {
         return Ok(());
     };
-    let address = this_cache().address;
+    let address = this_cache()?.address;
     gctx.shell().warn(format!(
         "{failed} result(s) could not be stored in the cache at {address}: {reason}\n\
          note: the build is fine, but other checkouts will not reuse these results\n\
@@ -1432,16 +1476,11 @@ fn export(
     // Libraries some dependents need only the metadata of, by the name of the
     // action that ends at it. Those dependents need not wait for code
     // generation: cargo's pipelining, one rustc shared by two actions.
-    let executes = this_cache().executes;
+    let executes = this_cache()?.executes;
     let pipeline = match pipeline_for(gctx.get_env(PIPELINE_ENV).ok(), cfg!(unix), executes)? {
         Pipeline::On => true,
         Pipeline::Off => false,
-        Pipeline::Ignored => {
-            let why = if executes {
-                "the cache runs a library's two actions apart, and they share one rustc"
-            } else {
-                "pipelining needs a Unix system"
-            };
+        Pipeline::Ignored(why) => {
             gctx.shell()
                 .warn(format!("{PIPELINE_ENV}=on is ignored: {why}"))?;
             false
@@ -1635,12 +1674,9 @@ fn export(
                 .with_context(|| format!("`{key}` is not UTF-8"))?;
             let value = if key == "CARGO" {
                 // Where bargo is installed differs between machines.
-                if this_cache().executes {
-                    // See the graph's `bargo`.
-                    json!([std::env::current_exe()?.to_string_lossy()])
-                } else {
-                    json!([format!("{}/{WRAPPER}", action::PROJECT)])
-                }
+                // See the graph's `bargo`.
+                let bargo = running_bargo()?;
+                json!([bargo.unwrap_or_else(|| format!("{}/{WRAPPER}", action::PROJECT))])
             } else if key == paths::dylib_path_envvar() {
                 // Build-directory entries would name cargo's layout, which is
                 // not built. Inherited entries are the caller's, as a program
@@ -1852,14 +1888,7 @@ fn export(
     }
     exported.extend(docs.merge_units(runner, units, &base_env)?);
     let mut graph = json!({
-        // A cache that executes has no `.bargo/bin` link, as it is not an
-        // input; it runs over the machine bargo runs on, so bargo is where it
-        // is here.
-        "bargo": if this_cache().executes {
-            std::env::current_exe()?.to_string_lossy().into_owned()
-        } else {
-            WRAPPER.to_owned()
-        },
+        "bargo": running_bargo()?.unwrap_or_else(|| WRAPPER.to_owned()),
         "epoch": EPOCH.to_string(),
         // In every action's key: what an unconfined action made it could
         // have forged, so a confined build must never take it.
@@ -2333,14 +2362,14 @@ mod tests {
     fn a_cache_that_executes_does_not_pipeline() {
         assert_eq!(pipeline_for(None, true, false).unwrap(), Pipeline::On);
         assert_eq!(pipeline_for(None, true, true).unwrap(), Pipeline::Off);
-        assert_eq!(
+        assert!(matches!(
             pipeline_for(Some("on"), true, true).unwrap(),
-            Pipeline::Ignored
-        );
-        assert_eq!(
+            Pipeline::Ignored(_)
+        ));
+        assert!(matches!(
             pipeline_for(Some("on"), false, false).unwrap(),
-            Pipeline::Ignored
-        );
+            Pipeline::Ignored(_)
+        ));
         assert_eq!(
             pipeline_for(Some("off"), true, false).unwrap(),
             Pipeline::Off
@@ -2409,6 +2438,21 @@ mod tests {
             }
         );
         assert!(pick(Some("grpcs://h:1"), true, false).executes);
+        // No cache, nothing to execute: actions keep their usual keys.
+        assert!(!pick(Some(super::CACHE_OFF), true, false).executes);
+        assert!(!pick(Some(super::CACHE_OFF), false, true).executes);
+    }
+
+    /// Settings are `on` or `off`: `0` must not mean on.
+    #[test]
+    fn cache_executes_is_on_or_off() {
+        use super::executes_setting;
+        assert!(!executes_setting(None).unwrap());
+        assert!(!executes_setting(Some("off")).unwrap());
+        assert!(executes_setting(Some("on")).unwrap());
+        for other in ["0", "1", "true", ""] {
+            assert!(executes_setting(Some(other)).is_err(), "{other}");
+        }
     }
 
     /// Paths in a command become references to the units whose output
@@ -2827,6 +2871,7 @@ fn write_project(
     };
     let rustc = action::path_file_bytes(rustc.as_os_str());
     paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
+    let executes = this_cache()?.executes;
     let config = format!(
         "{GENERATED}\
          [cells]\n\
@@ -2849,7 +2894,7 @@ fn write_project(
          # restart one started with another; it does for this. Bump it when\n\
          # file_watcher changes.\n\
          daemon_buster = 1\n\
-         digest_algorithms = SHA256\n\
+         {digest}\
          \n\
          [project]\n\
          ignore = buck-out\n\
@@ -2864,8 +2909,14 @@ fn write_project(
         on = cache.is_some(),
         // The cache runs every action itself, as EarthBuild's action service
         // does, which takes no results it did not produce.
-        remote = cache.is_some() && this_cache().executes,
-        side = side_config(project, this_cache().executes)?,
+        remote = cache.is_some() && executes,
+        side = side_config(project, executes)?,
+        // EarthBuild's action service keys by SHA-256; others keep buck2's
+        // default, and their keys.
+        digest = match executes {
+            true => "digest_algorithms = SHA256\n",
+            false => "",
+        },
     );
     let config = match cache {
         None => config,
