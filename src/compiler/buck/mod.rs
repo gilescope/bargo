@@ -303,7 +303,38 @@ fn pick_cache(address: Option<&str>, executes: bool, earthbuild: bool) -> CacheP
     }
 }
 
+/// Whether a library's dependents start at its metadata ([`PIPELINE_ENV`]).
+#[derive(Debug, PartialEq)]
+enum Pipeline {
+    On,
+    Off,
+    /// Asked for, and not possible here.
+    Ignored,
+}
+
+/// [`Pipeline`] from the setting. A library's two actions share one rustc
+/// through `buck-out`, so it needs Unix, and a cache that does not execute:
+/// one that does runs each action in its own sandbox.
+fn pipeline_for(setting: Option<&str>, unix: bool, executes: bool) -> CargoResult<Pipeline> {
+    let possible = unix && !executes;
+    Ok(match setting {
+        None if possible => Pipeline::On,
+        None | Some("off") => Pipeline::Off,
+        Some("on") if possible => Pipeline::On,
+        Some("on") => Pipeline::Ignored,
+        Some(other) => bail!(
+            "{PIPELINE_ENV}={other} is not a setting\n\
+             help: use `on`, the default, or `off` to compile a library's dependents \
+             only once its code is generated"
+        ),
+    })
+}
+
 /// [`pick_cache`] for this process.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read where no `GlobalContext` is, as rules are written; the same process environment"
+)]
 fn this_cache() -> CachePick<'static> {
     static PICK: std::sync::OnceLock<(Option<String>, bool, bool)> = std::sync::OnceLock::new();
     let (address, executes, earthbuild) = PICK.get_or_init(|| {
@@ -1393,20 +1424,20 @@ fn export(
     // Libraries some dependents need only the metadata of, by the name of the
     // action that ends at it. Those dependents need not wait for code
     // generation: cargo's pipelining, one rustc shared by two actions.
-    let pipeline = match gctx.get_env(PIPELINE_ENV).ok() {
-        None => cfg!(unix),
-        Some("off") => false,
-        Some("on") if !cfg!(unix) => {
-            let warning = format!("{PIPELINE_ENV}=on is ignored: pipelining needs a Unix system");
-            gctx.shell().warn(warning)?;
+    let executes = this_cache().executes;
+    let pipeline = match pipeline_for(gctx.get_env(PIPELINE_ENV).ok(), cfg!(unix), executes)? {
+        Pipeline::On => true,
+        Pipeline::Off => false,
+        Pipeline::Ignored => {
+            let why = if executes {
+                "the cache runs a library's two actions apart, and they share one rustc"
+            } else {
+                "pipelining needs a Unix system"
+            };
+            gctx.shell()
+                .warn(format!("{PIPELINE_ENV}=on is ignored: {why}"))?;
             false
         }
-        Some("on") => true,
-        Some(other) => bail!(
-            "{PIPELINE_ENV}={other} is not a setting\n\
-             help: use `on`, the default, or `off` to compile a library's dependents \
-             only once its code is generated"
-        ),
     };
     let drop_lib_objects = !gctx.get_env(LIB_OBJECTS_ENV).is_ok_and(|v| v == "keep");
     let metas: BTreeMap<&str, String> = known
@@ -2283,6 +2314,28 @@ mod tests {
     use super::fix_ports;
     use super::outlived_the_cache;
     use super::{CachePick, DEFAULT_CACHE, EARTHBUILD_CA, EARTHBUILD_CACHE, pick_cache};
+    use super::{Pipeline, pipeline_for};
+
+    /// A library's two actions share one rustc through `buck-out`, which a
+    /// cache that executes runs in two sandboxes: there they cannot.
+    #[test]
+    fn a_cache_that_executes_does_not_pipeline() {
+        assert_eq!(pipeline_for(None, true, false).unwrap(), Pipeline::On);
+        assert_eq!(pipeline_for(None, true, true).unwrap(), Pipeline::Off);
+        assert_eq!(
+            pipeline_for(Some("on"), true, true).unwrap(),
+            Pipeline::Ignored
+        );
+        assert_eq!(
+            pipeline_for(Some("on"), false, false).unwrap(),
+            Pipeline::Ignored
+        );
+        assert_eq!(
+            pipeline_for(Some("off"), true, false).unwrap(),
+            Pipeline::Off
+        );
+        assert!(pipeline_for(Some("yes"), true, false).is_err());
+    }
     use cargo_util::ProcessBuilder;
 
     /// Inside an EarthBuild step with an action service, bargo uses it with
