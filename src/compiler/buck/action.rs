@@ -106,8 +106,23 @@ impl Roots {
     /// Puts the placeholders in place of this checkout's paths: the project
     /// first, as it is often inside the workspace.
     fn unroot(&self, text: &[u8]) -> Vec<u8> {
-        let text = unroot_path(text, &self.project, PROJECT);
-        unroot_path(&text, &self.workspace, ROOT)
+        let mut text = text.to_vec();
+        for (path, placeholder) in self.paths() {
+            text = unroot_path(&text, path, placeholder);
+        }
+        text
+    }
+
+    /// The paths to unroot, the project first, as it is often inside the
+    /// workspace. Not `/`: a cache that executes runs an action with the
+    /// project there, and every `/` in what it wrote is not a path to it.
+    fn paths(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        [
+            (self.project.as_str(), PROJECT),
+            (self.workspace.as_str(), ROOT),
+        ]
+        .into_iter()
+        .filter(|(path, _)| *path != "/")
     }
 
     fn unroot_str(&self, text: &str) -> String {
@@ -115,8 +130,8 @@ impl Roots {
     }
 
     fn named_in(&self, text: &str) -> bool {
-        [&self.project, &self.workspace].into_iter().any(|path| {
-            text.contains(path.as_str()) || escaped(path).is_some_and(|e| text.contains(&e))
+        self.paths().any(|(path, _)| {
+            text.contains(path) || escaped(path).is_some_and(|e| text.contains(&e))
         })
     }
 }
@@ -2097,6 +2112,22 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// A cache that executes runs an action with buck2's project at `/`:
+    /// that is no path to unroot, or every `/` in a generated file would be.
+    #[test]
+    fn a_project_at_the_root_is_not_unrooted() {
+        let roots = Roots {
+            project: "/".to_owned(),
+            workspace: "/w".to_owned(),
+        };
+        let text = "// GENERATED from /w/src/x.isle in /buck-out/v2";
+        assert_eq!(
+            roots.unroot_str(text),
+            format!("// GENERATED from {ROOT}/src/x.isle in /buck-out/v2")
+        );
+        assert!(!roots.named_in("// no path here"));
     }
 
     /// A cache that executes runs an action where bargo cannot read the
