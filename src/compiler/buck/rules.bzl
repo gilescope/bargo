@@ -12,7 +12,8 @@
 UnitInfo = provider(fields = ["out"])
 
 # When the cache executes, the executor has none of the side files
-# in `.bargo`, so their values travel in every action's environment.
+# in `.bargo`, so their values travel in every action's environment, as
+# `hex:` and their bytes: never empty, so an unset one is all that is dropped.
 _SIDE = {
     "BARGO_SIDE_" + name.upper(): read_root_config("bargo", "side_" + name, "")
     for name in ["workspace", "path", "home", "rustc"]

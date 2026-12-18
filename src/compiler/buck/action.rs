@@ -616,17 +616,34 @@ fn path_file(project: &str, file: &str) -> CargoResult<OsString> {
 )]
 fn side_file(project: &str, file: &str) -> CargoResult<Vec<u8>> {
     match std::env::var_os(side_env(file)) {
-        Some(value) => Ok(path_file_bytes(&value)),
+        Some(value) => side_bytes(&value).with_context(|| format!("`{}`", side_env(file))),
         None => paths::read_bytes(&Path::new(project).join(file)),
     }
 }
 
+/// A side file's name: `.bargo/home` is `home`.
+pub(super) fn side_name(file: &str) -> &str {
+    file.trim_start_matches(".bargo/")
+}
+
 /// The variable a side file's value travels in when the cache executes.
 fn side_env(file: &str) -> String {
-    format!(
-        "BARGO_SIDE_{}",
-        file.trim_start_matches(".bargo/").to_uppercase()
-    )
+    format!("BARGO_SIDE_{}", side_name(file).to_uppercase())
+}
+
+/// A side file's bytes as they travel through a buckconfig, which trims and
+/// interpolates text: hex, behind a prefix that is there even for none.
+pub(super) fn side_value(bytes: &[u8]) -> String {
+    format!("{SIDE_PREFIX}{}", hex::encode(bytes))
+}
+
+const SIDE_PREFIX: &str = "hex:";
+
+/// The bytes [`side_value`] carries.
+pub(super) fn side_bytes(value: &OsStr) -> CargoResult<Vec<u8>> {
+    let hex = value.to_str().and_then(|v| v.strip_prefix(SIDE_PREFIX));
+    let hex = hex.with_context(|| format!("{value:?} is not `{SIDE_PREFIX}` and hex"))?;
+    Ok(hex::decode(hex)?)
 }
 
 /// Whether this action runs where the cache put it, not in buck2's project:
@@ -2209,6 +2226,23 @@ mod tests {
             let read = |at: &Path| std::fs::read(at.join(FAILED).join(&name)).unwrap();
             assert_eq!(read(saved.path()), read(carried.path()), "{name}");
         }
+    }
+
+    /// A side file's value passes through a buckconfig, which trims and
+    /// interpolates text: it travels as hex, so every byte survives.
+    #[test]
+    fn a_side_value_carries_any_bytes() {
+        for bytes in [&b""[..], b"a b ", b"$(config x.y)", b"\xff\n/bin"] {
+            let value = side_value(bytes);
+            assert!(!value.is_empty(), "set even when empty");
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b':')
+            );
+            assert_eq!(side_bytes(value.as_ref()).unwrap(), bytes);
+        }
+        assert!(side_bytes("ff".as_ref()).is_err());
     }
 
     /// EarthBuild cuts a step's output at 64 KiB: a longer report would be

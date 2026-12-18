@@ -2106,22 +2106,23 @@ fn link_out_dir(runner: &BuildRunner<'_, '_>, unit: &Unit, built: &Path) -> Carg
     })
 }
 
-/// When the cache executes, the side files as `[bargo]` settings, which
-/// `rules.bzl` puts in every action's environment.
-fn side_config(project: &Path) -> CargoResult<String> {
-    if !this_cache().executes {
-        return Ok(String::new());
-    }
+/// When the cache `executes`, the side files as `[bargo]` settings, which
+/// `rules.bzl` puts in every action's environment: all of them, an empty one
+/// too, as an action reads a file only where none travelled.
+fn side_config(project: &Path, executes: bool) -> CargoResult<String> {
+    use std::fmt::Write as _;
     let mut out = String::new();
+    if !executes {
+        return Ok(out);
+    }
     for file in [
         action::WORKSPACE_FILE,
         action::PATH_FILE,
         action::HOME_FILE,
         action::RUSTC_FILE,
     ] {
-        let value = paths::read(&project.join(file))?;
-        let name = file.trim_start_matches(".bargo/");
-        out.push_str(&format!("side_{name} = {}\n", value.trim_end()));
+        let value = action::side_value(&paths::read_bytes(&project.join(file))?);
+        writeln!(out, "side_{} = {value}", action::side_name(file))?;
     }
     Ok(out)
 }
@@ -2345,6 +2346,33 @@ mod tests {
             Pipeline::Off
         );
         assert!(pipeline_for(Some("yes"), true, false).is_err());
+    }
+    /// Under a cache that executes, every side file travels, an empty HOME
+    /// and a PATH ending in a space included, byte for byte.
+    #[test]
+    fn side_config_carries_every_side_file_whole() {
+        use super::action::{HOME_FILE, PATH_FILE, RUSTC_FILE, WORKSPACE_FILE};
+        let project = tempfile::tempdir().unwrap();
+        let p = project.path();
+        std::fs::create_dir(p.join(".bargo")).unwrap();
+        let files = [
+            (WORKSPACE_FILE, &b"/w"[..]),
+            (PATH_FILE, b"/bin:/odd dir "),
+            (HOME_FILE, b""),
+            (RUSTC_FILE, b"/r/rustc"),
+        ];
+        for (file, bytes) in files {
+            std::fs::write(p.join(file), bytes).unwrap();
+        }
+        assert_eq!(super::side_config(p, false).unwrap(), "");
+        let config = super::side_config(p, true).unwrap();
+        let lines: Vec<_> = config.lines().collect();
+        assert_eq!(lines.len(), 4, "{config}");
+        for ((file, bytes), line) in files.iter().zip(lines) {
+            let name = file.trim_start_matches(".bargo/");
+            let value = line.strip_prefix(&format!("side_{name} = ")).unwrap();
+            assert_eq!(super::action::side_bytes(value.as_ref()).unwrap(), *bytes);
+        }
     }
     use cargo_util::ProcessBuilder;
 
@@ -2837,7 +2865,7 @@ fn write_project(
         // The cache runs every action itself, as EarthBuild's action service
         // does, which takes no results it did not produce.
         remote = cache.is_some() && this_cache().executes,
-        side = side_config(project)?,
+        side = side_config(project, this_cache().executes)?,
     );
     let config = match cache {
         None => config,
