@@ -278,6 +278,7 @@ load(\":defs.bzl\", \"cache_platform\")\n\
 cache_platform(\n    \
     name = \"cache\",\n    \
     cache = read_root_config(\"bargo\", \"cache\", \"true\") == \"true\",\n    \
+    remote = read_root_config(\"bargo\", \"remote\", \"false\") == \"true\",\n    \
     visibility = [\"PUBLIC\"],\n\
 )\n";
 
@@ -2617,8 +2618,12 @@ fn write_project(
          execution_platforms = root//.bargo/platforms:cache\n\
          \n\
          [bargo]\n\
-         cache = {on}\n",
+         cache = {on}\n\
+         remote = {remote}\n",
         on = cache.is_some(),
+        // Experimental: the cache runs every action itself, as EarthBuild's
+        // `WITH RE` does, which takes no results it did not produce.
+        remote = cache.is_some() && std::env::var_os("BARGO_REMOTE_EXECUTION").is_some(),
     );
     let config = match cache {
         None => config,
