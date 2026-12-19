@@ -1156,8 +1156,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         DENIALS.iter().any(|denial| text.contains(denial))
     };
     let failed = !output.status.success();
-    // A proc macro runs in rustc, so a compile that fails may be one denied.
-    if confined && failed && (denied(&output.stderr) || denied(&output.stdout)) {
+    // A build script's failure always earns the note: scripts often swallow
+    // the denial ("301 grammars failed to fetch"). A proc macro runs in rustc,
+    // so there only a failure that shows a denial does, or every type error
+    // would carry it.
+    if confined && failed && (script || denied(&output.stderr) || denied(&output.stdout)) {
         output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
     }
     timing();

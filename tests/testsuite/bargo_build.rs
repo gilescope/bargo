@@ -1440,6 +1440,35 @@ fn confined_script_failing_says_so() {
         .run();
 }
 
+/// A confined script that fails says it was confined even when it hides the
+/// denial: helix's grammar fetch reports only "301 grammars failed to fetch".
+#[cargo_test]
+fn confined_script_hiding_its_denial_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("hides", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "fn main() {{ if std::fs::write({outside:?}, \"\").is_err() {{ \
+                 eprintln!(\"3 grammars failed to fetch\"); std::process::exit(1) }} }}"
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]3 grammars failed to fetch[..]")
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .run();
+}
+
 /// A proc macro runs in rustc, confined as a build script is, and failing
 /// for a denial says so too.
 #[cargo_test]
