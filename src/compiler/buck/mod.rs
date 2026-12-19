@@ -1418,7 +1418,7 @@ fn export(
     let rustc_identity = Sha256::new()
         .update(runner.bcx.rustc().verbose_version.as_bytes())
         .finish_hex();
-    let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity)]);
+    let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity.clone())]);
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
@@ -1755,6 +1755,10 @@ fn export(
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
+        // In every action's key: nightlies share a path and `-C metadata`
+        // (cargo rebuilds on its fingerprint instead), and on Windows, where
+        // actions get the shell's PATH, no `@PATH@/rustc` read names it.
+        "rustc": rustc_identity,
         // In every action's key: what an unconfined action made it could
         // have forged, so a confined build must never take it.
         "unconfined": runner.bcx.gctx.get_env(CONFINE_ENV).is_ok_and(|v| v == "off"),
