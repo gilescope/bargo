@@ -2039,7 +2039,13 @@ fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        if roots.named_in(text) {
+        // Not only the checkout: under a cache that executes the project is
+        // `/`, never replaced, and a file may name only the unit's output.
+        let own = out_dir.map(|dir| unit_out(dir).unwrap_or(dir));
+        let names_own = own.is_some_and(|own| {
+            text.contains(own) || escaped(own).is_some_and(|e| text.contains(&e))
+        });
+        if names_own || roots.named_in(text) {
             paths::write(entry.path(), unroot_text(text, out_dir, roots))?;
         }
     }
@@ -2457,6 +2463,29 @@ mod tests {
             "include_bytes!(\"/v/target/bargo/buck-out/v2/art/root/__s__/4297acb6/out/\
              wbuild/r/r.wasm\"); include!(\"/v/target/bargo/buck-out/v2/art/root/__s__/\
              4297acb6/out/build/out/x.rs\");"
+        );
+    }
+
+    /// Under a cache that executes the project is `/`, which is never
+    /// replaced: a file naming only the script's own output is still one to
+    /// rewrite.
+    #[test]
+    fn a_file_naming_only_its_unit_s_output_is_rewritten_where_the_project_is_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let out_dir = out.join(SCRIPT_OUT_DIR);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let unit = out.to_str().unwrap();
+        let file = out_dir.join("wasm_binary.rs");
+        std::fs::write(&file, format!("include_bytes!(\"{unit}/wbuild/r.wasm\")")).unwrap();
+        let at_root = Roots {
+            project: "/".to_owned(),
+            workspace: "/".to_owned(),
+        };
+        unroot(&out, out_dir.to_str(), &at_root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("include_bytes!(\"{UNIT_OUT}/wbuild/r.wasm\")")
         );
     }
 
