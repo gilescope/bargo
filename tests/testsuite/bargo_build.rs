@@ -5282,6 +5282,53 @@ fn build_script_s_rustc_is_the_build_s() {
     assert!(out.starts_with("rustc "), "{out}");
 }
 
+/// Two nightlies share a path and a `-C metadata` hash (cargo leaves the
+/// date out, and rebuilds on its fingerprint instead), so only the key can
+/// tell them apart: one's rlib given to the other is E0514.
+#[cfg(unix)]
+#[cargo_test]
+fn another_nightly_on_the_same_path_compiles_again() {
+    require_buck!();
+    let rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("rustc"))
+        .find(|rustc| rustc.is_file())
+        .expect("a `rustc` on PATH");
+    // A nightly whose date `NIGHTLY` says, compiling with the real rustc.
+    let body = format!(
+        "if [ \"$1\" = -vV ]; then\n\
+         {rustc} -vV | sed -e 's/^release: .*/release: 1.999.0-nightly/' \
+         -e \"s/^commit-date: .*/commit-date: $NIGHTLY/\"\n\
+         exit\n\
+         fi\n\
+         exec {rustc} \"$@\"",
+        rustc = rustc.display()
+    );
+    let nightly = tool_dir("nightly", &[("rustc", &body)]).join("rustc");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", &format!("// {}\n", nonce()))
+        .build();
+    let build = |inherit: &str, date: &str, ran: &str| {
+        buck(&p, "build")
+            .env("RUSTC", &nightly)
+            .env("NIGHTLY", date)
+            // cargo keeps `rustc -vV` per rustc path, which would hide the change.
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            // As on Windows, where it is the only way.
+            .env("BARGO_ACTION_PATH", inherit)
+            .with_stderr_contains(format!("[..]Commands: 1 ({ran})[..]"))
+            .run();
+        // Only the cache can then answer for the next build.
+        buck(&p, "clean").run();
+    };
+    for inherit in ["", "inherit"] {
+        build(inherit, "2026-12-17", "cached: 0, remote: 0, local: 1");
+        build(inherit, "2026-12-17", "cached: 1, remote: 0, local: 0");
+        build(inherit, "2026-12-18", "cached: 0, remote: 0, local: 1");
+        p.change_file("src/lib.rs", &format!("// {}\n", nonce()));
+    }
+}
+
 /// rustc finds the linker, `cc`, on the shell's PATH as under cargo, and what
 /// it finds is in the key of what it links.
 #[cfg(unix)]
