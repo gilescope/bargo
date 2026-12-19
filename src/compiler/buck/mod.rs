@@ -2616,6 +2616,10 @@ fn write_project(
          # restart one started with another; it does for this. Bump it when\n\
          # file_watcher changes.\n\
          daemon_buster = 1\n\
+         # buck2's daemon otherwise lingers 4 days after its last command,\n\
+         # one per checkout built. Half an hour spans an edit-build loop;\n\
+         # after it the next build starts a daemon, a second or two.\n\
+         daemon_idle_timeout_s = 1800\n\
          \n\
          [project]\n\
          ignore = buck-out\n\
