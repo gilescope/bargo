@@ -751,7 +751,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--script") => script = true,
             Some("--unconfined") => unconfined = true,
             // Only here to be part of the command.
-            Some("--epoch") => drop(args.next()),
+            Some("--epoch" | "--rustc") => drop(args.next()),
             Some("--unit") => unit = args.next(),
             Some("--seal") => sealed = args.next(),
             // Only for the key: see `rules.bzl`.

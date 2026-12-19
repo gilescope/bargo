@@ -36,7 +36,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     deps = ctx.attrs.deps
     # Everything but the outputs goes in a file: a big crate's command
     # overflows Windows' 32 KiB command line. JSON, as arguments hold newlines.
-    args = ["--epoch", ctx.attrs.epoch, "--unit", ctx.attrs.name]
+    args = ["--epoch", ctx.attrs.epoch, "--rustc", ctx.attrs.rustc, "--unit", ctx.attrs.name]
     if ctx.attrs.unconfined:
         args.append("--unconfined")
     if ctx.attrs.script:
@@ -118,6 +118,8 @@ bargo_unit = rule(
         "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
+        # The build's rustc (a hash of `rustc -vV`): only for the key.
+        "rustc": attrs.string(),
         # Runs the action unconfined (`BARGO_CONFINE=off`, or its package
         # named by `BARGO_UNCONFINED`); in its key, so a confined build never
         # takes what an unconfined one made.
@@ -170,6 +172,7 @@ def bargo_units(graph):
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
             epoch = graph["epoch"],
+            rustc = graph["rustc"],
             unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
             cwd = unit.get("cwd"),
