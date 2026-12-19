@@ -3948,6 +3948,22 @@ fn daemon_started_with_other_settings_is_restarted() {
         .run();
 }
 
+/// buck2's daemon otherwise lingers 4 days after its last command: one per
+/// checkout built, each holding memory, though cargo leaves nothing running.
+#[cargo_test]
+fn an_idle_daemon_stops_by_itself() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    let _daemon = Daemon(&p);
+    buck(&p, "build").env("BARGO_BUCK2_ARGS", "").run();
+    let mut status = p.process("buck2");
+    status.cwd(p.root().join("target/bargo")).arg("status");
+    // test-support shows `\` as `/`: status's escaped quotes read `/"`.
+    status
+        .with_stdout_contains(r#"[..]daemon_idle_timeout_s/":1800[..]"#)
+        .run();
+}
+
 #[cargo_test]
 fn buck2_is_the_default_backend() {
     require_buck!();
