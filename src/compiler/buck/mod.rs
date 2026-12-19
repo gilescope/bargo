@@ -226,7 +226,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 /// 9. An executable's `.dSYM` is made by the wrapper, with `dsymutil`'s
 ///    parallel linker. Before, rustc made it (`packed`).
 /// 10. rustc's dep-info names the checkout by placeholder. Before, by path.
-const EPOCH: u32 = 10;
+/// 11. What a build script writes names its unit's output by placeholder,
+///     not only its `OUT_DIR`, which an older bargo would not expand.
+const EPOCH: u32 = 11;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.

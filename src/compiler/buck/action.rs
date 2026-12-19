@@ -180,22 +180,41 @@ fn utf8_in_utf8_out(bytes: Vec<u8>) -> String {
 /// Text a script wrote, with its `OUT_DIR` as [`OUT_DIR`] and the checkout's
 /// paths as placeholders, so that it is the same wherever buck2 ran it.
 fn unroot_text(text: &str, out_dir: Option<&str>, roots: &Roots) -> String {
-    // `OUT_DIR` first: it is inside the project.
-    let text = match out_dir {
-        Some(dir) => unroot_path(text.as_bytes(), dir, OUT_DIR),
-        None => text.as_bytes().to_vec(),
-    };
+    // `OUT_DIR`, then the unit's output that holds it, then the project they
+    // are both in: most specific first.
+    let mut text = text.as_bytes().to_vec();
+    if let Some(dir) = out_dir {
+        text = unroot_path(&text, dir, OUT_DIR);
+        if let Some(out) = unit_out(dir) {
+            text = unroot_path(&text, out, UNIT_OUT);
+        }
+    }
     utf8_in_utf8_out(roots.unroot(&text))
 }
 
-/// Undoes [`unroot_text`], with `out_dir` where the script's `OUT_DIR` is now.
-fn root_text(text: &str, out_dir: &str, roots: &Roots) -> String {
-    let text = root_path(text.as_bytes(), OUT_DIR, out_dir);
+/// Undoes [`unroot_text`], with `out_dir` where the script's `OUT_DIR` is to
+/// be read from now (its view) and `unit` where its unit's output is.
+fn root_text(text: &str, out_dir: &str, unit: Option<&str>, roots: &Roots) -> String {
+    let mut text = root_path(text.as_bytes(), OUT_DIR, out_dir);
+    if let Some(unit) = unit {
+        text = root_path(&text, UNIT_OUT, unit);
+    }
     utf8_in_utf8_out(roots.expand(&text))
+}
+
+/// The unit's output directory a script's `OUT_DIR` is in: `OUT_DIR` less
+/// [`SCRIPT_OUT_DIR`].
+fn unit_out(out_dir: &str) -> Option<&str> {
+    let out = out_dir.strip_suffix(SCRIPT_OUT_DIR)?;
+    out.strip_suffix(['/', '\\']).filter(|out| !out.is_empty())
 }
 /// Stands for a build script's own `OUT_DIR` in what it wrote there: where
 /// buck2 puts an output below the root differs between a run and a cache hit.
 const OUT_DIR: &str = "@BARGO_OUT_DIR@";
+/// Stands for the output directory of a build script's unit, which holds its
+/// `OUT_DIR` and whatever it built beside it: substrate-wasm-builder's
+/// `wbuild`, which the code it generates names.
+const UNIT_OUT: &str = "@BARGO_UNIT_OUT@";
 
 /// What a build script printed, with the checkout's path replaced by [`ROOT`].
 pub(super) const SCRIPT_STDOUT: &str = "output";
@@ -2134,6 +2153,7 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
         return Ok(Some(view));
     }
     let view_str = view.to_str().context("path is not UTF-8")?;
+    let unit = unit_out(out_dir.to_str().context("path is not UTF-8")?);
     let making = dirs.join(format!("{name}.{}", std::process::id()));
     if making.exists() {
         paths::remove_dir_all(&making)?;
@@ -2144,7 +2164,7 @@ fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
         if entry.file_type().is_dir() {
             paths::create_dir_all(&here)?;
         } else if let Some((_, text)) = with_placeholders.iter().find(|(p, _)| *p == entry.path()) {
-            paths::write(&here, root_text(text, view_str, roots))?;
+            paths::write(&here, root_text(text, view_str, unit, roots))?;
         } else {
             // Windows allows symlinks only with developer mode or as admin.
             super::symlink_file(entry.path(), &here)
@@ -2413,6 +2433,33 @@ mod tests {
         );
     }
 
+    /// substrate-wasm-builder builds in the parent of the `build` directory
+    /// above `OUT_DIR`, and names the wasm there in the code it generates: a
+    /// path in the unit's output beside `OUT_DIR`, which moves with it.
+    #[test]
+    fn a_path_beside_out_dir_in_the_unit_s_output_moves_too() {
+        let ran = "/buck-out/v2/art/root/__s__/output_artifacts/out/build/out";
+        let wasm = "/buck-out/v2/art/root/__s__/output_artifacts/out/wbuild/r/r.wasm";
+        let text = format!("include_bytes!(\"{wasm}\"); include!(\"{ran}/x.rs\");");
+        // Not [`roots`]: its workspace, `/w`, is in `/wbuild`.
+        let here = Roots {
+            project: "/work/target/bargo".to_owned(),
+            workspace: "/work".to_owned(),
+        };
+        let saved = unroot_text(&text, Some(ran), &here);
+        let kept = "/v/target/bargo/buck-out/v2/art/root/__s__/4297acb6/out/build/out";
+        let other = Roots {
+            project: "/v/target/bargo".to_owned(),
+            workspace: "/v".to_owned(),
+        };
+        assert_eq!(
+            root_text(&saved, kept, unit_out(kept), &other),
+            "include_bytes!(\"/v/target/bargo/buck-out/v2/art/root/__s__/4297acb6/out/\
+             wbuild/r/r.wasm\"); include!(\"/v/target/bargo/buck-out/v2/art/root/__s__/\
+             4297acb6/out/build/out/x.rs\");"
+        );
+    }
+
     /// Generated code names a file in a string literal, which on Windows
     /// doubles each `\`: `include_bytes!("C:\\w\\...")`.
     #[test]
@@ -2435,7 +2482,7 @@ mod tests {
         let saved = unroot_text(&text, Some(ran), &here);
         assert!(!saved.contains(r"C:\"), "{saved}");
         assert_eq!(
-            root_text(&saved, kept, &there),
+            root_text(&saved, kept, unit_out(kept), &there),
             format!(
                 "include_bytes!(\"{}\\\\blob.bin\"); // {}\\src and {kept}\n",
                 kept.replace('\\', r"\\"),
