@@ -280,6 +280,8 @@ const CACHE_EXECUTES_ENV: &str = "BARGO_CACHE_EXECUTES";
 /// `EARTH_RE=always`); its presence is how bargo finds the service.
 const EARTHBUILD_CA: &str = "/run/earthbuild/ca.pem";
 const EARTHBUILD_CACHE: &str = "grpcs://127.0.0.1:8980";
+/// The seed an EarthBuild step's store keeps, beside [`EARTHBUILD_CA`].
+const EARTHBUILD_SEED: &str = "/run/earthbuild/seed";
 
 /// Which cache, from what was set and whether an EarthBuild service is here.
 #[derive(Debug, PartialEq)]
@@ -2353,6 +2355,21 @@ fn at_path_end(after: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// An EarthBuild step is handed its store's seed: kept with the cache, it
+    /// lasts as long as the results keyed by it, where one in the cargo home
+    /// (the step's image) was drawn anew every run.
+    #[test]
+    fn a_seed_beside_the_cache_is_read_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("seed");
+        assert_eq!(super::kept_seed(&at).unwrap(), None);
+        std::fs::write(&at, "ab".repeat(32)).unwrap();
+        assert_eq!(super::kept_seed(&at).unwrap(), Some("ab".repeat(32)));
+        std::fs::write(&at, "not a seed").unwrap();
+        let err = super::kept_seed(&at).unwrap_err().to_string();
+        assert!(err.contains("is not a seed"), "{err}");
+    }
+
     use cargo_util::ProcessBuilder;
 
     use super::FIX_SERVER_ENV;
@@ -2610,9 +2627,15 @@ const CONST_RANDOM_SEED: &str = "CONST_RANDOM_SEED";
 /// made once, readable by its owner alone. Not a fixed one: some crates key
 /// hashers with `const_random!` (ahash's `compile-time-rng`), and a seed
 /// every bargo shared would make those keys public.
+///
+/// In an EarthBuild step, the seed the step's store keeps: the cargo home is
+/// then the step's image, and a seed made there is drawn anew every run.
 fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
     if let Ok(seed) = gctx.get_env(CONST_RANDOM_SEED) {
         return Ok(seed.to_owned());
+    }
+    if let Some(seed) = kept_seed(Path::new(EARTHBUILD_SEED))? {
+        return Ok(seed);
     }
     let path = gctx
         .cargo_home()
@@ -2633,15 +2656,28 @@ fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => paths::read(&path)?,
         Err(e) => return Err(e).with_context(|| format!("failed to make `{}`", path.display())),
     };
-    let seed = seed.trim().to_owned();
+    checked_seed(&seed, &path)
+}
+
+/// The seed kept at `path`, if one is.
+fn kept_seed(path: &Path) -> CargoResult<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(seed) => checked_seed(&seed, path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to read `{}`", path.display())),
+    }
+}
+
+fn checked_seed(seed: &str, path: &Path) -> CargoResult<String> {
+    let seed = seed.trim();
     if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!(
-            "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
-             help: remove it, and bargo will make a new one",
+            "`{}` is not a seed: expected 64 hex digits\n\
+             help: remove it, and a new one is made",
             path.display()
         );
     }
-    Ok(seed)
+    Ok(seed.to_owned())
 }
 
 /// Where the cache is and how to reach it.
