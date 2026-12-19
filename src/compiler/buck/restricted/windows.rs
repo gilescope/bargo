@@ -57,14 +57,25 @@ use crate::util::errors::CargoResult;
 /// do; this one keeps the grants bargo made when they did.
 const NAME: &str = "bargo.actions";
 
-/// `RESTRICTED` (S-1-5-12) as a SID's bytes, which restricted tokens hold
-/// and the system lets write what everyone may, such as `NUL`.
-static RESTRICTED: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
+/// A SID with one sub-authority, as its bytes, aligned as its `u32`s are:
+/// Windows refuses a misaligned SID with `ERROR_NOACCESS` (998).
+#[repr(C, align(4))]
+struct Sid([u8; 12]);
 
-/// The Low mandatory level (S-1-16-4096) as a SID's bytes.
-/// Everyone, `S-1-1-0`, as a SID's bytes.
-static EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-static LOW: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0];
+impl Sid {
+    /// For an API that takes a `PSID` and does not write through it.
+    fn psid(&'static self) -> PSID {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+/// `RESTRICTED` (S-1-5-12), which restricted tokens hold and the system
+/// lets write what everyone may, such as `NUL`.
+static RESTRICTED: Sid = Sid([1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0]);
+/// Everyone, `S-1-1-0`.
+static EVERYONE: Sid = Sid([1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+/// The Low mandatory level (S-1-16-4096).
+static LOW: Sid = Sid([1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0]);
 
 /// `SE_GROUP_INTEGRITY`: a token's integrity level is this group.
 const GROUP_INTEGRITY: u32 = 0x20;
@@ -158,19 +169,15 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     // program that loads user32.dll, link.exe and bargo among them, dies
     // starting (`0xc0000142`). Low still keeps it from writing what is not
     // labelled Low, whatever grants Everyone.
-    let everyone: PSID = EVERYONE.as_ptr().cast_mut().cast();
-    let sids: Vec<_> = [
-        restriction.0,
-        RESTRICTED.as_ptr().cast_mut().cast(),
-        everyone,
-    ]
-    .into_iter()
-    .chain(logon)
-    .map(|sid| SID_AND_ATTRIBUTES {
-        Sid: sid,
-        Attributes: 0,
-    })
-    .collect();
+    let everyone = EVERYONE.psid();
+    let sids: Vec<_> = [restriction.0, RESTRICTED.psid(), everyone]
+        .into_iter()
+        .chain(logon)
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        })
+        .collect();
     let count = u32::try_from(sids.len())?;
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `own` is open with TOKEN_DUPLICATE; no SIDs disabled nor
@@ -199,11 +206,11 @@ fn token(restriction: &Restriction) -> CargoResult<OwnedHandle> {
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
-            Sid: LOW.as_ptr().cast_mut().cast(),
+            Sid: LOW.psid(),
             Attributes: GROUP_INTEGRITY,
         },
     };
-    let size = u32::try_from(std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + LOW.len())?;
+    let size = u32::try_from(std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + LOW.0.len())?;
     // SAFETY: `token` is a new primary token of ours; `label` is a
     // `TOKEN_MANDATORY_LABEL` naming a valid SID, read only.
     let set = unsafe {
@@ -591,11 +598,11 @@ fn covered(acl: *const ACL, sid: PSID, mask: u32, inheritance: u32, ace_type: u8
 fn low_label(flags: u32) -> CargoResult<Vec<u64>> {
     // An ACL's header, then one label entry: its own header and mask, then
     // the SID.
-    let size = std::mem::size_of::<ACL>() + 8 + LOW.len();
+    let size = std::mem::size_of::<ACL>() + 8 + LOW.0.len();
     let mut buffer = vec![0_u64; size.div_ceil(8)];
     let label: *mut ACL = buffer.as_mut_ptr().cast();
     let size = u32::try_from(buffer.len() * 8)?;
-    let low: PSID = LOW.as_ptr().cast_mut().cast();
+    let low = LOW.psid();
     // SAFETY: `label` has `size` bytes, room for the one entry added; `low`
     // is a valid SID, read only.
     let made = unsafe {
@@ -614,7 +621,7 @@ fn low_label(flags: u32) -> CargoResult<Vec<u64>> {
 pub(in crate::compiler::buck) fn label_low(dir: &Path) -> CargoResult<()> {
     let failed = || format!("failed to let bargo's actions write `{}`", dir.display());
     let name = wide(dir.as_os_str());
-    let low: PSID = LOW.as_ptr().cast_mut().cast();
+    let low = LOW.psid();
     let inheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
     // SAFETY: `name` is NUL-terminated; only the label is asked for, which
     // lies in the SACL.
@@ -978,4 +985,20 @@ fn start(
     unsafe { CloseHandle(process.hThread) };
     // SAFETY: a new process handle, owned from here on.
     Ok(unsafe { OwnedHandle::from_raw_handle(process.hProcess) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A SID holds `u32` sub-authorities: Windows probes one for 4-byte
+    /// alignment, and refuses a misaligned one with `ERROR_NOACCESS` (998).
+    /// A byte array is placed wherever the linker likes, so it failed only
+    /// in some builds.
+    #[test]
+    fn the_sids_bargo_spells_out_are_aligned_as_windows_reads_them() {
+        for sid in [&RESTRICTED, &EVERYONE, &LOW] {
+            assert!(std::mem::align_of_val(sid) >= std::mem::align_of::<u32>());
+        }
+    }
 }
