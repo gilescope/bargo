@@ -72,6 +72,9 @@ So bargo leaves `rustc` alone and fixes the build instead:
 * Nothing is written into the workspace: what build scripts were learned
   to read is kept in the target directory, and shared between checkouts
   on this machine by each package's source.
+* A file a build script only checks for (`stat`, as `cargo metadata` does
+  for every member's targets) is keyed by whether it is there, not by what
+  it holds: editing one crate does not rerun another's build script.
 
 [buck2]: https://buck2.build/
 
