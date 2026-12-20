@@ -730,6 +730,118 @@ fn a_script_that_fails_without_a_variable_it_reads_gets_it() {
     p.process(p.bin("needs")).with_stdout_data("yes\n").run();
 }
 
+/// Files under `dir` holding `needle`, links not followed.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if meta.is_file()
+            && std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A script that names a variable gets its value, and runs again when it
+/// changes, as under cargo. The value itself is written only where bargo
+/// keeps it for the script, readable by its owner alone: never into a
+/// command, a cache key or anything an action cache could share. Under
+/// cargo no value leaves the process it is given to.
+#[cargo_test]
+fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("tokened", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let value = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    println!("cargo::rustc-env=LENGTH={}", value.len());
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("LENGTH")); }"#,
+        )
+        .build();
+    let secret = format!("sentinel-{}", nonce());
+    buck(&p, "build").env("BARGO_TEST_TOKEN", &secret).run();
+    p.process(p.bin("tokened"))
+        .with_stdout_data(format!("{}\n", secret.len()))
+        .run();
+
+    let held = files_holding(&p.root().join("target"), &secret);
+    for path in &held {
+        assert!(
+            path.parent().is_some_and(|dir| dir.ends_with(".bargo/env")),
+            "the value is written to `{}`",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "`{}` is readable by others",
+                path.display()
+            );
+        }
+    }
+
+    let longer = format!("{secret}-and-more");
+    buck(&p, "build").env("BARGO_TEST_TOKEN", &longer).run();
+    p.process(p.bin("tokened"))
+        .with_stdout_data(format!("{}\n", longer.len()))
+        .run();
+}
+
+/// A variable that configures how C code is built, such as
+/// `OPENSSL_NO_VENDOR`, is no secret: its value stays in the command, so
+/// the script's result is shared with any machine that sets it alike.
+#[cargo_test]
+fn a_build_configuration_variable_is_keyed_in_the_clear() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("vendoring", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_NO_VENDOR");
+                    let value = std::env::var("BARGO_TEST_NO_VENDOR").unwrap_or_default();
+                    println!("cargo::rustc-env=VENDOR={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("VENDOR")); }"#,
+        )
+        .build();
+    let value = "clear-as-day";
+    buck(&p, "build").env("BARGO_TEST_NO_VENDOR", value).run();
+    p.process(p.bin("vendoring"))
+        .with_stdout_data(format!("{value}\n"))
+        .run();
+    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    assert!(units.contains(value), "not in the command:\n{units}");
+}
+
 #[cargo_test]
 fn plaintext_cache_on_another_host_is_refused() {
     require_buck!();

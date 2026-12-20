@@ -40,6 +40,7 @@ mod report;
 #[cfg(any(windows, test))]
 mod restricted;
 mod seal;
+mod secret_env;
 #[cfg(unix)]
 mod share;
 mod timing;
@@ -1419,6 +1420,9 @@ fn export(
         .update(runner.bcx.rustc().verbose_version.as_bytes())
         .finish_hex();
     let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity.clone())]);
+    // Made only once a script reads a variable that is not public.
+    let project = project_dir(runner);
+    let mut sealer: Option<secret_env::Sealed> = None;
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
@@ -1508,9 +1512,20 @@ fn export(
                 json!([const_random_seed(gctx)?]),
             );
         }
+        // A value is in the command only if it is no secret: any other is
+        // keyed by its HMAC, and read by the action from a private file.
+        let mut sealed_env = BTreeMap::new();
         for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
             if let Ok(value) = gctx.get_env(key) {
-                env.insert(key.to_owned(), json!([value]));
+                if secret_env::is_public(key) {
+                    env.insert(key.to_owned(), json!([value]));
+                } else {
+                    let sealer = match &sealer {
+                        Some(sealer) => sealer,
+                        None => sealer.insert(secret_env::Sealed::new(gctx, &project)?),
+                    };
+                    sealed_env.insert(key.to_owned(), sealer.seal(key, value)?);
+                }
             }
         }
         // Units `cargo fix` runs its rustc proxy for: decided here, not by
@@ -1731,6 +1746,7 @@ fn export(
             "cwd": cwd,
             "args": args,
             "env": env,
+            "sealed_env": sealed_env,
             "deps": paths.deps,
             "apply": (!plan.is_empty()).then(|| serde_json::to_string(&plan)).transpose()?,
             "script_outputs": script_outputs,
@@ -2357,10 +2373,13 @@ fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
     if let Ok(seed) = gctx.get_env(CONST_RANDOM_SEED) {
         return Ok(seed.to_owned());
     }
-    let path = gctx
-        .cargo_home()
-        .as_path_unlocked()
-        .join("bargo-const-random-seed");
+    machine_secret(gctx, "bargo-const-random-seed")
+}
+
+/// 32 random bytes as hex, made once for this machine in the cargo home as
+/// `file`, readable by its owner alone.
+fn machine_secret(gctx: &GlobalContext, file: &str) -> CargoResult<String> {
+    let path = gctx.cargo_home().as_path_unlocked().join(file);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
