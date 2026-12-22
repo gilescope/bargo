@@ -225,61 +225,17 @@ pub(super) fn given_unnamed(name: &str) -> bool {
 /// Whether `text` reads as a target triple, with `-` or `_`:
 /// `aarch64-unknown-linux-gnu`, `x86_64_pc_windows_msvc`.
 fn is_target(text: &str) -> bool {
-    const ARCHES: &[&str] = &[
-        "aarch64",
-        "arm",
-        "thumb",
-        "x86",
-        "i386",
-        "i586",
-        "i686",
-        "riscv",
-        "wasm",
-        "powerpc",
-        "mips",
-        "s390x",
-        "sparc",
-        "loongarch",
-        "nvptx",
-        "avr",
-        "msp430",
-        "hexagon",
-        "bpf",
-        "csky",
-        "m68k",
-        "xtensa",
-    ];
-    // What follows the architecture in rustc's targets (`rustc --print
-    // target-list`): a vendor, or an OS where there is none.
-    const VENDORS: &[&str] = &[
-        "unknown", "none", "apple", "pc", "nuttx", "wrs", "linux", "uwp", "oe", "win7", "sony",
-        "kmc", "esp", "nintendo", "mti", "esp32s3", "esp32s2", "esp32", "wali", "vex", "unikraft",
-        "sun", "rtems", "risc0", "openwrt", "nvidia", "lynx", "ibm", "fortanix", "amd",
-    ];
-    let mut parts = text.split(['-', '_']).filter(|p| !p.is_empty());
-    let first = parts.next().unwrap_or_default();
-    // The architecture, then a version or byte order (`armv7`, `mipsel`),
-    // so not a word that starts like one (`army`).
-    let arch = |arch: &&str| {
-        first.strip_prefix(*arch).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.bytes().any(|b| b.is_ascii_digit())
-                || ["el", "eb"].contains(&rest)
-        })
-    };
-    if !ARCHES.iter().any(arch) {
-        return false;
-    }
-    // `x86_64`, written with an underscore.
-    let mut vendor = parts.next();
-    if first == "x86" && vendor == Some("64") {
-        vendor = parts.next();
-    }
-    vendor.is_some_and(|vendor| VENDORS.contains(&vendor))
-        && parts.next().is_some()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    /// rustc's targets (`rustc --print target-list`), as of the toolchain
+    /// this was built with: a newer one is not public, which costs sharing.
+    static TARGETS: std::sync::LazyLock<BTreeSet<&str>> =
+        std::sync::LazyLock::new(|| include_str!("targets.txt").lines().collect());
+    // Variable names write a target with `-` or `_`; rustc's use `-`, and
+    // `_` only within an architecture (`aarch64_be`, `x86_64`).
+    let text = text.to_ascii_lowercase();
+    TARGETS.contains(text.as_str())
+        || TARGETS
+            .iter()
+            .any(|target| target.replace('_', "-") == text.replace('_', "-"))
 }
 
 /// Seals values with this machine's key, into bargo's project.
@@ -385,22 +341,25 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
         if !modified.elapsed().is_ok_and(|age| age > KEEP) {
             continue;
         }
+        let name = name.to_string_lossy();
+        // Left by a bargo that stopped while pruning: no one marks it used.
+        if name.starts_with(".pruning-") {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    let failed = || format!("failed to remove `{}`", path.display());
+                    return Err(e).with_context(failed);
+                }
+                _ => continue,
+            }
+        }
         // Moved aside first, then checked again: a bargo that marked it used
         // meanwhile, and so did not write it, gets it back.
-        let aside = dir.join(format!(".pruning-{}", name.to_string_lossy()));
+        let aside = dir.join(format!(".pruning-{name}"));
         match std::fs::rename(&path, &aside) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             moved => moved.with_context(|| format!("failed to move `{}`", path.display()))?,
         }
-        let modified = std::fs::metadata(&aside).and_then(|m| m.modified());
-        let modified = modified.with_context(|| format!("failed to read `{}`", aside.display()))?;
-        let fresh = !modified.elapsed().is_ok_and(|age| age > KEEP);
-        let put_back = fresh && !path.exists();
-        let kept = match put_back {
-            true => std::fs::rename(&aside, &path),
-            false => std::fs::remove_file(&aside),
-        };
-        kept.with_context(|| format!("failed to prune `{}`", aside.display()))?;
+        settle(&path, &aside)?;
     }
     Ok(())
 }
@@ -422,6 +381,27 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         );
     }
     Ok(seed)
+}
+
+/// Removes `aside`, the value at `path` moved aside to be pruned, unless it
+/// was marked used since it was found old and nothing is at `path`: then
+/// it goes back. Another bargo pruning may have taken it first.
+fn settle(path: &Path, aside: &Path) -> CargoResult<()> {
+    let modified = match std::fs::metadata(aside).and_then(|m| m.modified()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        modified => modified.with_context(|| format!("failed to read `{}`", aside.display()))?,
+    };
+    let fresh = !modified.elapsed().is_ok_and(|age| age > KEEP);
+    let settled = match fresh && !path.exists() {
+        true => std::fs::rename(aside, path),
+        false => std::fs::remove_file(aside),
+    };
+    match settled {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("failed to prune `{}`", aside.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A new secret at `path`, or the one a racer put there first.
@@ -538,7 +518,7 @@ mod tests {
             "CC_armv7-unknown-linux-gnueabihf",
             "CC_mipsel_unknown_linux_gnu",
             "CC_s390x-unknown-linux-gnu",
-            "CC_avr-unknown-gnu-atmega328",
+            "CC_avr-none",
             "CC_xtensa-esp32-espidf",
             "CC_powerpc-unknown-linux-gnu",
             "CC_mips_unknown_linux_gnu",
@@ -580,6 +560,10 @@ mod tests {
             "CC_riscv_db_host",
             "CC_x86_ci_worker",
             "SYSTEM_DEPS_API_CRED_LIB",
+            "CC_army7-unknown-linux",
+            "CC_mipssecret1-unknown-linux",
+            "CC_aarch64_linux_prod",
+            "CC_arm_none_secret",
             "X86ISH_TOOL_BOX_OPENSSL_DIR",
         ];
         for name in secret {
@@ -683,6 +667,50 @@ mod tests {
         sealer(project.path()).seal("X", "v").unwrap();
         prune_all(project.path()).unwrap();
         assert!(dir.join(&hex).exists());
+    }
+
+    #[test]
+    fn every_target_rustc_knows_is_one() {
+        // A secret word wins even here: `pauthtest` holds `AUTH`.
+        let worded = |t: &str| {
+            SECRET_WORDS
+                .iter()
+                .any(|w| t.to_ascii_uppercase().contains(w))
+        };
+        for target in include_str!("targets.txt").lines().filter(|t| !worded(t)) {
+            assert!(is_public(&format!("CC_{target}")), "{target}");
+            assert!(
+                is_public(&format!("CC_{}", target.replace('-', "_"))),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn bargos_pruning_alongside_each_other_both_succeed() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(DIR);
+        let old = sealer(project.path()).seal("X", "old").unwrap();
+        // Another bargo's, moved aside and not yet removed.
+        std::fs::write(dir.join(format!(".pruning-{old}")), "old").unwrap();
+        age(&dir.join(&old));
+        age(&dir.join(format!(".pruning-{old}")));
+        prune_all(project.path()).unwrap();
+        prune_all(project.path()).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_value_marked_used_while_aside_goes_back() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(DIR);
+        let hex = sealer(project.path()).seal("X", "v").unwrap();
+        let aside = dir.join(format!(".pruning-{hex}"));
+        std::fs::rename(dir.join(&hex), &aside).unwrap();
+        // Fresh: marked used after it was found old.
+        settle(&dir.join(&hex), &aside).unwrap();
+        assert_eq!(unseal(project.path(), "X", &hex).unwrap(), "v");
+        assert!(!aside.exists());
     }
 
     #[test]
