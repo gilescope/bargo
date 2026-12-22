@@ -219,15 +219,12 @@ pub(super) fn is_public(name: &str) -> bool {
 fn is_target(text: &str) -> bool {
     /// rustc's targets (`rustc --print target-list`), as of the toolchain
     /// this was built with: a newer one is not public, which costs sharing.
-    static TARGETS: std::sync::LazyLock<BTreeSet<&str>> =
-        std::sync::LazyLock::new(|| include_str!("targets.txt").lines().collect());
-    // Variable names write a target with `-` or `_`; rustc's use `-`, and
-    // `_` only within an architecture (`aarch64_be`, `x86_64`).
-    let text = text.to_ascii_lowercase();
-    TARGETS.contains(text.as_str())
-        || TARGETS
-            .iter()
-            .any(|target| target.replace('_', "-") == text.replace('_', "-"))
+    /// Variable names write a target with `-` or `_`, so both are `-` here.
+    static TARGETS: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
+        let targets = include_str!("targets.txt").lines();
+        targets.map(|target| target.replace('_', "-")).collect()
+    });
+    TARGETS.contains(&text.to_ascii_lowercase().replace('_', "-"))
 }
 
 /// Seals values with this machine's key, into bargo's project.
@@ -346,7 +343,7 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
         }
         // Moved aside first, then checked again: a bargo that marked it used
         // meanwhile, and so did not write it, gets it back.
-        let aside = dir.join(format!(".pruning-{name}"));
+        let aside = dir.join(aside_name(&name));
         match std::fs::rename(&path, &aside) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             moved => moved.with_context(|| format!("failed to move `{}`", path.display()))?,
@@ -373,6 +370,12 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         );
     }
     Ok(seed)
+}
+
+/// Where a pruner moves `name` aside: its own, so one pruner cannot move a
+/// value over another's and have it removed in its place.
+fn aside_name(name: &str) -> String {
+    format!(".pruning-{}-{name}", hex::encode(rand::random::<[u8; 8]>()))
 }
 
 /// Removes `aside`, the value at `path` moved aside to be pruned, unless it
@@ -683,6 +686,26 @@ mod tests {
         prune_all(project.path()).unwrap();
         prune_all(project.path()).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_value_another_pruner_took_first_is_gone() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(DIR);
+        let hex = sealer(project.path()).seal("X", "v").unwrap();
+        let aside = dir.join(format!(".pruning-1-{hex}"));
+        std::fs::rename(dir.join(&hex), &aside).unwrap();
+        age(&aside);
+        // The racer.
+        prune_all(project.path()).unwrap();
+        settle(&dir.join(&hex), &aside).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pruners_move_a_value_aside_each_under_its_own_name() {
+        assert_ne!(aside_name("ab"), aside_name("ab"));
+        assert!(aside_name("ab").starts_with(".pruning-"));
     }
 
     #[test]
