@@ -1491,16 +1491,24 @@ fn export(
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
     }
 
+    // Not public, and not one bargo gives every action itself, as it does
+    // `HOME` and `PATH` out of the key: what a script naming it is given
+    // from a private file.
+    let sealed = |k: &str| !secret_env::is_public(k) && !FORWARDED_ENV.contains(&k);
     let seals = |unit: &Unit| {
-        let names = lock
-            .env(unit.pkg.package_id())
-            .filter(|_| unit.mode.is_run_custom_build());
-        let mut names = names.filter(|k| gctx.get_env(k).is_ok());
-        names.any(|k| !secret_env::is_public(k) && !base_env.contains_key(k))
+        if !unit.mode.is_run_custom_build() {
+            return false;
+        }
+        let mut names = lock.env(unit.pkg.package_id());
+        names.any(|k| gctx.get_env(k).is_ok() && sealed(k))
     };
-    let mut private = private_units(runner, units.values().copied(), seals);
+    let mut private = match units.values().any(|unit| seals(unit)) {
+        true => private_units(runner, units.values().copied(), seals),
+        false => BTreeSet::new(),
+    };
     // A page of documentation starts from a copy of the one before it.
-    for chain in docs.order.values() {
+    let chained = docs.mode == doc::Mode::Chained;
+    for chain in docs.order.values().filter(|_| chained) {
         let mut after = false;
         for unit in chain.iter().map(|name| units[*name]) {
             after |= private.contains(unit);
@@ -1600,7 +1608,7 @@ fn export(
             if let Ok(value) = gctx.get_env(key) {
                 if secret_env::is_public(key) {
                     env.insert(key.to_owned(), json!([value]));
-                } else if !env.contains_key(key) {
+                } else if sealed(key) {
                     // One bargo gives every action is in the clear already.
                     let sealer = match &mut sealer {
                         Some(sealer) => sealer,
