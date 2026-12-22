@@ -76,6 +76,8 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--cwd", _resolve(ctx.attrs.cwd, deps)]
     for key, parts in ctx.attrs.env.items():
         args += ["--env", cmd_args(key + "=", _resolve(parts, deps), delimiter = "")]
+    for key, sealed in ctx.attrs.sealed_env.items():
+        args += ["--sealed-env", key + "=" + sealed]
     args += ["--", _resolve(ctx.attrs.program, deps)]
     for parts in ctx.attrs.args:
         args.append(_resolve(parts, deps))
@@ -87,7 +89,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd,
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
-        allow_cache_upload = True,
+        # A script given a value that is no one else's to see runs here, and
+        # its result stays here: no executor or cache elsewhere sees it.
+        local_only = bool(ctx.attrs.sealed_env),
+        allow_cache_upload = not ctx.attrs.sealed_env,
     )
     return [
         DefaultInfo(default_output = out, sub_targets = {"stderr": [DefaultInfo(default_output = stderr)]}),
@@ -108,6 +113,9 @@ bargo_unit = rule(
         # A rustdoc run rather than a rustc one.
         "doc": attrs.bool(default = False),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
+        # Variables whose values are not in the command: each by the HMAC its
+        # value is keyed by, which the action reads it from (`secret_env.rs`).
+        "sealed_env": attrs.dict(attrs.string(), attrs.string(), sorted = True, default = {}),
         "program": attrs.list(_PART),
         # Documented crates a documentation unit links to: rustdoc links to
         # a crate's pages only if its directory exists in the output.
@@ -175,6 +183,7 @@ def bargo_units(graph):
             rustc = graph["rustc"],
             unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
+            sealed_env = unit.get("sealed_env", {}),
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),
             linked = unit.get("linked") or [],

@@ -781,6 +781,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let (key, value) = pair.split_once('=').context("--env needs KEY=VALUE")?;
                 env.push((key.to_owned(), expand(value)));
             }
+            Some("--sealed-env") => {
+                let pair = args.next().context("--sealed-env needs KEY=SEALED")?;
+                let (key, sealed) = pair
+                    .split_once('=')
+                    .context("--sealed-env needs KEY=SEALED")?;
+                let value = super::secret_env::unseal(Path::new(project), key, sealed)?;
+                env.push((key.to_owned(), value));
+            }
             Some("--apply") => {
                 let json = args.next().context("--apply needs a plan")?;
                 let parsed = serde_json::from_str(json).context("--apply is not a plan")?;
