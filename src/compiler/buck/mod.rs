@@ -1238,6 +1238,41 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
     found
 }
 
+/// The units that run a script given a sealed value, and every unit built,
+/// directly or through others, from what one printed or wrote: each could
+/// hold the value, so none is run elsewhere or uploaded.
+fn private_units<'a>(
+    runner: &BuildRunner<'_, '_>,
+    units: impl Iterator<Item = &'a Unit>,
+    seals: impl Fn(&Unit) -> bool,
+) -> BTreeSet<Unit> {
+    fn walk(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        seals: &dyn Fn(&Unit) -> bool,
+        seen: &mut BTreeMap<Unit, bool>,
+    ) -> bool {
+        if let Some(private) = seen.get(unit) {
+            return *private;
+        }
+        seen.insert(unit.clone(), false);
+        let mut private = seals(unit);
+        for dep in runner.unit_deps(unit) {
+            private |= walk(runner, &dep.unit, seals, seen);
+        }
+        seen.insert(unit.clone(), private);
+        private
+    }
+    let mut seen = BTreeMap::new();
+    for unit in units {
+        walk(runner, unit, &seals, &mut seen);
+    }
+    seen.into_iter()
+        .filter(|(_, p)| *p)
+        .map(|(u, _)| u)
+        .collect()
+}
+
 /// Every unit to build, under a name that is the same in every checkout.
 fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<String, &'a Unit>> {
     let mut units = BTreeMap::new();
@@ -1448,12 +1483,21 @@ fn export(
     let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity.clone())]);
     // Made only once a script reads a variable that is not public.
     let project = project_dir(runner);
-    let mut sealer: Option<secret_env::Sealed> = None;
+    let mut sealer: Option<secret_env::Sealer> = None;
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
     }
+
+    let seals = |unit: &Unit| {
+        let names = lock
+            .env(unit.pkg.package_id())
+            .filter(|_| unit.mode.is_run_custom_build());
+        let mut names = names.filter(|k| gctx.get_env(k).is_ok());
+        names.any(|k| !secret_env::is_public(k) && !base_env.contains_key(k))
+    };
+    let private = private_units(runner, units.values().copied(), seals);
 
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
@@ -1545,10 +1589,11 @@ fn export(
             if let Ok(value) = gctx.get_env(key) {
                 if secret_env::is_public(key) {
                     env.insert(key.to_owned(), json!([value]));
-                } else {
-                    let sealer = match &sealer {
+                } else if !env.contains_key(key) {
+                    // One bargo gives every action is in the clear already.
+                    let sealer = match &mut sealer {
                         Some(sealer) => sealer,
-                        None => sealer.insert(secret_env::Sealed::new(gctx, &project)?),
+                        None => sealer.insert(secret_env::Sealer::new(gctx, &project)?),
                     };
                     sealed_env.insert(key.to_owned(), sealer.seal(key, value)?);
                 }
@@ -1796,6 +1841,7 @@ fn export(
             "seed": seed,
             "linked": docs.linked.get(*name),
             "unconfined": unconfined.contains(&unit.pkg.package_id()),
+            "private": private.contains(unit),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -1805,6 +1851,10 @@ fn export(
         exported.push(full);
     }
     exported.extend(docs.merge_units(runner, units, &base_env)?);
+    match &sealer {
+        Some(sealer) => sealer.prune()?,
+        None => secret_env::prune_all(&project)?,
+    }
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),

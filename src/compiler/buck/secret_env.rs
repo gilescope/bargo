@@ -11,14 +11,15 @@
 //! secret, is keyed by its value ([`is_public`]): a script's result is then
 //! shared with every machine that sets it alike. Any other is keyed by an
 //! HMAC of its value under a key kept in this cargo home, and given to the
-//! script from a file in bargo's project, owner-only on Unix ([`Sealed`]).
-//! The script's action runs here and is not uploaded. What the script makes
-//! of the value, printed or written to `OUT_DIR`, is an output like any
-//! other, shared with what consumes it.
+//! script from a file in bargo's project, owner-only on Unix ([`Sealer`]),
+//! that no confined program may read (on macOS). The script's action, and
+//! every unit built from what it made, runs here and is never uploaded
+//! (`private_units`).
 //!
 //! Taking a public name for a secret costs speed; the reverse writes the
 //! secret into the command. So [`SECRET_WORDS`] overrides every other rule.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -29,9 +30,15 @@ use cargo_util::paths;
 use crate::context::GlobalContext;
 use crate::util::errors::CargoResult;
 
-/// Where a sealed value is kept, under bargo's project: read by the action
-/// that runs the script, never part of its command.
-pub(super) const DIR: &str = ".bargo/env";
+/// Where a sealed value is kept, in bargo's project: read by the action's
+/// wrapper before the script starts, so outside every directory an action
+/// is given (not `.bargo`), and never part of a command.
+const DIR: &str = "sealed-env";
+
+/// Where `project` keeps its sealed values.
+pub(super) fn dir(project: &Path) -> PathBuf {
+    project.join(DIR)
+}
 
 /// A name holding any of these, in any case, is never public, whatever else
 /// it matches: `OPENSSL_KEY_DIR` is still somebody's key.
@@ -50,32 +57,20 @@ const SECRET_WORDS: &[&str] = &[
     "PRIVATE",
 ];
 
-/// Variables cc, cmake, pkg-config, bindgen, openssl-sys and Substrate's wasm
-/// builder read to decide how native code is built.
+/// Variables build-tool crates read to decide how native code is built: cc,
+/// cmake, pkg-config, bindgen, clang-sys, prost-build, openssl-sys and
+/// Substrate's wasm builder. Also with an upper-case target before them, as
+/// openssl-sys reads `X86_64_UNKNOWN_LINUX_GNU_OPENSSL_DIR`.
 const PUBLIC: &[&str] = &[
-    "AR",
-    "ARFLAGS",
-    "CC",
-    "CFLAGS",
-    "CPPFLAGS",
-    "CXX",
-    "CXXFLAGS",
-    "CXXSTDLIB",
     "LD",
-    "LDFLAGS",
-    "RANLIB",
-    "RANLIBFLAGS",
+    "RUSTC_LINKER",
+    "CROSS_COMPILE",
     "CC_ENABLE_DEBUG_OUTPUT",
     "CC_FORCE_DISABLE",
     "CC_SHELL_ESCAPED_FLAGS",
     "CRATE_CC_NO_DEFAULTS",
     "CMAKE",
     "CMAKE_GENERATOR",
-    "CMAKE_TOOLCHAIN_FILE",
-    "PKG_CONFIG",
-    "PKG_CONFIG_PATH",
-    "PKG_CONFIG_LIBDIR",
-    "PKG_CONFIG_SYSROOT_DIR",
     "PKG_CONFIG_ALL_STATIC",
     "PKG_CONFIG_ALL_DYNAMIC",
     "PKG_CONFIG_ALLOW_CROSS",
@@ -88,6 +83,7 @@ const PUBLIC: &[&str] = &[
     "PROTOC",
     "PROTOC_INCLUDE",
     "OPENSSL_DIR",
+    "OPENSSL_LIBS",
     "SOURCE_DATE_EPOCH",
     "DOCS_RS",
     "SKIP_WASM_BUILD",
@@ -96,8 +92,8 @@ const PUBLIC: &[&str] = &[
     "SUBSTRATE_RUNTIME_TARGET",
 ];
 
-/// Tools and flags public also with a target after them, as cc reads
-/// `CC_aarch64-unknown-linux-gnu`, or a `HOST_` or `TARGET_` before them.
+/// Tools and flags, public as they are, with a target after them, as cc
+/// reads `CC_aarch64-unknown-linux-gnu`, or a `HOST_` or `TARGET_` before them.
 const PER_TARGET: &[&str] = &[
     "AR",
     "ARFLAGS",
@@ -108,6 +104,7 @@ const PER_TARGET: &[&str] = &[
     "CXXFLAGS",
     "CXXSTDLIB",
     "LDFLAGS",
+    "NVCC",
     "RANLIB",
     "RANLIBFLAGS",
     "BINDGEN_EXTRA_CLANG_ARGS",
@@ -116,6 +113,43 @@ const PER_TARGET: &[&str] = &[
     "PKG_CONFIG_LIBDIR",
     "PKG_CONFIG_SYSROOT_DIR",
     "CMAKE_TOOLCHAIN_FILE",
+];
+
+/// Libraries `-sys` crates link, as their variables name them: each with a
+/// [`SUFFIXES`] after it, and `_SYS` or an upper-case target allowed around it.
+const LIBRARIES: &[&str] = &[
+    "OPENSSL",
+    "ZSTD",
+    "ROCKSDB",
+    "SNAPPY",
+    "LZ4",
+    "BZIP2",
+    "LIBZ",
+    "Z",
+    "SQLITE3",
+    "LIBSQLITE3",
+    "PROTOBUF",
+    "JEMALLOC",
+    "CURL",
+    "LIBCURL",
+    "LIBSSH2",
+    "LIBGIT2",
+    "GMP",
+    "SODIUM",
+    "LIBSODIUM",
+    "PQ",
+    "MYSQLCLIENT",
+    "LIBUSB",
+    "HIDAPI",
+    "LZMA",
+    "LIBLZMA",
+    "FREETYPE",
+    "FONTCONFIG",
+    "EXPAT",
+    "PCRE2",
+    "ONIG",
+    "LIBNGHTTP2",
+    "LIBUV",
 ];
 
 /// How `-sys` crates are told where, and how, to link a library:
@@ -141,16 +175,27 @@ pub(super) fn is_public(name: &str) -> bool {
         .strip_prefix("HOST_")
         .or_else(|| name.strip_prefix("TARGET_"))
         .unwrap_or(name);
-    PUBLIC.contains(&name)
-        || name.starts_with("WASM_BUILD_")
-        || PER_TARGET.iter().any(|tool| {
-            bare == *tool
-                || name
-                    .strip_prefix(tool)
-                    .and_then(|rest| rest.strip_prefix('_'))
-                    .is_some_and(is_target)
+    let per_target = PER_TARGET.iter().any(|tool| {
+        bare == *tool
+            || name
+                .strip_prefix(tool)
+                .and_then(|rest| rest.strip_prefix('_'))
+                .is_some_and(is_target)
+    });
+    let library = |rest: &str| {
+        SUFFIXES.iter().any(|suffix| {
+            let lib = rest.strip_suffix(suffix).unwrap_or_default();
+            let lib = lib.strip_suffix("_SYS").unwrap_or(lib);
+            LIBRARIES.contains(&lib)
         })
-        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    };
+    let untargeted = |rest: &str| library(rest) || PUBLIC.contains(&rest);
+    per_target || name.starts_with("WASM_BUILD_") || untargeted(name) || {
+        // After an upper-case target, of however many parts.
+        let splits = name.match_indices('_').map(|(at, _)| at);
+        let mut splits = splits.filter(|at| is_target(&name[..*at].to_ascii_lowercase()));
+        splits.any(|at| untargeted(&name[at + 1..]))
+    }
 }
 
 /// Whether `text` reads as a target triple, with `-` or `_`:
@@ -191,12 +236,14 @@ fn is_target(text: &str) -> bool {
 }
 
 /// Seals values with this machine's key, into bargo's project.
-pub(super) struct Sealed {
+pub(super) struct Sealer {
     key: Vec<u8>,
     dir: PathBuf,
+    /// Sealed by this build: what [`Sealer::prune`] keeps.
+    used: BTreeSet<String>,
 }
 
-impl Sealed {
+impl Sealer {
     /// With the key in the cargo home, made on first use, and values kept
     /// in `project`.
     pub(super) fn new(gctx: &GlobalContext, project: &Path) -> CargoResult<Self> {
@@ -205,13 +252,14 @@ impl Sealed {
         Ok(Self {
             key,
             dir: project.join(DIR),
+            used: BTreeSet::new(),
         })
     }
 
     /// What keys `value` of `name`, and the name of the file the action reads
     /// it from: an HMAC, so nothing of the value can be read from it. The file
     /// is written if it is not there yet, readable by its owner alone.
-    pub(super) fn seal(&self, name: &str, value: &str) -> CargoResult<String> {
+    pub(super) fn seal(&mut self, name: &str, value: &str) -> CargoResult<String> {
         let sealed = hex::encode(hmac(&self.key, &[name.as_bytes(), b"\0", value.as_bytes()]));
         let path = self.dir.join(&sealed);
         if !path.exists() {
@@ -227,8 +275,40 @@ impl Sealed {
             tmp.persist(&path)
                 .with_context(|| format!("failed to write `{}`", path.display()))?;
         }
+        self.used.insert(sealed.clone());
         Ok(sealed)
     }
+}
+
+impl Sealer {
+    /// Removes every value this build did not seal: a rotated token's old
+    /// value is not kept at rest once nothing is keyed by it.
+    pub(super) fn prune(&self) -> CargoResult<()> {
+        prune(&self.dir, &self.used)
+    }
+}
+
+/// Removes the values in `project` that no build is keyed by now, when this
+/// one sealed none.
+pub(super) fn prune_all(project: &Path) -> CargoResult<()> {
+    prune(&project.join(DIR), &BTreeSet::new())
+}
+
+fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries.with_context(|| format!("failed to read `{}`", dir.display()))?,
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read `{}`", dir.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // A dot is another bargo's value on its way in.
+        if !name.starts_with('.') && !used.contains(name.as_ref()) {
+            paths::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// 32 random bytes as hex, made once at `path`, readable by its owner alone
@@ -250,7 +330,7 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         }
     };
     let seed = seed.trim().to_owned();
-    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex32(&seed) {
         anyhow::bail!(
             "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
              help: remove it, and bargo will make a new one",
@@ -258,6 +338,11 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         );
     }
     Ok(seed)
+}
+
+/// 32 bytes as bargo writes them: 64 hex digits.
+fn is_hex32(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// HMAC-SHA256 (RFC 2104) of `parts`, one after another, under `key`.
@@ -281,8 +366,10 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// The value sealed as `sealed`, read by the action from bargo's `project`.
 pub(super) fn unseal(project: &Path, name: &str, sealed: &str) -> CargoResult<String> {
-    let valid = sealed.len() == 64 && sealed.bytes().all(|b| b.is_ascii_hexdigit());
-    anyhow::ensure!(valid, "`{sealed}` is not a sealed value of `{name}`");
+    anyhow::ensure!(
+        is_hex32(sealed),
+        "`{sealed}` is not a sealed value of `{name}`"
+    );
     let path = project.join(DIR).join(sealed);
     match std::fs::read_to_string(&path) {
         Ok(value) => Ok(value),
@@ -339,6 +426,11 @@ mod tests {
             "ZSTD_SYS_STATIC",
             "WASM_BUILD_RUSTFLAGS",
             "SKIP_WASM_BUILD",
+            "OPENSSL_NO_VENDOR",
+            "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_DIR",
+            "OPENSSL_LIBS",
+            "RUSTC_LINKER",
+            "LIBSQLITE3_SYS_STATIC",
         ];
         for name in public {
             assert!(is_public(name), "{name}");
@@ -360,16 +452,21 @@ mod tests {
             "SENTRY_DSN_STATIC",
             "CFLAGS_my_db_pass",
             "CC_foo_bar_baz",
+            "MYAPP_STATIC",
+            "BARGO_TEST_NO_VENDOR",
+            "BUILD_LIB_DIR",
+            "MY_OPENSSL_DIR",
         ];
         for name in secret {
             assert!(!is_public(name), "{name}");
         }
     }
 
-    fn sealer(dir: &Path) -> Sealed {
-        Sealed {
+    fn sealer(dir: &Path) -> Sealer {
+        Sealer {
             key: vec![7; 32],
             dir: dir.join(DIR),
+            used: BTreeSet::new(),
         }
     }
 
@@ -392,7 +489,7 @@ mod tests {
     #[test]
     fn a_sealed_value_comes_back_whatever_it_holds() {
         let project = tempfile::tempdir().unwrap();
-        let sealed = sealer(project.path());
+        let mut sealed = sealer(project.path());
         for value in ["", "a\nb", "k=v", "sentinel"] {
             let hex = sealed.seal("X", value).unwrap();
             assert_eq!(sealed.seal("X", value).unwrap(), hex, "the same each time");
@@ -418,7 +515,7 @@ mod tests {
     #[test]
     fn a_value_left_half_sealed_does_not_stop_the_next() {
         let project = tempfile::tempdir().unwrap();
-        let sealed = sealer(project.path());
+        let mut sealed = sealer(project.path());
         let mac = hmac(&sealed.key, &[b"X", b"\0", b"v"]);
         std::fs::create_dir_all(&sealed.dir).unwrap();
         let stale = format!(".{}.{}", hex::encode(mac), std::process::id());
@@ -448,7 +545,7 @@ mod tests {
     fn a_value_that_cannot_be_read_is_not_called_gone() {
         use std::os::unix::fs::PermissionsExt as _;
         let project = tempfile::tempdir().unwrap();
-        let sealed = sealer(project.path());
+        let mut sealed = sealer(project.path());
         let hex = sealed.seal("X", "v").unwrap();
         let path = project.path().join(DIR).join(&hex);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -460,5 +557,19 @@ mod tests {
             !err.contains("gone") && err.contains("failed to read"),
             "{err}"
         );
+    }
+
+    /// A rotated token's old value is not kept once no build uses it.
+    #[test]
+    fn only_the_values_this_build_sealed_are_kept() {
+        let project = tempfile::tempdir().unwrap();
+        let mut old = sealer(project.path());
+        let gone = old.seal("X", "old").unwrap();
+        let mut sealed = sealer(project.path());
+        let kept = sealed.seal("X", "new").unwrap();
+        sealed.prune().unwrap();
+        let dir = project.path().join(DIR);
+        assert!(dir.join(&kept).exists());
+        assert!(!dir.join(&gone).exists());
     }
 }

@@ -976,6 +976,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    // The values bargo seals were read above, for this action alone: the
+    // program reads none of them, its own or another's.
+    if let Some(profile) = profile.as_mut() {
+        let sealed = super::secret_env::dir(Path::new(project));
+        let real = sealed.canonicalize().ok();
+        for dir in real.iter().chain([&sealed]).filter_map(|dir| dir.to_str()) {
+            profile.push_str(&seal::unreadable(dir));
+        }
+    }
     #[cfg(windows)]
     let program = match confined {
         true => program,

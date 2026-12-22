@@ -21,6 +21,7 @@ a hostile repository.
 | It can...                              | macOS | Linux  | Windows | WSL2   |
 | -------------------------------------- | ----- | ------ | ------- | ------ |
 | read your files (`~/.ssh`, tokens)     | yes   | yes    | yes     | yes    |
+| read variables other scripts named [4] | no    | yes    | yes     | yes    |
 | make TCP connections                   | no    | no [1] | yes     | no [1] |
 | send UDP, use Unix sockets             | no    | yes    | yes     | yes    |
 | write outside the build                | no    | no [2] | no [3]  | no [2] |
@@ -33,6 +34,9 @@ a hostile repository.
 `systemd --user` or Docker, which also start programs for it.
 [3] Except a file both labelled Low integrity and granting Everyone or
 your logon session, which few are.
+[4] A variable a script names that is not build configuration (a token,
+say) is kept, for that script, in `target/bargo/sealed-env`: owner-only
+on Unix, the target directory's permissions on Windows.
 
 The last row: a repository's `.cargo/config.toml` can name a program, such
 as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
