@@ -44,19 +44,8 @@ pub(super) fn dir(project: &Path) -> PathBuf {
 /// A name holding any of these, in any case, is never public, whatever else
 /// it matches: `OPENSSL_KEY_DIR` is still somebody's key.
 const SECRET_WORDS: &[&str] = &[
-    "KEY",
-    "TOKEN",
-    "SECRET",
-    "PASS",
-    "PWD",
-    "DSN",
-    "URL",
-    "CRED",
-    "AUTH",
-    "COOKIE",
-    "SESSION",
-    "PRIVATE",
-    "BEARER",
+    "KEY", "TOKEN", "SECRET", "PASS", "PWD", "DSN", "URL", "CRED", "AUTH", "COOKIE", "SESSION",
+    "PRIVATE", "BEARER",
 ];
 
 /// Variables build-tool crates read to decide how native code is built: cc,
