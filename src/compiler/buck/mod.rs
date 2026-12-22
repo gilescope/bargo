@@ -562,8 +562,9 @@ fn build(
         };
 
         // Set, and not given to the script this round, as every one
-        // `given_unnamed` is.
-        let withheld = |var: &str| gctx.get_env(var).is_ok() && !secret_env::given_unnamed(var);
+        // `given_unnamed` is, and every one each action is given.
+        let given = |var: &str| secret_env::given_unnamed(var) || FORWARDED_ENV.contains(&var);
+        let withheld = |var: &str| gctx.get_env(var).is_ok() && !given(var);
         // What every script printed, as cargo parses it.
         let mut scripts = Vec::new();
         let mut again = false;
@@ -1248,12 +1249,13 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
 /// cargo. Keyed by all, its result is the same in every checkout on a
 /// machine, and on every machine built from one image. The cost: changing
 /// one, `PKG_CONFIG_PATH` say, runs every script again.
-fn script_env(gctx: &GlobalContext, lock: &Learned, id: PackageId) -> BTreeSet<String> {
-    let public = gctx
-        .env()
-        .map(|(k, _)| k)
-        .filter(|k| secret_env::given_unnamed(k));
-    public.chain(lock.env(id)).map(str::to_owned).collect()
+fn script_env(public: &BTreeSet<&str>, lock: &Learned, id: PackageId) -> BTreeSet<String> {
+    public
+        .iter()
+        .copied()
+        .chain(lock.env(id))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The units that run a script given a sealed value, and every unit built,
@@ -1509,6 +1511,12 @@ fn export(
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
     }
 
+    // What every script is given: found once, not once a script.
+    let given_unnamed: BTreeSet<&str> = gctx
+        .env()
+        .map(|(k, _)| k)
+        .filter(|k| secret_env::given_unnamed(k))
+        .collect();
     let seals = |unit: &Unit| {
         let names = lock
             .env(unit.pkg.package_id())
@@ -1615,7 +1623,7 @@ fn export(
         // keyed by its HMAC, and read by the action from a private file.
         let mut sealed_env = BTreeMap::new();
         let names = if script {
-            script_env(gctx, lock, unit.pkg.package_id())
+            script_env(&given_unnamed, lock, unit.pkg.package_id())
         } else {
             BTreeSet::new()
         };

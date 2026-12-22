@@ -797,6 +797,55 @@ fn a_per_commit_variable_reruns_only_a_script_that_names_it() {
         .run();
 }
 
+/// A script that names `SOURCE_DATE_EPOCH` is given it, and run again
+/// when it changes.
+#[cargo_test]
+fn a_script_that_names_a_per_commit_variable_gets_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("dated", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=SOURCE_DATE_EPOCH");
+                    let epoch = std::env::var("SOURCE_DATE_EPOCH").unwrap_or_default();
+                    println!("cargo::rustc-env=EPOCH={epoch}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("EPOCH")); }"#,
+        )
+        .build();
+    for epoch in ["1", "2"] {
+        buck(&p, "build").env("SOURCE_DATE_EPOCH", epoch).run();
+        p.process(p.bin("dated"))
+            .with_stdout_data(format!("{epoch}\n"))
+            .run();
+    }
+}
+
+/// A script that names a variable every action is given, such as `LANG`,
+/// had it the first time: it is not run again for it.
+#[cargo_test]
+fn a_script_is_not_run_again_for_a_variable_it_had() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("lang", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rerun-if-env-changed=LANG"); }"#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let out = buck(&p, "build").env("LANG", "C").run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let rounds = stderr.matches("Commands:").count();
+    assert_eq!(rounds, 1, "{stderr}");
+}
+
 /// Files under `dir` holding `needle`, links not followed.
 fn files_holding(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();

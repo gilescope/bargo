@@ -518,6 +518,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_per_commit_variable_is_public_but_given_only_when_named() {
+        assert!(is_public("SOURCE_DATE_EPOCH"));
+        assert!(!given_unnamed("SOURCE_DATE_EPOCH"));
+        assert!(given_unnamed("CC"));
+    }
+
     fn sealer(dir: &Path) -> Sealer {
         Sealer {
             key: vec![7; 32],
