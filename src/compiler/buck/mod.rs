@@ -1258,7 +1258,8 @@ fn script_env(gctx: &GlobalContext, lock: &Learned, id: PackageId) -> BTreeSet<S
 
 /// The units that run a script given a sealed value, and every unit built,
 /// directly or through others, from what one printed or wrote: each could
-/// hold the value, so none is run elsewhere or uploaded.
+/// hold the value, so none is run elsewhere or uploaded. (Documentation
+/// chained after one of them is added by the caller.)
 fn private_units<'a>(
     runner: &BuildRunner<'_, '_>,
     units: impl Iterator<Item = &'a Unit>,
@@ -1515,7 +1516,17 @@ fn export(
         let mut names = names.filter(|k| gctx.get_env(k).is_ok());
         names.any(|k| !secret_env::is_public(k) && !base_env.contains_key(k))
     };
-    let private = private_units(runner, units.values().copied(), seals);
+    let mut private = private_units(runner, units.values().copied(), seals);
+    // A page of documentation starts from a copy of the one before it.
+    for chain in docs.order.values() {
+        let mut after = false;
+        for unit in chain.iter().map(|name| units[*name]) {
+            after |= private.contains(unit);
+            if after {
+                private.insert(unit.clone());
+            }
+        }
+    }
 
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
@@ -1874,7 +1885,7 @@ fn export(
         }
         exported.push(full);
     }
-    exported.extend(docs.merge_units(runner, units, &base_env)?);
+    exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
     match &sealer {
         Some(sealer) => sealer.prune()?,
         None => secret_env::prune_all(&project)?,

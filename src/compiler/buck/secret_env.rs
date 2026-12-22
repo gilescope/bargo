@@ -22,6 +22,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use cargo_util::Sha256;
@@ -88,6 +89,10 @@ const PUBLIC: &[&str] = &[
     "OPENSSL_LIBS",
     "SOURCE_DATE_EPOCH",
     "DOCS_RS",
+    // proc-macro2, anyhow and thiserror name it: secret, it would keep
+    // nearly every crate from the cache.
+    "RUSTC_BOOTSTRAP",
+    "VERGEN_IDEMPOTENT",
     "SKIP_WASM_BUILD",
     "FORCE_WASM_BUILD",
     "WASM_TARGET_DIRECTORY",
@@ -132,8 +137,6 @@ const LIBRARIES: &[&str] = &[
     "LIBSQLITE3",
     "PROTOBUF",
     "JEMALLOC",
-    "CURL",
-    "LIBCURL",
     "LIBSSH2",
     "LIBGIT2",
     "GMP",
@@ -192,7 +195,10 @@ pub(super) fn is_public(name: &str) -> bool {
         })
     };
     let untargeted = |rest: &str| library(rest) || PUBLIC.contains(&rest);
-    per_target || name.starts_with("WASM_BUILD_") || untargeted(name) || {
+    let prefixed = ["WASM_BUILD_", "SYSTEM_DEPS_"]
+        .iter()
+        .any(|p| name.starts_with(p));
+    per_target || prefixed || untargeted(name) || {
         // After an upper-case target, of however many parts.
         let splits = name.match_indices('_').map(|(at, _)| at);
         let mut splits = splits.filter(|at| is_target(&name[..*at].to_ascii_lowercase()));
@@ -233,7 +239,17 @@ fn is_target(text: &str) -> bool {
         "m68k",
         "xtensa",
     ];
-    if !ARCHES.iter().any(|arch| text.starts_with(arch)) {
+    // The architecture, then a version or byte order (`armv7`, `mipsel`),
+    // so not a word that starts like one (`army`).
+    let first = text.split(['-', '_']).next().unwrap_or_default();
+    let arch = |arch: &&str| {
+        first.strip_prefix(*arch).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.bytes().any(|b| b.is_ascii_digit())
+                || ["el", "eb"].contains(&rest)
+        })
+    };
+    if !ARCHES.iter().any(arch) {
         return false;
     }
     let parts = text.split(['-', '_']).filter(|p| !p.is_empty()).count();
@@ -270,7 +286,12 @@ impl Sealer {
     pub(super) fn seal(&mut self, name: &str, value: &str) -> CargoResult<String> {
         let sealed = hex::encode(hmac(&self.key, &[name.as_bytes(), b"\0", value.as_bytes()]));
         let path = self.dir.join(&sealed);
-        if !path.exists() {
+        // In use again: not old enough for another bargo to prune.
+        let touched = std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        if touched.is_err() {
             make_private_dir(&self.dir)?;
             // Under a name no other process has, owner-only (on Unix), and
             // removed if anything fails before it is in place.
@@ -289,15 +310,20 @@ impl Sealer {
 }
 
 impl Sealer {
-    /// Removes every value this build did not seal: a rotated token's old
-    /// value is not kept at rest once nothing is keyed by it.
+    /// Removes every value no build has sealed for [`KEEP`]: a rotated
+    /// token's old value is not kept at rest for longer.
     pub(super) fn prune(&self) -> CargoResult<()> {
         prune(&self.dir, &self.used)
     }
 }
 
-/// Removes the values in `project` that no build is keyed by now, when this
-/// one sealed none.
+/// How long a value no build has sealed is kept: longer than any build
+/// runs, so a value another bargo sealed is still there when its action
+/// reads it.
+const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes the values in `project` no build has sealed for [`KEEP`], when
+/// this one sealed none.
 pub(super) fn prune_all(project: &Path) -> CargoResult<()> {
     prune(&project.join(DIR), &BTreeSet::new())
 }
@@ -310,10 +336,16 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
     for entry in entries {
         let entry = entry.with_context(|| format!("failed to read `{}`", dir.display()))?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // A dot is another bargo's value on its way in.
-        if !name.starts_with('.') && !used.contains(name.as_ref()) {
-            paths::remove_file(entry.path())?;
+        if used.contains(name.to_string_lossy().as_ref()) {
+            continue;
+        }
+        // Another bargo's, sealed since this one started, or on its way in
+        // (a dot): left until it is old, as is one a bargo was killed writing.
+        let path = entry.path();
+        let modified = entry.metadata().and_then(|m| m.modified());
+        let modified = modified.with_context(|| format!("failed to read `{}`", path.display()))?;
+        if modified.elapsed().is_ok_and(|age| age > KEEP) {
+            paths::remove_file(&path)?;
         }
     }
     Ok(())
@@ -323,19 +355,9 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
 /// (on Unix). Written whole beside it and linked into place, so a bargo
 /// racing this one reads the key it made, never a file half written.
 pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
-    let dir = path.parent().context("a secret's path has a directory")?;
-    let fresh = hex::encode(rand::random::<[u8; 32]>());
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| format!("failed to make a file in `{}`", dir.display()))?;
-    std::io::Write::write_all(&mut tmp, fresh.as_bytes())
-        .and_then(|()| tmp.as_file().sync_all())
-        .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
-    let seed = match tmp.persist_noclobber(path) {
-        Ok(_) => fresh,
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => paths::read(path)?,
-        Err(e) => {
-            return Err(e.error).with_context(|| format!("failed to make `{}`", path.display()));
-        }
+    let seed = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => make_secret(path)?,
+        seed => seed.with_context(|| format!("failed to read `{}`", path.display()))?,
     };
     let seed = seed.trim().to_owned();
     if !is_hex32(&seed) {
@@ -346,6 +368,22 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         );
     }
     Ok(seed)
+}
+
+/// A new secret at `path`, or the one a racer put there first.
+fn make_secret(path: &Path) -> CargoResult<String> {
+    let dir = path.parent().context("a secret's path has a directory")?;
+    let fresh = hex::encode(rand::random::<[u8; 32]>());
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("failed to make a file in `{}`", dir.display()))?;
+    std::io::Write::write_all(&mut tmp, fresh.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(fresh),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => paths::read(path),
+        Err(e) => Err(e.error).with_context(|| format!("failed to make `{}`", path.display())),
+    }
 }
 
 /// 32 bytes as bargo writes them: 64 hex digits.
@@ -439,6 +477,12 @@ mod tests {
             "OPENSSL_LIBS",
             "RUSTC_LINKER",
             "LIBSQLITE3_SYS_STATIC",
+            "RUSTC_BOOTSTRAP",
+            "VERGEN_IDEMPOTENT",
+            "SYSTEM_DEPS_GLIB_NO_PKG_CONFIG",
+            "CC_armv7-unknown-linux-gnueabihf",
+            "CC_mipsel_unknown_linux_gnu",
+            "CC_s390x-unknown-linux-gnu",
         ];
         for name in public {
             assert!(is_public(name), "{name}");
@@ -464,6 +508,10 @@ mod tests {
             "BARGO_TEST_NO_VENDOR",
             "BUILD_LIB_DIR",
             "MY_OPENSSL_DIR",
+            "CC_army_of_me",
+            "ARMY_OF_ME_OPENSSL_DIR",
+            "CC_avrage_joe_here",
+            "SYSTEM_DEPS_API_TOKEN",
         ];
         for name in secret {
             assert!(!is_public(name), "{name}");
@@ -520,16 +568,59 @@ mod tests {
 
     /// A process killed mid-write leaves its file behind, and a later one
     /// may have its pid, as in a container.
+    /// Older than [`KEEP`].
+    fn age(path: &Path) {
+        let then = std::time::SystemTime::now() - KEEP - Duration::from_secs(60);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(then)).unwrap();
+    }
+
     #[test]
-    fn a_value_left_half_sealed_does_not_stop_the_next() {
+    fn a_value_another_build_is_using_is_kept() {
         let project = tempfile::tempdir().unwrap();
-        let mut sealed = sealer(project.path());
-        let mac = hmac(&sealed.key, &[b"X", b"\0", b"v"]);
-        std::fs::create_dir_all(&sealed.dir).unwrap();
-        let stale = format!(".{}.{}", hex::encode(mac), std::process::id());
-        std::fs::write(sealed.dir.join(stale), "half").unwrap();
-        let hex = sealed.seal("X", "v").unwrap();
-        assert_eq!(unseal(project.path(), "X", &hex).unwrap(), "v");
+        let theirs = sealer(project.path()).seal("X", "theirs").unwrap();
+        let mut ours = sealer(project.path());
+        ours.seal("X", "ours").unwrap();
+        ours.prune().unwrap();
+        assert_eq!(unseal(project.path(), "X", &theirs).unwrap(), "theirs");
+    }
+
+    #[test]
+    fn what_no_build_has_used_for_a_while_is_removed() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(DIR);
+        let old = sealer(project.path()).seal("X", "old").unwrap();
+        age(&dir.join(&old));
+        // Left by a bargo killed while sealing.
+        std::fs::write(dir.join(".tmpstale"), "old").unwrap();
+        age(&dir.join(".tmpstale"));
+        std::fs::write(dir.join(".tmpfresh"), "new").unwrap();
+        prune_all(project.path()).unwrap();
+        assert!(!dir.join(&old).exists());
+        assert!(!dir.join(".tmpstale").exists());
+        assert!(dir.join(".tmpfresh").exists());
+    }
+
+    #[test]
+    fn sealing_a_value_again_keeps_it() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(DIR);
+        let hex = sealer(project.path()).seal("X", "v").unwrap();
+        age(&dir.join(&hex));
+        sealer(project.path()).seal("X", "v").unwrap();
+        prune_all(project.path()).unwrap();
+        assert!(dir.join(&hex).exists());
+    }
+
+    #[test]
+    fn a_secret_that_exists_is_only_read() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("seed");
+        let first = secret_at(&path).unwrap();
+        let before = std::fs::metadata(home.path()).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(secret_at(&path).unwrap(), first);
+        let after = std::fs::metadata(home.path()).unwrap().modified().unwrap();
+        assert_eq!(before, after, "a file was made and removed beside it");
     }
 
     #[test]
@@ -573,6 +664,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut old = sealer(project.path());
         let gone = old.seal("X", "old").unwrap();
+        age(&project.path().join(DIR).join(&gone));
         let mut sealed = sealer(project.path());
         let kept = sealed.seal("X", "new").unwrap();
         sealed.prune().unwrap();
