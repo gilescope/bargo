@@ -200,6 +200,12 @@ pub(super) fn is_public(name: &str) -> bool {
     }
 }
 
+/// Whether `name` is given to every script, named or not: public, and not
+/// one that changes with every commit, which would run every script again.
+pub(super) fn given_unnamed(name: &str) -> bool {
+    is_public(name) && name != "SOURCE_DATE_EPOCH"
+}
+
 /// Whether `text` reads as a target triple, with `-` or `_`:
 /// `aarch64-unknown-linux-gnu`, `x86_64_pc_windows_msvc`.
 fn is_target(text: &str) -> bool {

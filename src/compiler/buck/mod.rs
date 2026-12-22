@@ -561,8 +561,9 @@ fn build(
             output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
         };
 
-        // Set, and not given to the script this round: every public one was.
-        let withheld = |var: &str| gctx.get_env(var).is_ok() && !secret_env::is_public(var);
+        // Set, and not given to the script this round, as every one
+        // `given_unnamed` is.
+        let withheld = |var: &str| gctx.get_env(var).is_ok() && !secret_env::given_unnamed(var);
         // What every script printed, as cargo parses it.
         let mut scripts = Vec::new();
         let mut again = false;
@@ -1241,16 +1242,17 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
 }
 
 /// The variables `id`'s build script is given, and keyed by: every one set
-/// that says how native code is built, whether or not it names it, and any
-/// other it names. A script may read one before it names it, or never name
-/// it (cc before 1.0.74): given all, it runs once, as under cargo. Keyed by
-/// all, its result is the same in every checkout on a machine, and on every
-/// machine built from one image.
+/// that says how native code is built (`given_unnamed`), whether or not it
+/// names it, and any other it names. A script may read one before it names
+/// it, or never name it (cc before 1.0.74): given all, it runs once, as under
+/// cargo. Keyed by all, its result is the same in every checkout on a
+/// machine, and on every machine built from one image. The cost: changing
+/// one, `PKG_CONFIG_PATH` say, runs every script again.
 fn script_env(gctx: &GlobalContext, lock: &Learned, id: PackageId) -> BTreeSet<String> {
     let public = gctx
         .env()
         .map(|(k, _)| k)
-        .filter(|k| secret_env::is_public(k));
+        .filter(|k| secret_env::given_unnamed(k));
     public.chain(lock.env(id)).map(str::to_owned).collect()
 }
 

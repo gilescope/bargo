@@ -773,6 +773,30 @@ fn a_script_gets_the_build_configuration_it_has_not_named_yet() {
     p.process(p.bin("needs")).with_stdout_data("1\n").run();
 }
 
+/// A variable that changes with every commit, as `SOURCE_DATE_EPOCH` does
+/// in a reproducible build, is given only to a script that names it: it
+/// does not run every script again on every commit.
+#[cargo_test]
+fn a_per_commit_variable_reruns_only_a_script_that_names_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("dated", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "// {}\nfn main() {{ println!(\"cargo::rerun-if-changed=build.rs\"); }}\n",
+                nonce()
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("SOURCE_DATE_EPOCH", "1").run();
+    buck(&p, "build")
+        .env("SOURCE_DATE_EPOCH", "2")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
+}
+
 /// Files under `dir` holding `needle`, links not followed.
 fn files_holding(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
