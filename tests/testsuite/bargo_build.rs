@@ -730,6 +730,49 @@ fn a_script_that_fails_without_a_variable_it_reads_gets_it() {
     p.process(p.bin("needs")).with_stdout_data("yes\n").run();
 }
 
+/// A script is given every variable that says how native code is built,
+/// before it has said which it reads: it runs once, as under cargo, not
+/// first without what it needs and then again.
+#[cargo_test]
+fn a_script_gets_the_build_configuration_it_has_not_named_yet() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "needs"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                    // {}
+                    fn main() {{
+                        println!("cargo::rerun-if-env-changed=BARGO_TEST_NO_VENDOR");
+                        let value = std::env::var("BARGO_TEST_NO_VENDOR").expect("BARGO_TEST_NO_VENDOR");
+                        println!("cargo::rustc-env=NEEDED={{value}}");
+                    }}
+                "#,
+                nonce()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("NEEDED")); }"#,
+        )
+        .build();
+    buck(&p, "build")
+        .env("BARGO_TEST_NO_VENDOR", "1")
+        .with_stderr_does_not_contain("[..]BARGO_TEST_NO_VENDOR[..]")
+        .with_stderr_contains("[..]Commands: 3 (cached: 0, [..], local: 3)[..]")
+        .run();
+    p.process(p.bin("needs")).with_stdout_data("1\n").run();
+}
+
 /// Files under `dir` holding `needle`, links not followed.
 fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();

@@ -561,6 +561,8 @@ fn build(
             output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
         };
 
+        // Set, and not given to the script this round: every public one was.
+        let withheld = |var: &str| gctx.get_env(var).is_ok() && !secret_env::is_public(var);
         // What every script printed, as cargo parses it.
         let mut scripts = Vec::new();
         let mut again = false;
@@ -584,7 +586,7 @@ fn build(
                 if let Some(parsed) = parsed {
                     let learned =
                         lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
-                    if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+                    if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                         again = true;
                     }
                 }
@@ -601,7 +603,7 @@ fn build(
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
             let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
-            if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+            if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
             scripts.push((name, unit, project.join(out), parsed));
@@ -1238,6 +1240,20 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
     found
 }
 
+/// The variables `id`'s build script is given, and keyed by: every one set
+/// that says how native code is built, whether or not it names it, and any
+/// other it names. A script may read one before it names it, or never name
+/// it (cc before 1.0.74): given all, it runs once, as under cargo. Keyed by
+/// all, its result is the same in every checkout on a machine, and on every
+/// machine built from one image.
+fn script_env(gctx: &GlobalContext, lock: &Learned, id: PackageId) -> BTreeSet<String> {
+    let public = gctx
+        .env()
+        .map(|(k, _)| k)
+        .filter(|k| secret_env::is_public(k));
+    public.chain(lock.env(id)).map(str::to_owned).collect()
+}
+
 /// Every unit to build, under a name that is the same in every checkout.
 fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<String, &'a Unit>> {
     let mut units = BTreeMap::new();
@@ -1541,7 +1557,13 @@ fn export(
         // A value is in the command only if it is no secret: any other is
         // keyed by its HMAC, and read by the action from a private file.
         let mut sealed_env = BTreeMap::new();
-        for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
+        let names = if script {
+            script_env(gctx, lock, unit.pkg.package_id())
+        } else {
+            BTreeSet::new()
+        };
+        for key in &names {
+            let key = key.as_str();
             if let Ok(value) = gctx.get_env(key) {
                 if secret_env::is_public(key) {
                     env.insert(key.to_owned(), json!([value]));
