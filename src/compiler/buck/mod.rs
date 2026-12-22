@@ -972,6 +972,10 @@ fn run_buck2(
             let fields = line.split_once(seal::UNLISTED).map(|(_, rest)| rest);
             let fields = fields.and_then(|rest| rest.strip_prefix('\t'));
             if let Some((unit, path)) = fields.and_then(|rest| rest.split_once('\t')) {
+                let (mark, path) = match seal::checked(path) {
+                    Some(path) => (seal::CHECKED.to_string(), path),
+                    None => (String::new(), path),
+                };
                 // In the workspace: recorded relative to its root.
                 let inside = path.strip_prefix(action::ROOT);
                 // Recorded with `/` on every system.
@@ -983,7 +987,10 @@ fn run_buck2(
                 let path = inside
                     .or_else(|| upward(ws, path))
                     .unwrap_or(path.to_owned());
-                denied.entry(unit.to_owned()).or_default().insert(path);
+                denied
+                    .entry(unit.to_owned())
+                    .or_default()
+                    .insert(format!("{mark}{path}"));
             }
         }
         if !denied.is_empty() {
@@ -1112,6 +1119,25 @@ fn identity(path: &Path) -> CargoResult<String> {
     }
     hash.update_path(path)?;
     Ok(hash.finish_hex())
+}
+
+/// What kind of thing is at `path`, for a build script that only checked
+/// it: whether it is there, a directory or a file, and if a file whether it
+/// may be run. Never what it holds: `stat` does not read that.
+fn kind(path: &Path) -> String {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return "absent".to_owned();
+    };
+    #[cfg(unix)]
+    let runnable = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    let runnable = false;
+    match (metadata.is_dir(), runnable) {
+        (true, _) => "kind-dir",
+        (false, true) => "kind-runnable",
+        (false, false) => "kind-file",
+    }
+    .to_owned()
 }
 
 /// The commit checked out in the repository at `root`, which is what a
@@ -1679,6 +1705,17 @@ fn export(
             env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
         }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            let (mark, path) = match seal::checked(&path) {
+                Some(bare) => (seal::CHECKED.to_string(), bare.to_owned()),
+                None => (String::new(), path.into_owned()),
+            };
+            let path = path.as_str();
+            // Only checked: keyed by what kind of thing is there, not what
+            // it holds.
+            let value = |at: &Path| match mark.is_empty() {
+                true => identity(at),
+                false => Ok(kind(at)),
+            };
             if let Some(name) = action::tool_name(path) {
                 if !inherit {
                     let at = tool_identity(gctx, &mut tools_found, name)?;
@@ -1705,16 +1742,16 @@ fn export(
             let at = if path == learned::GIT_DIR {
                 git_head(runner.bcx.ws.root())
             } else if let Some(rest) = in_project {
-                identity(&project_dir(runner).join(rest))?
+                value(&project_dir(runner).join(rest))?
             } else {
-                identity(&runner.bcx.ws.root().join(path))?
+                value(&runner.bcx.ws.root().join(path))?
             };
             let path = if Path::new(path).is_absolute() || in_project.is_some() {
                 path.to_owned()
             } else {
                 format!("{}/{path}", action::ROOT)
             };
-            reads.push(format!("{path}={at}"));
+            reads.push(format!("{mark}{path}={at}"));
         }
         // A crate of the workspace: what it reads outside its package.
         let ws_root = runner.bcx.ws.root();

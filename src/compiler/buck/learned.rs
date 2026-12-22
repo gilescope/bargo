@@ -20,6 +20,7 @@
 //! [`RECORD`] only for the very same source: the same script, which reads
 //! them unless told otherwise by the environment it runs in.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -35,6 +36,7 @@ use cargo_util::paths;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::seal;
 use crate::context::GlobalContext;
 use crate::util::errors::CargoResult;
 use crate::workspace::PackageId;
@@ -118,10 +120,15 @@ struct Package {
     /// (`cargo::rerun-if-env-changed`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     env: BTreeSet<String>,
-    /// Paths outside the package that its build script reads, or checks
-    /// for. Relative ones are relative to the workspace root.
+    /// Paths outside the package that its build script reads. Relative ones
+    /// are relative to the workspace root.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     read: BTreeSet<String>,
+    /// Paths it only checks for (`stat`, `access`), as `read`: keyed by
+    /// whether something is there and what kind, not by what it holds. Never
+    /// one in `read`, which keys it by more.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    check: BTreeSet<String>,
     /// The workspace's files outside the package that its crates read
     /// (`include_str!`), relative to the workspace root. Apart from `read`,
     /// so that neither keys the other's units.
@@ -200,6 +207,7 @@ impl Learned {
             if let Some(learned) = learned {
                 package.env = learned.env;
                 package.read = learned.read;
+                package.check = learned.check;
                 package.compile_read = learned.compile_read;
             }
         }
@@ -228,21 +236,46 @@ impl Learned {
     }
 
     /// Paths recorded for `id`'s build script: relative ones are in the
-    /// workspace, absolute ones this machine's.
-    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = &str> {
+    /// workspace, absolute ones this machine's. One only checked starts with
+    /// [`CHECKED`](seal::CHECKED).
+    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = Cow<'_, str>> {
         let found = self.current.packages.iter().find(|p| p.is(id));
-        found
-            .into_iter()
-            .flat_map(|p| p.read.iter().map(String::as_str))
+        found.into_iter().flat_map(|p| {
+            let read = p.read.iter().map(|path| Cow::Borrowed(path.as_str()));
+            let check = p
+                .check
+                .iter()
+                .map(|path| Cow::Owned(format!("{}{path}", seal::CHECKED)));
+            read.chain(check)
+        })
     }
 
-    /// Records `paths` for `id`'s build script and returns the ones that are new.
+    /// Records `paths` for `id`'s build script, those only checked starting
+    /// with [`CHECKED`](seal::CHECKED), and returns the ones that are new.
     pub(super) fn learn_reads(&mut self, id: PackageId, paths: BTreeSet<String>) -> Vec<String> {
-        let read = &mut entry(&mut self.current, &self.sources, id).read;
-        collapse_git(paths)
-            .into_iter()
-            .filter(|p| read.insert(p.clone()))
-            .collect()
+        // A check of the repository is as a read: it stands for the commit.
+        let (mut read, mut check) = (BTreeSet::new(), BTreeSet::new());
+        for path in paths {
+            match seal::checked(&path) {
+                Some(bare) if !in_git(bare) => check.insert(bare.to_owned()),
+                Some(bare) => read.insert(bare.to_owned()),
+                None => read.insert(path),
+            };
+        }
+        let package = entry(&mut self.current, &self.sources, id);
+        let mut new = Vec::new();
+        for path in collapse_git(read) {
+            package.check.remove(&path);
+            if package.read.insert(path.clone()) {
+                new.push(path);
+            }
+        }
+        for path in check {
+            if !package.read.contains(&path) && package.check.insert(path.clone()) {
+                new.push(format!("{}{path}", seal::CHECKED));
+            }
+        }
+        new
     }
 
     /// Files outside the package recorded for `id`'s crates.
@@ -381,20 +414,20 @@ impl Learned {
 /// script read there, what it learned is the commit, and the files git
 /// reads differ between clones of one commit.
 fn collapse_git(reads: BTreeSet<String>) -> BTreeSet<String> {
-    let in_git = |path: &str| {
-        let rest = path.strip_prefix(GIT_DIR);
-        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    let collapse = |path: String| {
+        if in_git(&path) {
+            GIT_DIR.to_owned()
+        } else {
+            path
+        }
     };
-    reads
-        .into_iter()
-        .map(|path| {
-            if in_git(&path) {
-                GIT_DIR.to_owned()
-            } else {
-                path
-            }
-        })
-        .collect()
+    reads.into_iter().map(collapse).collect()
+}
+
+/// Whether `path` is the repository or in it.
+fn in_git(path: &str) -> bool {
+    let rest = path.strip_prefix(GIT_DIR);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether `path` is in the workspace: relative, and never above it.
@@ -486,7 +519,10 @@ impl Package {
     }
 
     fn is_empty(&self) -> bool {
-        self.env.is_empty() && self.read.is_empty() && self.compile_read.is_empty()
+        self.env.is_empty()
+            && self.read.is_empty()
+            && self.check.is_empty()
+            && self.compile_read.is_empty()
     }
 
     /// What of it holds for a package of another source: its variables,
@@ -499,6 +535,7 @@ impl Package {
         Package {
             env: self.env.clone(),
             read: keep(&self.read),
+            check: keep(&self.check),
             compile_read: keep(&self.compile_read),
             ..Package::default()
         }
