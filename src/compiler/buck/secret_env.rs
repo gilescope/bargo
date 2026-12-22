@@ -260,24 +260,34 @@ fn is_target(text: &str) -> bool {
         "m68k",
         "xtensa",
     ];
-    // The architecture, then a version or byte order (`armv7`, `mipsel`),
-    // so not a word that starts like one (`army`). Only these come bare.
-    const BARE: &[&str] = &[
-        "arm", "x86", "s390x", "avr", "hexagon", "csky", "m68k", "xtensa",
+    // What follows the architecture in rustc's targets (`rustc --print
+    // target-list`): a vendor, or an OS where there is none.
+    const VENDORS: &[&str] = &[
+        "unknown", "none", "apple", "pc", "nuttx", "wrs", "linux", "uwp", "oe", "win7", "sony",
+        "kmc", "esp", "nintendo", "mti", "esp32s3", "esp32s2", "esp32", "wali", "vex", "unikraft",
+        "sun", "rtems", "risc0", "openwrt", "nvidia", "lynx", "ibm", "fortanix", "amd",
     ];
-    let first = text.split(['-', '_']).next().unwrap_or_default();
+    let mut parts = text.split(['-', '_']).filter(|p| !p.is_empty());
+    let first = parts.next().unwrap_or_default();
+    // The architecture, then a version or byte order (`armv7`, `mipsel`),
+    // so not a word that starts like one (`army`).
     let arch = |arch: &&str| {
         first.strip_prefix(*arch).is_some_and(|rest| {
-            rest.is_empty() && BARE.contains(arch)
-                || first.bytes().any(|b| b.is_ascii_digit())
+            rest.is_empty()
+                || rest.bytes().any(|b| b.is_ascii_digit())
                 || ["el", "eb"].contains(&rest)
         })
     };
     if !ARCHES.iter().any(arch) {
         return false;
     }
-    let parts = text.split(['-', '_']).filter(|p| !p.is_empty()).count();
-    parts >= 3
+    // `x86_64`, written with an underscore.
+    let mut vendor = parts.next();
+    if first == "x86" && vendor == Some("64") {
+        vendor = parts.next();
+    }
+    vendor.is_some_and(|vendor| VENDORS.contains(&vendor))
+        && parts.next().is_some()
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -319,7 +329,8 @@ impl Sealer {
             .open(&path)
             .and_then(|file| file.set_modified(std::time::SystemTime::now()));
         let missing = match touched {
-            Ok(()) => false,
+            // A bargo pruning alongside may have moved it aside meanwhile.
+            Ok(()) => !path.exists(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => {
                 let failed = || format!("failed to mark `{}` used", path.display());
@@ -385,12 +396,22 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
         if !modified.elapsed().is_ok_and(|age| age > KEEP) {
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("failed to remove `{}`", path.display()));
-            }
-            _ => {}
+        // Moved aside first, then checked again: a bargo that marked it used
+        // meanwhile, and so did not write it, gets it back.
+        let aside = dir.join(format!(".pruning-{}", name.to_string_lossy()));
+        match std::fs::rename(&path, &aside) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            moved => moved.with_context(|| format!("failed to move `{}`", path.display()))?,
         }
+        let modified = std::fs::metadata(&aside).and_then(|m| m.modified());
+        let modified = modified.with_context(|| format!("failed to read `{}`", aside.display()))?;
+        let fresh = !modified.elapsed().is_ok_and(|age| age > KEEP);
+        let put_back = fresh && !path.exists();
+        let kept = match put_back {
+            true => std::fs::rename(&aside, &path),
+            false => std::fs::remove_file(&aside),
+        };
+        kept.with_context(|| format!("failed to prune `{}`", aside.display()))?;
     }
     Ok(())
 }
@@ -530,6 +551,10 @@ mod tests {
             "CC_s390x-unknown-linux-gnu",
             "CC_avr-unknown-gnu-atmega328",
             "CC_xtensa-esp32-espidf",
+            "CC_powerpc-unknown-linux-gnu",
+            "CC_mips_unknown_linux_gnu",
+            "CC_sparc-unknown-linux-gnu",
+            "CC_aarch64-linux-android",
         ];
         for name in public {
             assert!(is_public(name), "{name}");
@@ -564,6 +589,8 @@ mod tests {
             "WASM_BUILD_UPLOAD_TO",
             "CC_wasm_app_server",
             "CC_riscv_db_host",
+            "CC_x86_ci_worker",
+            "X86ISH_TOOL_BOX_OPENSSL_DIR",
         ];
         for name in secret {
             assert!(!is_public(name), "{name}");
@@ -666,6 +693,16 @@ mod tests {
         sealer(project.path()).seal("X", "v").unwrap();
         prune_all(project.path()).unwrap();
         assert!(dir.join(&hex).exists());
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_marked_used_is_an_error() {
+        let project = tempfile::tempdir().unwrap();
+        let mut sealer = sealer(project.path());
+        let hex = hex::encode(hmac(&sealer.key, &[b"X", b"\0", b"v"]));
+        std::fs::create_dir_all(sealer.dir.join(&hex)).unwrap();
+        let err = format!("{:#}", sealer.seal("X", "v").unwrap_err());
+        assert!(err.contains("failed to mark"), "{err}");
     }
 
     #[test]
