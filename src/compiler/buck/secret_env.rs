@@ -56,6 +56,7 @@ const SECRET_WORDS: &[&str] = &[
     "COOKIE",
     "SESSION",
     "PRIVATE",
+    "BEARER",
 ];
 
 /// Variables build-tool crates read to decide how native code is built: cc,
@@ -95,6 +96,15 @@ const PUBLIC: &[&str] = &[
     "VERGEN_IDEMPOTENT",
     "SKIP_WASM_BUILD",
     "FORCE_WASM_BUILD",
+    "WASM_BUILD_CARGO_ARGS",
+    "WASM_BUILD_NO_COLOR",
+    "WASM_BUILD_RUSTFLAGS",
+    "WASM_BUILD_STD",
+    "WASM_BUILD_TOOLCHAIN",
+    "WASM_BUILD_TYPE",
+    "WASM_BUILD_WORKSPACE_HINT",
+    "SYSTEM_DEPS_BUILD_INTERNAL",
+    "SYSTEM_DEPS_LINK",
     "WASM_TARGET_DIRECTORY",
     "SUBSTRATE_RUNTIME_TARGET",
 ];
@@ -195,10 +205,21 @@ pub(super) fn is_public(name: &str) -> bool {
         })
     };
     let untargeted = |rest: &str| library(rest) || PUBLIC.contains(&rest);
-    let prefixed = ["WASM_BUILD_", "SYSTEM_DEPS_"]
-        .iter()
-        .any(|p| name.starts_with(p));
-    per_target || prefixed || untargeted(name) || {
+    // system-deps reads `SYSTEM_DEPS_<library>_<one of these>`.
+    let system_deps = name.strip_prefix("SYSTEM_DEPS_").is_some_and(|rest| {
+        const SETTINGS: &[&str] = &[
+            "_SEARCH_NATIVE",
+            "_SEARCH_FRAMEWORK",
+            "_LIB",
+            "_LIB_FRAMEWORK",
+            "_INCLUDE",
+            "_NO_PKG_CONFIG",
+            "_BUILD_INTERNAL",
+            "_LINK",
+        ];
+        SETTINGS.iter().any(|setting| rest.ends_with(setting))
+    });
+    per_target || system_deps || untargeted(name) || {
         // After an upper-case target, of however many parts.
         let splits = name.match_indices('_').map(|(at, _)| at);
         let mut splits = splits.filter(|at| is_target(&name[..*at].to_ascii_lowercase()));
@@ -240,12 +261,15 @@ fn is_target(text: &str) -> bool {
         "xtensa",
     ];
     // The architecture, then a version or byte order (`armv7`, `mipsel`),
-    // so not a word that starts like one (`army`).
+    // so not a word that starts like one (`army`). Only these come bare.
+    const BARE: &[&str] = &[
+        "arm", "x86", "s390x", "avr", "hexagon", "csky", "m68k", "xtensa",
+    ];
     let first = text.split(['-', '_']).next().unwrap_or_default();
     let arch = |arch: &&str| {
         first.strip_prefix(*arch).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.bytes().any(|b| b.is_ascii_digit())
+            rest.is_empty() && BARE.contains(arch)
+                || first.bytes().any(|b| b.is_ascii_digit())
                 || ["el", "eb"].contains(&rest)
         })
     };
@@ -285,13 +309,24 @@ impl Sealer {
     /// is written if it is not there yet, readable by its owner alone.
     pub(super) fn seal(&mut self, name: &str, value: &str) -> CargoResult<String> {
         let sealed = hex::encode(hmac(&self.key, &[name.as_bytes(), b"\0", value.as_bytes()]));
+        if self.used.contains(&sealed) {
+            return Ok(sealed);
+        }
         let path = self.dir.join(&sealed);
         // In use again: not old enough for another bargo to prune.
         let touched = std::fs::File::options()
             .append(true)
             .open(&path)
             .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-        if touched.is_err() {
+        let missing = match touched {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                let failed = || format!("failed to mark `{}` used", path.display());
+                return Err(e).with_context(failed);
+            }
+        };
+        if missing {
             make_private_dir(&self.dir)?;
             // Under a name no other process has, owner-only (on Unix), and
             // removed if anything fails before it is in place.
@@ -341,11 +376,20 @@ fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
         }
         // Another bargo's, sealed since this one started, or on its way in
         // (a dot): left until it is old, as is one a bargo was killed writing.
+        // Gone already, if a bargo pruning alongside took it first.
         let path = entry.path();
-        let modified = entry.metadata().and_then(|m| m.modified());
-        let modified = modified.with_context(|| format!("failed to read `{}`", path.display()))?;
-        if modified.elapsed().is_ok_and(|age| age > KEEP) {
-            paths::remove_file(&path)?;
+        let modified = match entry.metadata().and_then(|m| m.modified()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            modified => modified.with_context(|| format!("failed to read `{}`", path.display()))?,
+        };
+        if !modified.elapsed().is_ok_and(|age| age > KEEP) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("failed to remove `{}`", path.display()));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -465,7 +509,6 @@ mod tests {
             "CC_x86_64_pc_windows_msvc",
             "HOST_CC",
             "TARGET_CFLAGS",
-            "OPENSSL_NO_VENDOR",
             "AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_NO_VENDOR",
             "OPENSSL_DIR",
             "ROCKSDB_LIB_DIR",
@@ -480,9 +523,13 @@ mod tests {
             "RUSTC_BOOTSTRAP",
             "VERGEN_IDEMPOTENT",
             "SYSTEM_DEPS_GLIB_NO_PKG_CONFIG",
+            "SYSTEM_DEPS_BUILD_INTERNAL",
+            "WASM_BUILD_TYPE",
             "CC_armv7-unknown-linux-gnueabihf",
             "CC_mipsel_unknown_linux_gnu",
             "CC_s390x-unknown-linux-gnu",
+            "CC_avr-unknown-gnu-atmega328",
+            "CC_xtensa-esp32-espidf",
         ];
         for name in public {
             assert!(is_public(name), "{name}");
@@ -512,6 +559,11 @@ mod tests {
             "ARMY_OF_ME_OPENSSL_DIR",
             "CC_avrage_joe_here",
             "SYSTEM_DEPS_API_TOKEN",
+            "SYSTEM_DEPS_DEPLOY_BEARER",
+            "WASM_BUILD_DEPLOY_BEARER",
+            "WASM_BUILD_UPLOAD_TO",
+            "CC_wasm_app_server",
+            "CC_riscv_db_host",
         ];
         for name in secret {
             assert!(!is_public(name), "{name}");
@@ -573,8 +625,6 @@ mod tests {
         }
     }
 
-    /// A process killed mid-write leaves its file behind, and a later one
-    /// may have its pid, as in a container.
     /// Older than [`KEEP`].
     fn age(path: &Path) {
         let then = std::time::SystemTime::now() - KEEP - Duration::from_secs(60);

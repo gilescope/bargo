@@ -1007,6 +1007,34 @@ fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
     assert!(!p.root().join("target/bargo/sealed-env").exists());
 }
 
+/// `HOME` and `PATH` are bargo's to give (out of the key, or as learned
+/// tools): a script that names one has nothing sealed, keeps nothing from
+/// the cache, and is not run again by the next build.
+#[cargo_test]
+fn naming_home_or_path_keeps_nothing_private() {
+    require_buck!();
+    for name in ["HOME", "PATH"] {
+        let p = project()
+            .file("Cargo.toml", &basic_manifest("named", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(r#"fn main() {{ println!("cargo::rerun-if-env-changed={name}"); }}"#),
+            )
+            .file("src/main.rs", "fn main() {}")
+            .build();
+        buck(&p, "build").run();
+        buck(&p, "build")
+            .with_stderr_contains("[..]Commands: [..]local: 0)[..]")
+            .run();
+        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+        for unit in units["units"].as_array().unwrap() {
+            assert_eq!(unit["private"], false, "{name}: {}", unit["name"]);
+        }
+        assert!(!p.root().join("target/bargo/sealed-env").exists(), "{name}");
+    }
+}
+
 /// Privacy follows what is built from a sealed script's output, and only
 /// that: a dependent is private, an unrelated crate is not, and a page of
 /// documentation built after a private one, which starts from a copy of it,
