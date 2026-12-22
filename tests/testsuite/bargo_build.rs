@@ -757,7 +757,7 @@ fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf>
 /// changes, as under cargo. The value itself is written only where bargo
 /// keeps it for the script, readable by its owner alone: never into a
 /// command, a cache key or anything an action cache could share. Under
-/// cargo no value leaves the process it is given to.
+/// cargo a value stays on this machine.
 #[cargo_test]
 fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
     require_buck!();
@@ -785,6 +785,7 @@ fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
         .run();
 
     let held = files_holding(&p.root().join("target"), &secret);
+    assert_eq!(held.len(), 1, "the value is sealed once: {held:?}");
     for path in &held {
         assert!(
             path.parent().is_some_and(|dir| dir.ends_with(".bargo/env")),
