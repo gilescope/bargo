@@ -752,8 +752,8 @@ fn a_script_gets_the_build_configuration_it_has_not_named_yet() {
                 r#"
                     // {}
                     fn main() {{
-                        println!("cargo::rerun-if-env-changed=BARGO_TEST_NO_VENDOR");
-                        let value = std::env::var("BARGO_TEST_NO_VENDOR").expect("BARGO_TEST_NO_VENDOR");
+                        println!("cargo::rerun-if-env-changed=OPENSSL_NO_VENDOR");
+                        let value = std::env::var("OPENSSL_NO_VENDOR").expect("OPENSSL_NO_VENDOR");
                         println!("cargo::rustc-env=NEEDED={{value}}");
                     }}
                 "#,
@@ -766,15 +766,15 @@ fn a_script_gets_the_build_configuration_it_has_not_named_yet() {
         )
         .build();
     buck(&p, "build")
-        .env("BARGO_TEST_NO_VENDOR", "1")
-        .with_stderr_does_not_contain("[..]BARGO_TEST_NO_VENDOR[..]")
+        .env("OPENSSL_NO_VENDOR", "1")
+        .with_stderr_does_not_contain("[..]OPENSSL_NO_VENDOR[..]")
         .with_stderr_contains("[..]Commands: 3 (cached: 0, [..], local: 3)[..]")
         .run();
     p.process(p.bin("needs")).with_stdout_data("1\n").run();
 }
 
 /// Files under `dir` holding `needle`, links not followed.
-fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+fn files_holding(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return found;
@@ -831,7 +831,7 @@ fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
     assert_eq!(held.len(), 1, "the value is sealed once: {held:?}");
     for path in &held {
         assert!(
-            path.parent().is_some_and(|dir| dir.ends_with(".bargo/env")),
+            path.parent().is_some_and(|dir| dir.ends_with("sealed-env")),
             "the value is written to `{}`",
             path.display()
         );
@@ -854,7 +854,61 @@ fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
         .run();
 }
 
-/// A variable that configures how C code is built, such as
+/// What a script makes of a value only this machine may see, as a
+/// `rustc-env` its crate embeds, is as private as the value: every unit built
+/// from it runs here and is never uploaded, and nothing else is held back.
+#[cargo_test]
+fn what_is_built_from_a_sealed_value_stays_on_this_machine() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("copier", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let value = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    println!("cargo::rustc-env=COPY={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("COPY")); }"#,
+        )
+        .build();
+    let private = |p: &cargo_test_support::Project| -> Vec<(String, bool)> {
+        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+        let units = units["units"].as_array().unwrap();
+        let mut found: Vec<_> = units
+            .iter()
+            .map(|u| {
+                let kind = match (u["name"].as_str().unwrap(), u["script"] == true) {
+                    (_, true) => "run",
+                    (n, _) if n.starts_with("copier-build-script-build") => "compile",
+                    _ => "bin",
+                };
+                (kind.to_owned(), u["private"] == true)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    buck(&p, "build").env("BARGO_TEST_TOKEN", "t0k").run();
+    let expected = |run_and_bin| {
+        vec![
+            ("bin".to_owned(), run_and_bin),
+            ("compile".to_owned(), false),
+            ("run".to_owned(), run_and_bin),
+        ]
+    };
+    assert_eq!(private(&p), expected(true));
+    buck(&p, "build").env_remove("BARGO_TEST_TOKEN").run();
+    assert_eq!(private(&p), expected(false));
+}
+
+/// A variable that configures how native code is built, such as
 /// `OPENSSL_NO_VENDOR`, is no secret: its value stays in the command, so
 /// the script's result is shared with any machine that sets it alike.
 #[cargo_test]
@@ -866,8 +920,8 @@ fn a_build_configuration_variable_is_keyed_in_the_clear() {
             "build.rs",
             r#"
                 fn main() {
-                    println!("cargo::rerun-if-env-changed=BARGO_TEST_NO_VENDOR");
-                    let value = std::env::var("BARGO_TEST_NO_VENDOR").unwrap_or_default();
+                    println!("cargo::rerun-if-env-changed=OPENSSL_NO_VENDOR");
+                    let value = std::env::var("OPENSSL_NO_VENDOR").unwrap_or_default();
                     println!("cargo::rustc-env=VENDOR={value}");
                 }
             "#,
@@ -878,7 +932,7 @@ fn a_build_configuration_variable_is_keyed_in_the_clear() {
         )
         .build();
     let value = "clear-as-day";
-    buck(&p, "build").env("BARGO_TEST_NO_VENDOR", value).run();
+    buck(&p, "build").env("OPENSSL_NO_VENDOR", value).run();
     p.process(p.bin("vendoring"))
         .with_stdout_data(format!("{value}\n"))
         .run();
@@ -1703,6 +1757,60 @@ fn sealed_build_script_cannot_read_outside_the_workspace() {
     // Unsealed, it can.
     buck(&p, "build").env("BARGO_SEAL", "off").run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+}
+
+/// The values bargo seals are read by bargo, before a script starts: a
+/// sealed script, looking through all it is given, finds none of them.
+#[cargo_test]
+fn sealed_build_script_cannot_read_a_sealed_value_from_disk() {
+    if let Some(reason) = strict_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("hunter", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                use std::path::Path;
+                fn holds(dir: &Path, needle: &[u8]) -> bool {
+                    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+                    entries.flatten().any(|e| {
+                        let path = e.path();
+                        match e.file_type() {
+                            Ok(t) if t.is_dir() => holds(&path, needle),
+                            Ok(t) if t.is_file() => std::fs::read(&path)
+                                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)),
+                            _ => false,
+                        }
+                    })
+                }
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let needle = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    let project = Path::new(&out)
+                        .ancestors()
+                        .find(|dir| dir.join("buck-out").is_dir())
+                        .unwrap();
+                    let found = !needle.is_empty() && holds(project, needle.as_bytes());
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+    for seal in ["strict", "on"] {
+        let secret = format!("sentinel-{}", nonce());
+        buck(&p, "build")
+            .env("BARGO_SEAL", seal)
+            .env("BARGO_TEST_TOKEN", &secret)
+            .run();
+        p.process(p.bin("hunter")).with_stdout_data("false\n").run();
+    }
 }
 
 #[cargo_test]
