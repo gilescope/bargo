@@ -2050,6 +2050,62 @@ fn build_script_read_outside_the_workspace_is_learned() {
     );
 }
 
+/// A script that only checks a path, as `cargo metadata` checks each
+/// member's targets, depends on what kind of file is there, not on what it
+/// holds: an edit to another member does not run it again, but a file
+/// appearing does.
+#[cargo_test]
+fn build_script_that_only_checks_a_file_ignores_its_edits() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["checker", "other"]
+                resolver = "3"
+            "#,
+        )
+        .file("checker/Cargo.toml", &basic_manifest("checker", "0.1.0"))
+        .file(
+            "checker/build.rs",
+            r#"
+                fn main() {
+                    assert!(std::fs::metadata("../other/src/main.rs").is_ok());
+                    let found = std::fs::metadata("../other/flag").is_ok();
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "checker/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .file("other/Cargo.toml", &basic_manifest("other", "0.1.0"))
+        .file("other/src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build -p checker").run();
+    p.process(p.bin("checker"))
+        .with_stdout_data("false\n")
+        .run();
+
+    // A nonce: the cache outlives this test, and an edit seen before is a hit.
+    p.change_file(
+        "other/src/main.rs",
+        &format!("fn main() {{}}\n// {}\n", nonce()),
+    );
+    buck(&p, "build -p checker")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
+
+    p.change_file("other/flag", "");
+    buck(&p, "build -p checker").run();
+    p.process(p.bin("checker")).with_stdout_data("true\n").run();
+}
+
 /// The machine's record from another version of bargo is not carried on
 /// when this one shares to it: its facts were learned otherwise.
 #[cargo_test]

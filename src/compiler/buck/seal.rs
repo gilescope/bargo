@@ -6,8 +6,12 @@
 //! what it starts, looks at. A path outside what every script is
 //! [given] is [learned](super::learned), and what is at that path - a
 //! file's hash, a directory's entry names, or nothing - joins the script's
-//! cache key. Looking and not finding counts: a result cached without it would
-//! still be served after the file had appeared.
+//! cache key. A path only [checked](CHECKED) (`stat`, `access`) joins it by
+//! what kind of thing is there, not what it holds: `cargo metadata` checks
+//! every member's targets exist, and an edit to one is no reason to run a
+//! script again. A script that branches on a checked file's size or mtime is
+//! not seen to. Looking and not finding counts: a result cached without it
+//! would still be served after the file had appeared.
 //!
 //! A script that turns out to have looked at a path not yet recorded is run
 //! again, because its command, and so its cache key, now names that path.
@@ -136,12 +140,32 @@ pub(super) fn is_bargo(path: &Path) -> bool {
     }
 }
 
-/// The paths the witness wrote to `log`, which is removed.
+/// Starts a path the witness saw only checked - `stat`, `access` - never
+/// opened: such a path is keyed by whether it is there and as what, not by
+/// what it holds. An edit to a file that `cargo metadata` only checks the
+/// existence of then runs no script again.
+pub(super) const CHECKED: char = '?';
+
+/// `path` without [`CHECKED`], if it was only checked.
+pub(super) fn checked(path: &str) -> Option<&str> {
+    path.strip_prefix(CHECKED)
+}
+
+/// The paths the witness wrote to `log`, which is removed. One both checked
+/// and opened is opened: what it holds is what was read.
 pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
     let seen = std::fs::read(log).unwrap_or_default();
     let _ = std::fs::remove_file(log);
     let seen = String::from_utf8_lossy(&seen);
-    seen.lines().filter_map(normalize).collect()
+    let seen: BTreeSet<String> = seen
+        .lines()
+        .filter_map(|line| match checked(line) {
+            Some(path) => normalize(path).map(|path| format!("{CHECKED}{path}")),
+            None => normalize(line),
+        })
+        .collect();
+    let opened = |path: &str| checked(path).is_some_and(|path| seen.contains(path));
+    seen.iter().filter(|path| !opened(path)).cloned().collect()
 }
 
 /// `path` without `.` and `..`, as text. Links are left alone: the name a

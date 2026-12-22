@@ -769,8 +769,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
+                let (mark, path) = match seal::checked(path) {
+                    Some(path) => (seal::CHECKED.to_string(), path),
+                    None => (String::new(), path),
+                };
                 let path = paths::normalize_path(Path::new(&expand(path)));
-                reads.push(path.to_string_lossy().into_owned());
+                reads.push(format!("{mark}{}", path.to_string_lossy()));
             }
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;
@@ -1167,13 +1171,23 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
 
     if let (Some(unit), Some(log)) = (sealed, &witness_log) {
         let seen = seal::witnessed(Path::new(log));
-        let unlisted = seen
-            .iter()
-            .filter(|path| !seal::given(path, &given) && !reads.contains(path))
-            .filter(|path| !seal::is_bargo(Path::new(path)));
+        // A path only checked is listed by a check of it or a read: a read
+        // keys it by more than a check would.
+        let listed = |path: &String| {
+            reads.contains(path)
+                || seal::checked(path).is_some_and(|bare| reads.iter().any(|r| r == bare))
+        };
+        let unlisted = seen.iter().filter(|path| {
+            let bare = seal::checked(path).unwrap_or(path);
+            !seal::given(bare, &given) && !listed(path) && !seal::is_bargo(Path::new(bare))
+        });
         let mut unlisted: Vec<String> = unlisted.cloned().collect();
         if let Some(shell) = &shell_path {
-            unlisted.extend(sought_tools(&seen, &tools, shell));
+            // A tool is sought by a check along PATH as much as by a run.
+            let bare = seen
+                .iter()
+                .map(|path| seal::checked(path).unwrap_or(path).to_owned());
+            unlisted.extend(sought_tools(&bare.collect(), &tools, shell));
         }
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache
