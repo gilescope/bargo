@@ -196,6 +196,7 @@ impl<'a> Plan<'a> {
         runner: &BuildRunner<'_, '_>,
         units: &BTreeMap<String, &Unit>,
         env: &BTreeMap<String, Value>,
+        private: &BTreeSet<Unit>,
     ) -> CargoResult<Vec<Value>> {
         let Mode::Merged(flags) = self.mode else {
             return Ok(Vec::new());
@@ -229,6 +230,7 @@ impl<'a> Plan<'a> {
                 "env": env,
                 "deps": chain,
                 "srcs": [],
+                "private": chain.iter().any(|name| private.contains(units[*name])),
             }));
         }
         Ok(merges)
