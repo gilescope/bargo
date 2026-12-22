@@ -950,7 +950,10 @@ fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
     let units: serde_json::Value = serde_json::from_str(&units).unwrap();
     for unit in units["units"].as_array().unwrap() {
         assert_eq!(unit["private"], false, "{}", unit["name"]);
-        assert!(unit["sealed_env"].as_array().is_none_or(|s| s.is_empty()), "{unit:#}");
+        assert!(
+            unit["sealed_env"].as_array().is_none_or(|s| s.is_empty()),
+            "{unit:#}"
+        );
     }
     assert!(!p.root().join("target/bargo/sealed-env").exists());
 }
