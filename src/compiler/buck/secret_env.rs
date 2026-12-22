@@ -1,19 +1,23 @@
-//! The values of variables build scripts were learned to read.
+//! How a variable given to a build script is keyed.
 //!
 //! A script's result depends on every variable it says it reads
 //! (`cargo::rerun-if-env-changed`), so each value has to be in its cache key.
 //! But a script names whatever it likes, `AWS_SECRET_ACCESS_KEY` as well as
-//! `CC`, and a key is written into the action's command: into `buck-out`, and
-//! into every cache the action is shared through. Under cargo a value never
-//! leaves the process it is given to.
+//! `CC`, and a value in the key is written into the action's command: into
+//! `buck-out`, and into every cache the action is shared through. Under cargo
+//! a value stays on this machine.
 //!
 //! So only a variable that configures how native code is built, and is no
 //! secret, is keyed by its value ([`is_public`]): a script's result is then
 //! shared with every machine that sets it alike. Any other is keyed by an
-//! HMAC of its value under a key only this machine holds, and given to the
-//! script from a file only its owner can read ([`Sealed`]). Its action runs
-//! here and is not uploaded: no executor or cache elsewhere sees its value.
-//! Getting [`is_public`] wrong costs speed, never a secret.
+//! HMAC of its value under a key kept in this cargo home, and given to the
+//! script from a file in bargo's project, owner-only on Unix ([`Sealed`]).
+//! The script's action runs here and is not uploaded. What the script makes
+//! of the value, printed or written to `OUT_DIR`, is an output like any
+//! other, shared with what consumes it.
+//!
+//! Taking a public name for a secret costs speed; the reverse writes the
+//! secret into the command. So [`SECRET_WORDS`] overrides every other rule.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -29,14 +33,16 @@ use crate::util::errors::CargoResult;
 /// that runs the script, never part of its command.
 pub(super) const DIR: &str = ".bargo/env";
 
-/// What a name holding any of these is never taken to be public, whatever
-/// else it matches: `OPENSSL_KEY_DIR` is still somebody's key.
+/// A name holding any of these, in any case, is never public, whatever else
+/// it matches: `OPENSSL_KEY_DIR` is still somebody's key.
 const SECRET_WORDS: &[&str] = &[
     "KEY",
     "TOKEN",
     "SECRET",
-    "PASSWORD",
-    "PASSWD",
+    "PASS",
+    "PWD",
+    "DSN",
+    "URL",
     "CREDENTIAL",
     "AUTH",
     "COOKIE",
@@ -92,8 +98,8 @@ const PUBLIC: &[&str] = &[
     "SUBSTRATE_RUNTIME_TARGET",
 ];
 
-/// Of [`PUBLIC`] tools and flags, also with a target after them, as cc reads
-/// `CC_aarch64-unknown-linux-gnu`; or a `HOST_` or `TARGET_` before them.
+/// Tools and flags public also with a target after them, as cc reads
+/// `CC_aarch64-unknown-linux-gnu`, or a `HOST_` or `TARGET_` before them.
 const PER_TARGET: &[&str] = &[
     "AR",
     "ARFLAGS",
@@ -130,7 +136,8 @@ const SUFFIXES: &[&str] = &[
 /// Whether `name` is a variable whose value may be written into a command
 /// and shared: one that says how native code is built, and no secret.
 pub(super) fn is_public(name: &str) -> bool {
-    if SECRET_WORDS.iter().any(|word| name.contains(word)) {
+    let upper = name.to_ascii_uppercase();
+    if SECRET_WORDS.iter().any(|word| upper.contains(word)) {
         return false;
     }
     let bare = name
@@ -152,6 +159,33 @@ pub(super) fn is_public(name: &str) -> bool {
 /// Whether `text` reads as a target triple, with `-` or `_`:
 /// `aarch64-unknown-linux-gnu`, `x86_64_pc_windows_msvc`.
 fn is_target(text: &str) -> bool {
+    const ARCHES: &[&str] = &[
+        "aarch64",
+        "arm",
+        "thumb",
+        "x86",
+        "i386",
+        "i586",
+        "i686",
+        "riscv",
+        "wasm",
+        "powerpc",
+        "mips",
+        "s390x",
+        "sparc",
+        "loongarch",
+        "nvptx",
+        "avr",
+        "msp430",
+        "hexagon",
+        "bpf",
+        "csky",
+        "m68k",
+        "xtensa",
+    ];
+    if !ARCHES.iter().any(|arch| text.starts_with(arch)) {
+        return false;
+    }
     let parts = text.split(['-', '_']).filter(|p| !p.is_empty()).count();
     parts >= 3
         && text
@@ -185,13 +219,48 @@ impl Sealed {
         let path = self.dir.join(&sealed);
         if !path.exists() {
             make_private_dir(&self.dir)?;
-            let tmp = self.dir.join(format!(".{sealed}.{}", std::process::id()));
-            write_private(&tmp, value.as_bytes())?;
-            std::fs::rename(&tmp, &path)
+            // Under a name no other process has, owner-only (on Unix), and
+            // removed if anything fails before it is in place.
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)
+                .with_context(|| format!("failed to make a file in `{}`", self.dir.display()))?;
+            std::io::Write::write_all(&mut tmp, value.as_bytes())
+                .and_then(|()| tmp.as_file().sync_all())
+                .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
+            // A racer's file holds the same value: either may stay.
+            tmp.persist(&path)
                 .with_context(|| format!("failed to write `{}`", path.display()))?;
         }
         Ok(sealed)
     }
+}
+
+/// 32 random bytes as hex, made once at `path`, readable by its owner alone
+/// (on Unix). Written whole beside it and linked into place, so a bargo
+/// racing this one reads the key it made, never a file half written.
+pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
+    let dir = path.parent().context("a secret's path has a directory")?;
+    let fresh = hex::encode(rand::random::<[u8; 32]>());
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("failed to make a file in `{}`", dir.display()))?;
+    std::io::Write::write_all(&mut tmp, fresh.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
+    let seed = match tmp.persist_noclobber(path) {
+        Ok(_) => fresh,
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => paths::read(path)?,
+        Err(e) => {
+            return Err(e.error).with_context(|| format!("failed to make `{}`", path.display()));
+        }
+    };
+    let seed = seed.trim().to_owned();
+    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
+             help: remove it, and bargo will make a new one",
+            path.display()
+        );
+    }
+    Ok(seed)
 }
 
 /// HMAC-SHA256 (RFC 2104) of `parts`, one after another, under `key`.
@@ -218,13 +287,20 @@ pub(super) fn unseal(project: &Path, name: &str, sealed: &str) -> CargoResult<St
     let valid = sealed.len() == 64 && sealed.bytes().all(|b| b.is_ascii_hexdigit());
     anyhow::ensure!(valid, "`{sealed}` is not a sealed value of `{name}`");
     let path = project.join(DIR).join(sealed);
-    paths::read(&path).with_context(|| {
-        format!(
+    match std::fs::read_to_string(&path) {
+        Ok(value) => Ok(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
             "the value of `{name}` this build script was keyed with is gone\n\
              help: build again, and bargo writes it again to `{}`",
             path.display()
-        )
-    })
+        ),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to read the value of `{name}` from `{}`",
+                path.display()
+            )
+        }),
+    }
 }
 
 fn make_private_dir(dir: &Path) -> CargoResult<()> {
@@ -235,18 +311,6 @@ fn make_private_dir(dir: &Path) -> CargoResult<()> {
     builder
         .create(dir)
         .with_context(|| format!("failed to make `{}`", dir.display()))
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> CargoResult<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to make `{}`", path.display()))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .with_context(|| format!("failed to write `{}`", path.display()))
 }
 
 #[cfg(test)]
@@ -292,9 +356,112 @@ mod tests {
             "CC_ME",
             "CCACHE_DIR",
             "MY_PASSWORD_STATIC",
+            "API_PASS_STATIC",
+            "my_token_STATIC",
+            "Api_Key_LIB_DIR",
+            "DATABASE_URL_STATIC",
+            "SENTRY_DSN_STATIC",
+            "CFLAGS_my_db_pass",
+            "CC_foo_bar_baz",
         ];
         for name in secret {
             assert!(!is_public(name), "{name}");
         }
+    }
+
+    fn sealer(dir: &Path) -> Sealed {
+        Sealed {
+            key: vec![7; 32],
+            dir: dir.join(DIR),
+        }
+    }
+
+    /// Several bargo processes may start on a fresh cargo home at once:
+    /// each gets the one key, none a file another has not finished.
+    #[test]
+    fn every_racer_for_a_new_secret_gets_the_same_one() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("bargo-env-key");
+        let keys: Vec<String> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| secret_at(&path).unwrap()))
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+        assert_eq!(keys[0].len(), 64);
+    }
+
+    #[test]
+    fn a_sealed_value_comes_back_whatever_it_holds() {
+        let project = tempfile::tempdir().unwrap();
+        let sealed = sealer(project.path());
+        for value in ["", "a\nb", "k=v", "sentinel"] {
+            let hex = sealed.seal("X", value).unwrap();
+            assert_eq!(sealed.seal("X", value).unwrap(), hex, "the same each time");
+            assert_eq!(unseal(project.path(), "X", &hex).unwrap(), value);
+        }
+        let x = sealed.seal("X", "same").unwrap();
+        assert_ne!(
+            sealed.seal("Y", "same").unwrap(),
+            x,
+            "the name is in the key"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&project.path().join(DIR)), 0o700);
+            assert_eq!(mode(&project.path().join(DIR).join(&x)), 0o600);
+        }
+    }
+
+    /// A process killed mid-write leaves its file behind, and a later one
+    /// may have its pid, as in a container.
+    #[test]
+    fn a_value_left_half_sealed_does_not_stop_the_next() {
+        let project = tempfile::tempdir().unwrap();
+        let sealed = sealer(project.path());
+        let mac = hmac(&sealed.key, &[b"X", b"\0", b"v"]);
+        std::fs::create_dir_all(&sealed.dir).unwrap();
+        let stale = format!(".{}.{}", hex::encode(mac), std::process::id());
+        std::fs::write(sealed.dir.join(stale), "half").unwrap();
+        let hex = sealed.seal("X", "v").unwrap();
+        assert_eq!(unseal(project.path(), "X", &hex).unwrap(), "v");
+    }
+
+    #[test]
+    fn only_a_sealed_value_s_own_name_is_read() {
+        let project = tempfile::tempdir().unwrap();
+        for bad in ["../../etc/passwd", &"a".repeat(63), &"g".repeat(64)] {
+            assert!(unseal(project.path(), "X", bad).is_err(), "{bad}");
+        }
+        let gone = unseal(project.path(), "X", &"a".repeat(64)).unwrap_err();
+        let gone = format!("{gone:#}");
+        assert!(
+            gone.contains("`X`") && gone.contains("help: build again"),
+            "{gone}"
+        );
+    }
+
+    /// Building again writes a missing value back, but not one it cannot
+    /// read: that is said as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_cannot_be_read_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let project = tempfile::tempdir().unwrap();
+        let sealed = sealer(project.path());
+        let hex = sealed.seal("X", "v").unwrap();
+        let path = project.path().join(DIR).join(&hex);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // root reads it anyway
+        }
+        let err = format!("{:#}", unseal(project.path(), "X", &hex).unwrap_err());
+        assert!(
+            !err.contains("gone") && err.contains("failed to read"),
+            "{err}"
+        );
     }
 }

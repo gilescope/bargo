@@ -90,7 +90,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
         # A script given a value that is no one else's to see runs here, and
-        # its result stays here: no executor or cache elsewhere sees it.
+        # is not uploaded. What it makes of the value is an output as any.
         local_only = bool(ctx.attrs.sealed_env),
         allow_cache_upload = not ctx.attrs.sealed_env,
     )

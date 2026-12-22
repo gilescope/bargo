@@ -2438,31 +2438,7 @@ fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
 /// 32 random bytes as hex, made once for this machine in the cargo home as
 /// `file`, readable by its owner alone.
 fn machine_secret(gctx: &GlobalContext, file: &str) -> CargoResult<String> {
-    let path = gctx.cargo_home().as_path_unlocked().join(file);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let seed = match options.open(&path) {
-        Ok(mut file) => {
-            let seed = hex::encode(rand::random::<[u8; 32]>());
-            std::io::Write::write_all(&mut file, seed.as_bytes())
-                .and_then(|()| file.sync_all())
-                .with_context(|| format!("failed to write `{}`", path.display()))?;
-            seed
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => paths::read(&path)?,
-        Err(e) => return Err(e).with_context(|| format!("failed to make `{}`", path.display())),
-    };
-    let seed = seed.trim().to_owned();
-    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!(
-            "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
-             help: remove it, and bargo will make a new one",
-            path.display()
-        );
-    }
-    Ok(seed)
+    secret_env::secret_at(&gctx.cargo_home().as_path_unlocked().join(file))
 }
 
 /// Where the cache is and how to reach it.
