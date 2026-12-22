@@ -51,7 +51,7 @@ const SECRET_WORDS: &[&str] = &[
     "PWD",
     "DSN",
     "URL",
-    "CREDENTIAL",
+    "CRED",
     "AUTH",
     "COOKIE",
     "SESSION",
@@ -590,6 +590,7 @@ mod tests {
             "CC_wasm_app_server",
             "CC_riscv_db_host",
             "CC_x86_ci_worker",
+            "SYSTEM_DEPS_API_CRED_LIB",
             "X86ISH_TOOL_BOX_OPENSSL_DIR",
         ];
         for name in secret {
