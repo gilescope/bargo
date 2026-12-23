@@ -30,7 +30,9 @@
 //! as on macOS, and TCP (Linux 6.7 on), but not UDP nor sockets that are
 //! files, such as Docker's.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::io::ErrorKind::NotFound;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -146,6 +148,10 @@ pub(super) fn is_bargo(path: &Path) -> bool {
 /// existence of then runs no script again.
 pub(super) const CHECKED: char = '?';
 
+/// Before a path the script made, in the witness's log alone: nothing was
+/// there, or it could not have.
+const MADE: char = '+';
+
 /// `path` without [`CHECKED`], if it was only checked.
 pub(super) fn checked(path: &str) -> Option<&str> {
     path.strip_prefix(CHECKED)
@@ -153,16 +159,36 @@ pub(super) fn checked(path: &str) -> Option<&str> {
 
 /// The paths the witness wrote to `log`, which is removed. One both checked
 /// and opened is opened: what it holds is what was read.
+///
+/// One the script made, before anything else it did with it, and that is gone
+/// is left out: git and others name such files at random, and keyed on them a
+/// script would never settle.
 pub(super) fn witnessed(log: &Path) -> BTreeSet<String> {
     let seen = std::fs::read(log).unwrap_or_default();
     let _ = std::fs::remove_file(log);
     let seen = String::from_utf8_lossy(&seen);
-    let seen: BTreeSet<String> = seen
-        .lines()
-        .filter_map(|line| match checked(line) {
-            Some(path) => normalize(path).map(|path| format!("{CHECKED}{path}")),
-            None => normalize(line),
-        })
+    // Whether what was first done with each path was to make it.
+    let mut made = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    for line in seen.lines() {
+        let bare = line.strip_prefix([CHECKED, MADE]).unwrap_or(line);
+        let Some(path) = normalize(bare) else {
+            continue;
+        };
+        made.entry(path.clone()).or_insert(line.starts_with(MADE));
+        paths.insert(match checked(line) {
+            Some(_) => format!("{CHECKED}{path}"),
+            None => path,
+        });
+    }
+    // Nothing was there before the script, and nothing is after it.
+    let passing = |path: &str| {
+        let gone = || std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == NotFound);
+        made[path] && gone()
+    };
+    let seen: BTreeSet<String> = paths
+        .into_iter()
+        .filter(|path| !passing(checked(path).unwrap_or(path)))
         .collect();
     let opened = |path: &str| checked(path).is_some_and(|path| seen.contains(path));
     seen.iter().filter(|path| !opened(path)).cloned().collect()
@@ -322,4 +348,28 @@ pub(super) struct Resolution {
 
 fn quote(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_ignored_only_if_it_was_made_first_and_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let left = at("left");
+        std::fs::write(&left, "").unwrap();
+        let log = dir.path().join("log");
+        let (gone, read, checked) = (at("gone"), at("read"), at("checked"));
+        let lines = [
+            // Made, then looked at in every way: ignored, being gone.
+            format!("+{gone}\n{gone}\n?{gone}\n+{gone}\n"),
+            // Looked for first: what was there then matters.
+            format!("{read}\n+{read}\n?{checked}\n+{checked}\n"),
+            format!("+{left}\n"),
+        ];
+        std::fs::write(&log, lines.concat()).unwrap();
+        assert_eq!(witnessed(&log), BTreeSet::from([checked, left, read]));
+    }
 }
