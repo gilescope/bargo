@@ -39,9 +39,11 @@ static size_t append(char *to, size_t used, size_t size, const char *from) {
   return used + length;
 }
 
-// Writes down `path`, which is relative to `dirfd` unless it is absolute.
-// Never changes `errno`: callers read it after the call this precedes.
-static void record(int dirfd, const char *path) {
+// Writes down `path`, which is relative to `dirfd` unless it is absolute,
+// after a `?` if it was only `checked`: looked at without reading what it
+// holds, as `stat` and `access` do. Never changes `errno`: callers read it
+// after the call this precedes.
+static void record_as(int dirfd, const char *path, int checked) {
   if (path == NULL || path[0] == '\0') return;
   const char *log = getenv("BARGO_WITNESS_LOG");
   if (log == NULL) return;
@@ -66,6 +68,11 @@ static void record(int dirfd, const char *path) {
   if (used >= sizeof line) goto done;
   // One path a line: a path with a newline in it cannot be written down.
   if (memchr(line, '\n', used) != NULL) goto done;
+  if (checked) {
+    if (used + 2 >= sizeof line) goto done;
+    memmove(line + 1, line, used++);
+    line[0] = '?';
+  }
   line[used++] = '\n';
   // Opened each time rather than kept: a process may close or reuse any
   // descriptor it did not open itself. One `write` to a file opened for
@@ -79,6 +86,12 @@ static void record(int dirfd, const char *path) {
 done:
   errno = saved;
 }
+
+// What was opened, listed or run: keyed by what it holds.
+static void record(int dirfd, const char *path) { record_as(dirfd, path, 0); }
+
+// What was only checked: keyed by whether it is there, and as what.
+static void check(int dirfd, const char *path) { record_as(dirfd, path, 1); }
 
 // Writes down where `file` is looked for, as `execvp` looks: each directory
 // on PATH in turn until one has it.
@@ -187,7 +200,7 @@ WRAP_FOPEN(fopen64)
   int w_##name(const char *path, void *out) {                       \
     const int failed = -1;                                      \
     NEXT(int (*)(const char *, void *), #name)                  \
-    record(AT_FDCWD, path);                                     \
+    check(AT_FDCWD, path);                                     \
     return next_(path, out);                                    \
   }
 WRAP_PATH(stat)
@@ -200,7 +213,7 @@ WRAP_PATH(lstat64)
   int w_##name(int dirfd, const char *path, void *out, int flags) {      \
     const int failed = -1;                                           \
     NEXT(int (*)(int, const char *, void *, int), #name)             \
-    record(dirfd, path);                                             \
+    check(dirfd, path);                                             \
     return next_(dirfd, path, out, flags);                           \
   }
 WRAP_AT(fstatat)
@@ -211,7 +224,7 @@ WRAP_AT(fstatat64)
   int w_##name(int version, const char *path, void *out) {               \
     const int failed = -1;                                           \
     NEXT(int (*)(int, const char *, void *), #name)                  \
-    record(AT_FDCWD, path);                                          \
+    check(AT_FDCWD, path);                                          \
     return next_(version, path, out);                                \
   }
 WRAP_XSTAT(__xstat)
@@ -224,7 +237,7 @@ WRAP_XSTAT(__lxstat64)
   int w_##name(int version, int dirfd, const char *path, void *out, int flags) { \
     const int failed = -1;                                                   \
     NEXT(int (*)(int, int, const char *, void *, int), #name)                \
-    record(dirfd, path);                                                     \
+    check(dirfd, path);                                                     \
     return next_(version, dirfd, path, out, flags);                          \
   }
 WRAP_FXSTATAT(__fxstatat)
@@ -236,7 +249,7 @@ int w_statx(int dirfd, const char *path, int flags, unsigned int mask,
           void *out) {
   const int failed = -1;
   NEXT(int (*)(int, const char *, int, unsigned int, void *), "statx")
-  record(dirfd, path);
+  check(dirfd, path);
   return next_(dirfd, path, flags, mask, out);
 }
 
@@ -244,7 +257,7 @@ int w_access(const char *path, int mode) __asm__("access");
 int w_access(const char *path, int mode) {
   const int failed = -1;
   NEXT(int (*)(const char *, int), "access")
-  record(AT_FDCWD, path);
+  check(AT_FDCWD, path);
   return next_(path, mode);
 }
 
@@ -252,7 +265,7 @@ int w_faccessat(int dirfd, const char *path, int mode, int flags) __asm__("facce
 int w_faccessat(int dirfd, const char *path, int mode, int flags) {
   const int failed = -1;
   NEXT(int (*)(int, const char *, int, int), "faccessat")
-  record(dirfd, path);
+  check(dirfd, path);
   return next_(dirfd, path, mode, flags);
 }
 

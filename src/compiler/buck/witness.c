@@ -42,9 +42,11 @@
   } interpose_##original __attribute__((section("__DATA,__interpose"))) = {   \
       (const void *)(replacement), (const void *)(original)};
 
-// Writes down `path`, which is relative to `dirfd` unless it is absolute.
-// Never changes `errno`: callers read it after the call this precedes.
-static void record(int dirfd, const char *path) {
+// Writes down `path`, which is relative to `dirfd` unless it is absolute,
+// after a `?` if it was only `checked`: looked at without reading what it
+// holds, as `stat` and `access` do. Never changes `errno`: callers read it
+// after the call this precedes.
+static void record_as(int dirfd, const char *path, int checked) {
   if (path == NULL || path[0] == '\0') return;
   const char *log = getenv("BARGO_WITNESS_LOG");
   if (log == NULL) return;
@@ -67,6 +69,11 @@ static void record(int dirfd, const char *path) {
   used += length;
   // One path a line: a path with a newline in it cannot be written down.
   if (memchr(line, '\n', used) != NULL) goto done;
+  if (checked) {
+    if (used + 2 >= sizeof line) goto done;
+    memmove(line + 1, line, used++);
+    line[0] = '?';
+  }
   line[used++] = '\n';
   // Opened each time rather than kept: a process may close or reuse any
   // descriptor it did not open itself. One `write` to a file opened for
@@ -79,6 +86,12 @@ static void record(int dirfd, const char *path) {
 done:
   errno = saved;
 }
+
+// What was opened, listed or run: keyed by what it holds.
+static void record(int dirfd, const char *path) { record_as(dirfd, path, 0); }
+
+// What was only checked: keyed by whether it is there, and as what.
+static void check(int dirfd, const char *path) { record_as(dirfd, path, 1); }
 
 // Writes down where `file` is looked for, as `execvp` looks: each directory
 // on PATH in turn until one has it.
@@ -136,27 +149,27 @@ static FILE *w_fopen(const char *path, const char *mode) {
 }
 
 static int w_stat(const char *path, struct stat *out) {
-  record(AT_FDCWD, path);
+  check(AT_FDCWD, path);
   return stat(path, out);
 }
 
 static int w_lstat(const char *path, struct stat *out) {
-  record(AT_FDCWD, path);
+  check(AT_FDCWD, path);
   return lstat(path, out);
 }
 
 static int w_fstatat(int dirfd, const char *path, struct stat *out, int flags) {
-  record(dirfd, path);
+  check(dirfd, path);
   return fstatat(dirfd, path, out, flags);
 }
 
 static int w_access(const char *path, int mode) {
-  record(AT_FDCWD, path);
+  check(AT_FDCWD, path);
   return access(path, mode);
 }
 
 static int w_faccessat(int dirfd, const char *path, int mode, int flags) {
-  record(dirfd, path);
+  check(dirfd, path);
   return faccessat(dirfd, path, mode, flags);
 }
 
@@ -182,7 +195,7 @@ static char *w_realpath(const char *path, char *resolved) {
 
 static int w_getattrlist(const char *path, void *attributes, void *out,
                          size_t size, unsigned int options) {
-  record(AT_FDCWD, path);
+  check(AT_FDCWD, path);
   return getattrlist(path, attributes, out, size, options);
 }
 

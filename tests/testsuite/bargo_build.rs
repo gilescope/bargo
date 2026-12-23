@@ -730,6 +730,431 @@ fn a_script_that_fails_without_a_variable_it_reads_gets_it() {
     p.process(p.bin("needs")).with_stdout_data("yes\n").run();
 }
 
+/// A script is given every variable that says how native code is built,
+/// before it has said which it reads: it runs once, as under cargo, not
+/// first without what it needs and then again.
+#[cargo_test]
+fn a_script_gets_the_build_configuration_it_has_not_named_yet() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "needs"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                    // {}
+                    fn main() {{
+                        println!("cargo::rerun-if-env-changed=OPENSSL_NO_VENDOR");
+                        let value = std::env::var("OPENSSL_NO_VENDOR").expect("OPENSSL_NO_VENDOR");
+                        println!("cargo::rustc-env=NEEDED={{value}}");
+                    }}
+                "#,
+                nonce()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("NEEDED")); }"#,
+        )
+        .build();
+    buck(&p, "build")
+        .env("OPENSSL_NO_VENDOR", "1")
+        .with_stderr_does_not_contain("[..]OPENSSL_NO_VENDOR[..]")
+        .with_stderr_contains("[..]Commands: 3 (cached: 0, [..], local: 3)[..]")
+        .run();
+    p.process(p.bin("needs")).with_stdout_data("1\n").run();
+}
+
+/// A variable that changes with every commit, as `SOURCE_DATE_EPOCH` does
+/// in a reproducible build, is given only to a script that names it: it
+/// does not run every script again on every commit.
+#[cargo_test]
+fn a_per_commit_variable_reruns_only_a_script_that_names_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("dated", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "// {}\nfn main() {{ println!(\"cargo::rerun-if-changed=build.rs\"); }}\n",
+                nonce()
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("SOURCE_DATE_EPOCH", "1").run();
+    buck(&p, "build")
+        .env("SOURCE_DATE_EPOCH", "2")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
+}
+
+/// A script that names `SOURCE_DATE_EPOCH` is given it, and run again
+/// when it changes.
+#[cargo_test]
+fn a_script_that_names_a_per_commit_variable_gets_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("dated", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=SOURCE_DATE_EPOCH");
+                    let epoch = std::env::var("SOURCE_DATE_EPOCH").unwrap_or_default();
+                    println!("cargo::rustc-env=EPOCH={epoch}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("EPOCH")); }"#,
+        )
+        .build();
+    for epoch in ["1", "2"] {
+        buck(&p, "build").env("SOURCE_DATE_EPOCH", epoch).run();
+        p.process(p.bin("dated"))
+            .with_stdout_data(format!("{epoch}\n"))
+            .run();
+    }
+}
+
+/// A script that names a variable every action is given, such as `LANG`,
+/// had it the first time: it is not run again for it.
+#[cargo_test]
+fn a_script_is_not_run_again_for_a_variable_it_had() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("lang", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rerun-if-env-changed=LANG"); }"#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let out = buck(&p, "build").env("LANG", "C").run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let rounds = stderr.matches("Commands:").count();
+    assert_eq!(rounds, 1, "{stderr}");
+}
+
+/// Files under `dir` holding `needle`, links not followed.
+fn files_holding(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if meta.is_file()
+            && std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A script that names a variable gets its value, and runs again when it
+/// changes, as under cargo. The value itself is written only where bargo
+/// keeps it for the script, readable by its owner alone: never into a
+/// command, a cache key or anything an action cache could share. Under
+/// cargo a value stays on this machine.
+#[cargo_test]
+fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("tokened", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let value = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    println!("cargo::rustc-env=LENGTH={}", value.len());
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("LENGTH")); }"#,
+        )
+        .build();
+    let secret = format!("sentinel-{}", nonce());
+    buck(&p, "build").env("BARGO_TEST_TOKEN", &secret).run();
+    p.process(p.bin("tokened"))
+        .with_stdout_data(format!("{}\n", secret.len()))
+        .run();
+
+    let held = files_holding(&p.root().join("target"), &secret);
+    assert_eq!(held.len(), 1, "the value is sealed once: {held:?}");
+    for path in &held {
+        assert!(
+            path.parent().is_some_and(|dir| dir.ends_with("sealed-env")),
+            "the value is written to `{}`",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "`{}` is readable by others",
+                path.display()
+            );
+        }
+    }
+
+    let longer = format!("{secret}-and-more");
+    buck(&p, "build").env("BARGO_TEST_TOKEN", &longer).run();
+    p.process(p.bin("tokened"))
+        .with_stdout_data(format!("{}\n", longer.len()))
+        .run();
+}
+
+/// What a script makes of a value only this machine may see, as a
+/// `rustc-env` its crate embeds, is as private as the value: every unit built
+/// from it runs here and is never uploaded, and nothing else is held back.
+#[cargo_test]
+fn what_is_built_from_a_sealed_value_stays_on_this_machine() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("copier", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let value = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    println!("cargo::rustc-env=COPY={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("COPY")); }"#,
+        )
+        .build();
+    let private = |p: &cargo_test_support::Project| -> Vec<(String, bool)> {
+        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+        let units = units["units"].as_array().unwrap();
+        let mut found: Vec<_> = units
+            .iter()
+            .map(|u| {
+                let kind = match (u["name"].as_str().unwrap(), u["script"] == true) {
+                    (_, true) => "run",
+                    (n, _) if n.starts_with("copier-build-script-build") => "compile",
+                    _ => "bin",
+                };
+                (kind.to_owned(), u["private"] == true)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    buck(&p, "build").env("BARGO_TEST_TOKEN", "t0k").run();
+    let expected = |run_and_bin| {
+        vec![
+            ("bin".to_owned(), run_and_bin),
+            ("compile".to_owned(), false),
+            ("run".to_owned(), run_and_bin),
+        ]
+    };
+    assert_eq!(private(&p), expected(true));
+    buck(&p, "build").env_remove("BARGO_TEST_TOKEN").run();
+    assert_eq!(private(&p), expected(false));
+}
+
+/// A variable every action is given in the clear, such as `LANG`, is not
+/// also sealed: naming it keeps nothing from the cache.
+#[cargo_test]
+fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("lang", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rerun-if-env-changed=LANG"); }"#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build").env("LANG", "C").run();
+    let units = p.read_file("target/bargo/.bargo/units.json");
+    let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+    for unit in units["units"].as_array().unwrap() {
+        assert_eq!(unit["private"], false, "{}", unit["name"]);
+        assert!(
+            unit["sealed_env"].as_array().is_none_or(|s| s.is_empty()),
+            "{unit:#}"
+        );
+    }
+    assert!(!p.root().join("target/bargo/sealed-env").exists());
+}
+
+/// `HOME` and `PATH` are bargo's to give (out of the key, or as learned
+/// tools): a script that names one has nothing sealed, keeps nothing from
+/// the cache, and is not run again by the next build.
+#[cargo_test]
+fn naming_home_or_path_keeps_nothing_private() {
+    require_buck!();
+    for name in ["HOME", "PATH"] {
+        let p = project()
+            .file("Cargo.toml", &basic_manifest("named", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(r#"fn main() {{ println!("cargo::rerun-if-env-changed={name}"); }}"#),
+            )
+            .file("src/main.rs", "fn main() {}")
+            .build();
+        buck(&p, "build").run();
+        buck(&p, "build")
+            .with_stderr_contains("[..]Commands: [..]local: 0)[..]")
+            .run();
+        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+        for unit in units["units"].as_array().unwrap() {
+            assert_eq!(unit["private"], false, "{name}: {}", unit["name"]);
+        }
+        assert!(!p.root().join("target/bargo/sealed-env").exists(), "{name}");
+    }
+}
+
+/// Privacy follows what is built from a sealed script's output, and only
+/// that: a dependent is private, an unrelated crate is not, and a page of
+/// documentation built after a private one, which starts from a copy of it,
+/// is private too.
+#[cargo_test]
+fn privacy_follows_what_is_built_from_a_sealed_value_and_no_further() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["a", "b", "c"]
+                resolver = "2"
+            "#,
+        )
+        .file("a/Cargo.toml", &basic_manifest("a", "0.1.0"))
+        .file(
+            "a/build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let value = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    println!("cargo::rustc-env=COPY={value}");
+                }
+            "#,
+        )
+        .file("a/src/lib.rs", "#![doc = env!(\"COPY\")]\npub fn a() {}")
+        .file(
+            "b/Cargo.toml",
+            r#"
+                [package]
+                name = "b"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                a = { path = "../a" }
+            "#,
+        )
+        .file("b/src/lib.rs", "pub fn b() { a::a() }")
+        .file("c/Cargo.toml", &basic_manifest("c", "0.1.0"))
+        .file("c/src/lib.rs", "pub fn c() {}")
+        .build();
+    let units = |p: &cargo_test_support::Project| -> Vec<serde_json::Value> {
+        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units: serde_json::Value = serde_json::from_str(&units).unwrap();
+        units["units"].as_array().unwrap().clone()
+    };
+    let private = |units: &[serde_json::Value], prefix: &str| -> Vec<bool> {
+        let named = units
+            .iter()
+            .filter(|u| u["name"].as_str().unwrap().starts_with(prefix));
+        named.map(|u| u["private"] == true).collect()
+    };
+    buck(&p, "build").env("BARGO_TEST_TOKEN", "t0k").run();
+    let built = units(&p);
+    for (prefix, expected) in [("a-", true), ("b-", true), ("c-", false)] {
+        let found = private(&built, prefix);
+        let found: Vec<_> = found.into_iter().filter(|p| *p == expected).collect();
+        assert!(!found.is_empty(), "{prefix}: {built:#?}");
+    }
+    assert_eq!(private(&built, "c-"), [false]);
+    assert_eq!(private(&built, "b-"), [true]);
+
+    buck(&p, "doc").env("BARGO_TEST_TOKEN", "t0k").run();
+    let documented = units(&p);
+    let docs: Vec<_> = documented.iter().filter(|u| u["doc"] == true).collect();
+    // Each page after the first starts from the one before it.
+    let mut seen_private = false;
+    for unit in &docs {
+        seen_private |= unit["private"] == true;
+    }
+    assert!(seen_private, "{docs:#?}");
+    for unit in &docs {
+        let seed = &unit["seed"];
+        if seed.is_null() {
+            continue;
+        }
+        // An index into the unit's `deps`.
+        let from = &unit["deps"][seed[0].as_u64().unwrap() as usize];
+        let before = docs.iter().find(|u| &u["name"] == from);
+        let before = before.unwrap_or_else(|| panic!("no unit {from}: {docs:#?}"));
+        if before["private"] == true {
+            assert_eq!(unit["private"], true, "{}", unit["name"]);
+        }
+    }
+}
+
+/// A variable that configures how native code is built, such as
+/// `OPENSSL_NO_VENDOR`, is no secret: its value stays in the command, so
+/// the script's result is shared with any machine that sets it alike.
+#[cargo_test]
+fn a_build_configuration_variable_is_keyed_in_the_clear() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("vendoring", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=OPENSSL_NO_VENDOR");
+                    let value = std::env::var("OPENSSL_NO_VENDOR").unwrap_or_default();
+                    println!("cargo::rustc-env=VENDOR={value}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("VENDOR")); }"#,
+        )
+        .build();
+    let value = "clear-as-day";
+    buck(&p, "build").env("OPENSSL_NO_VENDOR", value).run();
+    p.process(p.bin("vendoring"))
+        .with_stdout_data(format!("{value}\n"))
+        .run();
+    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    assert!(units.contains(value), "not in the command:\n{units}");
+}
+
 #[cargo_test]
 fn plaintext_cache_on_another_host_is_refused() {
     require_buck!();
@@ -1440,6 +1865,35 @@ fn confined_script_failing_says_so() {
         .run();
 }
 
+/// A confined script that fails says it was confined even when it hides the
+/// denial: helix's grammar fetch reports only "301 grammars failed to fetch".
+#[cargo_test]
+fn confined_script_hiding_its_denial_says_so() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("hides", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "fn main() {{ if std::fs::write({outside:?}, \"\").is_err() {{ \
+                 eprintln!(\"3 grammars failed to fetch\"); std::process::exit(1) }} }}"
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]3 grammars failed to fetch[..]")
+        .with_stderr_contains(
+            "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
+        )
+        .run();
+}
+
 /// A proc macro runs in rustc, confined as a build script is, and failing
 /// for a denial says so too.
 #[cargo_test]
@@ -1518,6 +1972,60 @@ fn sealed_build_script_cannot_read_outside_the_workspace() {
     // Unsealed, it can.
     buck(&p, "build").env("BARGO_SEAL", "off").run();
     p.process(p.bin("nosy")).with_stdout_data("first\n").run();
+}
+
+/// The values bargo seals are read by bargo, before a script starts: a
+/// sealed script, looking through all it is given, finds none of them.
+#[cargo_test]
+fn sealed_build_script_cannot_read_a_sealed_value_from_disk() {
+    if let Some(reason) = strict_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("hunter", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                use std::path::Path;
+                fn holds(dir: &Path, needle: &[u8]) -> bool {
+                    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+                    entries.flatten().any(|e| {
+                        let path = e.path();
+                        match e.file_type() {
+                            Ok(t) if t.is_dir() => holds(&path, needle),
+                            Ok(t) if t.is_file() => std::fs::read(&path)
+                                .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)),
+                            _ => false,
+                        }
+                    })
+                }
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    let needle = std::env::var("BARGO_TEST_TOKEN").unwrap_or_default();
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    let project = Path::new(&out)
+                        .ancestors()
+                        .find(|dir| dir.join("buck-out").is_dir())
+                        .unwrap();
+                    let found = !needle.is_empty() && holds(project, needle.as_bytes());
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .build();
+    for seal in ["strict", "on"] {
+        let secret = format!("sentinel-{}", nonce());
+        buck(&p, "build")
+            .env("BARGO_SEAL", seal)
+            .env("BARGO_TEST_TOKEN", &secret)
+            .run();
+        p.process(p.bin("hunter")).with_stdout_data("false\n").run();
+    }
 }
 
 #[cargo_test]
@@ -2019,6 +2527,62 @@ fn build_script_read_outside_the_workspace_is_learned() {
         observed.contains("outside.txt"),
         "the path is not recorded:\n{observed}"
     );
+}
+
+/// A script that only checks a path, as `cargo metadata` checks each
+/// member's targets, depends on what kind of file is there, not on what it
+/// holds: an edit to another member does not run it again, but a file
+/// appearing does.
+#[cargo_test]
+fn build_script_that_only_checks_a_file_ignores_its_edits() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["checker", "other"]
+                resolver = "3"
+            "#,
+        )
+        .file("checker/Cargo.toml", &basic_manifest("checker", "0.1.0"))
+        .file(
+            "checker/build.rs",
+            r#"
+                fn main() {
+                    assert!(std::fs::metadata("../other/src/main.rs").is_ok());
+                    let found = std::fs::metadata("../other/flag").is_ok();
+                    println!("cargo::rustc-env=FOUND={found}");
+                }
+            "#,
+        )
+        .file(
+            "checker/src/main.rs",
+            r#"fn main() { println!("{}", env!("FOUND")); }"#,
+        )
+        .file("other/Cargo.toml", &basic_manifest("other", "0.1.0"))
+        .file("other/src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build -p checker").run();
+    p.process(p.bin("checker"))
+        .with_stdout_data("false\n")
+        .run();
+
+    // A nonce: the cache outlives this test, and an edit seen before is a hit.
+    p.change_file(
+        "other/src/main.rs",
+        &format!("fn main() {{}}\n// {}\n", nonce()),
+    );
+    buck(&p, "build -p checker")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
+
+    p.change_file("other/flag", "");
+    buck(&p, "build -p checker").run();
+    p.process(p.bin("checker")).with_stdout_data("true\n").run();
 }
 
 /// The machine's record from another version of bargo is not carried on
@@ -4026,6 +4590,22 @@ fn daemon_started_with_other_settings_is_restarted() {
         .run();
 }
 
+/// buck2's daemon otherwise lingers 4 days after its last command: one per
+/// checkout built, each holding memory, though cargo leaves nothing running.
+#[cargo_test]
+fn an_idle_daemon_stops_by_itself() {
+    require_buck!();
+    let p = workspace("foo", "7").build();
+    let _daemon = Daemon(&p);
+    buck(&p, "build").env("BARGO_BUCK2_ARGS", "").run();
+    let mut status = p.process("buck2");
+    status.cwd(p.root().join("target/bargo")).arg("status");
+    // test-support shows `\` as `/`: status's escaped quotes read `/"`.
+    status
+        .with_stdout_contains(r#"[..]daemon_idle_timeout_s/":1800[..]"#)
+        .run();
+}
+
 #[cargo_test]
 fn buck2_is_the_default_backend() {
     require_buck!();
@@ -4584,7 +5164,30 @@ fn buck_reports_a_failed_build_script_as_the_job_queue_does() {
         .file("build.rs", "fn main() {}")
         .file("src/main.rs", "fn main() {}")
         .build();
-    same_as_job_queue(&p, &[Step::Edit("build.rs", &script), Step::Run("check")]);
+    let steps = [Step::Edit("build.rs", &script), Step::Run("check")];
+    compare_with_job_queue(&p, &steps, without_confined_note);
+}
+
+/// A transcript without the note bargo adds to a confined build script's
+/// failure: the one difference from cargo here, and a deliberate one, checked
+/// by the tests of that note.
+fn without_confined_note(transcript: &str) -> String {
+    const NOTE: &[&str] = &[
+        "note: bargo ran it without the network",
+        "help: if it needs more, and you trust it",
+    ];
+    let mut out: Vec<&str> = Vec::new();
+    for line in transcript.lines() {
+        if NOTE.iter().any(|n| line.trim_start().starts_with(n)) {
+            // The note opens with a blank line of its own.
+            if out.last().is_some_and(|l| l.trim().is_empty()) {
+                out.pop();
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    out.iter().map(|l| format!("{l}\n")).collect()
 }
 
 #[cargo_test]
@@ -5342,6 +5945,53 @@ fn build_script_s_rustc_is_the_build_s() {
     let out = std::process::Command::new(p.bin("ran")).output().unwrap();
     let out = String::from_utf8(out.stdout).unwrap();
     assert!(out.starts_with("rustc "), "{out}");
+}
+
+/// Two nightlies share a path and a `-C metadata` hash (cargo leaves the
+/// date out, and rebuilds on its fingerprint instead), so only the key can
+/// tell them apart: one's rlib given to the other is E0514.
+#[cfg(unix)]
+#[cargo_test]
+fn another_nightly_on_the_same_path_compiles_again() {
+    require_buck!();
+    let rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("rustc"))
+        .find(|rustc| rustc.is_file())
+        .expect("a `rustc` on PATH");
+    // A nightly whose date `NIGHTLY` says, compiling with the real rustc.
+    let body = format!(
+        "if [ \"$1\" = -vV ]; then\n\
+         {rustc} -vV | sed -e 's/^release: .*/release: 1.999.0-nightly/' \
+         -e \"s/^commit-date: .*/commit-date: $NIGHTLY/\"\n\
+         exit\n\
+         fi\n\
+         exec {rustc} \"$@\"",
+        rustc = rustc.display()
+    );
+    let nightly = tool_dir("nightly", &[("rustc", &body)]).join("rustc");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", &format!("// {}\n", nonce()))
+        .build();
+    let build = |inherit: &str, date: &str, ran: &str| {
+        buck(&p, "build")
+            .env("RUSTC", &nightly)
+            .env("NIGHTLY", date)
+            // cargo keeps `rustc -vV` per rustc path, which would hide the change.
+            .env("CARGO_CACHE_RUSTC_INFO", "0")
+            // As on Windows, where it is the only way.
+            .env("BARGO_ACTION_PATH", inherit)
+            .with_stderr_contains(format!("[..]Commands: 1 ({ran})[..]"))
+            .run();
+        // Only the cache can then answer for the next build.
+        buck(&p, "clean").run();
+    };
+    for inherit in ["", "inherit"] {
+        build(inherit, "2026-12-17", "cached: 0, remote: 0, local: 1");
+        build(inherit, "2026-12-17", "cached: 1, remote: 0, local: 0");
+        build(inherit, "2026-12-18", "cached: 0, remote: 0, local: 1");
+        p.change_file("src/lib.rs", &format!("// {}\n", nonce()));
+    }
 }
 
 /// rustc finds the linker, `cc`, on the shell's PATH as under cargo, and what

@@ -835,7 +835,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--script") => script = true,
             Some("--unconfined") => unconfined = true,
             // Only here to be part of the command.
-            Some("--epoch") => drop(args.next()),
+            Some("--epoch" | "--rustc") => drop(args.next()),
             Some("--unit") => unit = args.next(),
             Some("--seal") => sealed = args.next(),
             // Only for the key: see `rules.bzl`.
@@ -853,13 +853,25 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
+                let (mark, path) = match seal::checked(path) {
+                    Some(path) => (seal::CHECKED.to_string(), path),
+                    None => (String::new(), path),
+                };
                 let path = paths::normalize_path(Path::new(&expand(path)));
-                reads.push(path.to_string_lossy().into_owned());
+                reads.push(format!("{mark}{}", path.to_string_lossy()));
             }
             Some("--env") => {
                 let pair = args.next().context("--env needs KEY=VALUE")?;
                 let (key, value) = pair.split_once('=').context("--env needs KEY=VALUE")?;
                 env.push((key.to_owned(), expand(value)));
+            }
+            Some("--sealed-env") => {
+                let pair = args.next().context("--sealed-env needs KEY=SEALED")?;
+                let (key, sealed) = pair
+                    .split_once('=')
+                    .context("--sealed-env needs KEY=SEALED")?;
+                let value = super::secret_env::unseal(Path::new(project), key, sealed)?;
+                env.push((key.to_owned(), value));
             }
             Some("--apply") => {
                 let json = args.next().context("--apply needs a plan")?;
@@ -1053,6 +1065,20 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    // The values bargo seals were read above, for this action alone: on
+    // macOS the program reads none of them, its own or another's. Linux and
+    // Windows confine writes only (see the README).
+    if let Some(profile) = profile.as_mut() {
+        let real = Path::new(project).canonicalize();
+        let real = real.with_context(|| format!("failed to resolve `{project}`"))?;
+        for project in [real.as_path(), Path::new(project)] {
+            let sealed = super::secret_env::dir(project);
+            let sealed = sealed
+                .to_str()
+                .context("bargo's project path is not UTF-8")?;
+            profile.push_str(&seal::unreadable(sealed));
+        }
+    }
     #[cfg(windows)]
     let program = match confined {
         true => program,
@@ -1245,21 +1271,34 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         DENIALS.iter().any(|denial| text.contains(denial))
     };
     let failed = !output.status.success();
-    // A proc macro runs in rustc, so a compile that fails may be one denied.
-    if confined && failed && (denied(&output.stderr) || denied(&output.stdout)) {
+    // A build script's failure always earns the note: scripts often swallow
+    // the denial ("301 grammars failed to fetch"). A proc macro runs in rustc,
+    // so there only a failure that shows a denial does, or every type error
+    // would carry it.
+    if confined && failed && (script || denied(&output.stderr) || denied(&output.stdout)) {
         output.stderr.extend_from_slice(CONFINED_NOTE.as_bytes());
     }
     timing();
 
     if let (Some(unit), Some(log)) = (sealed, &witness_log) {
         let seen = seal::witnessed(Path::new(log));
-        let unlisted = seen
-            .iter()
-            .filter(|path| !seal::given(path, &given) && !reads.contains(path))
-            .filter(|path| !seal::is_bargo(Path::new(path)));
+        // A path only checked is listed by a check of it or a read: a read
+        // keys it by more than a check would.
+        let listed = |path: &String| {
+            reads.contains(path)
+                || seal::checked(path).is_some_and(|bare| reads.iter().any(|r| r == bare))
+        };
+        let unlisted = seen.iter().filter(|path| {
+            let bare = seal::checked(path).unwrap_or(path);
+            !seal::given(bare, &given) && !listed(path) && !seal::is_bargo(Path::new(bare))
+        });
         let mut unlisted: Vec<String> = unlisted.cloned().collect();
         if let Some(shell) = &shell_path {
-            unlisted.extend(sought_tools(&seen, &tools, shell));
+            // A tool is sought by a check along PATH as much as by a run.
+            let bare = seen
+                .iter()
+                .map(|path| seal::checked(path).unwrap_or(path).to_owned());
+            unlisted.extend(sought_tools(&bare.collect(), &tools, shell));
         }
         if !unlisted.is_empty() {
             // Not kept: the command did not name these paths, so its cache

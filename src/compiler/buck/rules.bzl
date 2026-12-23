@@ -45,7 +45,7 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
     deps = ctx.attrs.deps
     # Everything but the outputs goes in a file: a big crate's command
     # overflows Windows' 32 KiB command line. JSON, as arguments hold newlines.
-    args = ["--epoch", ctx.attrs.epoch, "--unit", ctx.attrs.name]
+    args = ["--epoch", ctx.attrs.epoch, "--rustc", ctx.attrs.rustc, "--unit", ctx.attrs.name]
     if ctx.attrs.unconfined:
         args.append("--unconfined")
     if ctx.attrs.script:
@@ -85,6 +85,8 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--cwd", _resolve(ctx.attrs.cwd, deps)]
     for key, parts in ctx.attrs.env.items():
         args += ["--env", cmd_args(key + "=", _resolve(parts, deps), delimiter = "")]
+    for key, sealed in ctx.attrs.sealed_env.items():
+        args += ["--sealed-env", key + "=" + sealed]
     args += ["--", _resolve(ctx.attrs.program, deps)]
     for parts in ctx.attrs.args:
         args.append(_resolve(parts, deps))
@@ -96,7 +98,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd,
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
-        allow_cache_upload = True,
+        # A script given a value that is no one else's to see, and whatever
+        # is built from what it made, runs here and is never uploaded.
+        local_only = ctx.attrs.private,
+        allow_cache_upload = not ctx.attrs.private,
         env = _SIDE,
     )
     return [
@@ -118,6 +123,11 @@ bargo_unit = rule(
         # A rustdoc run rather than a rustc one.
         "doc": attrs.bool(default = False),
         "env": attrs.dict(attrs.string(), attrs.list(_PART), sorted = True, default = {}),
+        # Variables whose values are not in the command: each by the HMAC its
+        # value is keyed by, which the action reads it from (`secret_env.rs`).
+        "sealed_env": attrs.dict(attrs.string(), attrs.string(), sorted = True, default = {}),
+        # Run here and never uploaded: see `private_units` in mod.rs.
+        "private": attrs.bool(default = False),
         "program": attrs.list(_PART),
         # Documented crates a documentation unit links to: rustdoc links to
         # a crate's pages only if its directory exists in the output.
@@ -128,6 +138,8 @@ bargo_unit = rule(
         "seed": attrs.option(attrs.list(_PART), default = None),
         # Retires cache entries written by earlier versions of bargo.
         "epoch": attrs.string(),
+        # The build's rustc (a hash of `rustc -vV`): only for the key.
+        "rustc": attrs.string(),
         # Runs the action unconfined (`BARGO_CONFINE=off`, or its package
         # named by `BARGO_UNCONFINED`); in its key, so a confined build never
         # takes what an unconfined one made.
@@ -180,8 +192,11 @@ def bargo_units(graph):
             bargo = graph["bargo"],
             deps = [":" + dep for dep in unit["deps"]],
             epoch = graph["epoch"],
+            rustc = graph["rustc"],
             unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
+            sealed_env = unit.get("sealed_env", {}),
+            private = unit.get("private", False),
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),
             linked = unit.get("linked") or [],
