@@ -300,8 +300,13 @@ impl Values {
     /// killed left, if no other build runs.
     pub(super) fn hold(project: &Path) -> CargoResult<Self> {
         let path = project.join(LOCK);
-        let lock = File::create(&path)
-            .with_context(|| format!("failed to create `{}`", path.display()))?;
+        // Not truncated: on Windows that is a write, which another build's
+        // lock denies.
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let lock = options
+            .open(&path)
+            .with_context(|| format!("failed to open `{}`", path.display()))?;
         let dir = project.join(DIR);
         remove_unused(&dir, &lock)?;
         // Waits only while another build removes the values.
@@ -673,6 +678,16 @@ mod tests {
         assert_eq!(unseal(project, "X", &hex).unwrap(), "v", "still in use");
         theirs.clear().unwrap();
         assert!(!project.join(DIR).exists());
+    }
+
+    /// Truncating is a write, which another build's lock denies on Windows.
+    #[test]
+    fn a_build_that_starts_does_not_write_to_the_lock() {
+        let project = tempfile::tempdir().unwrap();
+        let lock = project.path().join(LOCK);
+        std::fs::write(&lock, "kept").unwrap();
+        Values::hold(project.path()).unwrap().clear().unwrap();
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "kept");
     }
 
     #[test]
