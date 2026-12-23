@@ -536,6 +536,85 @@ fn compile_error_is_reported() {
         .run();
 }
 
+/// A script may read what another wrote, by the path in a `DEP_*` variable,
+/// as tauri's reads the list of files its plugins' scripts made. The copy it
+/// reads is this checkout's alone, so nothing it makes names that.
+#[cargo_test]
+fn a_script_reads_the_paths_another_script_wrote() {
+    require_buck!();
+    let lists = |name: &str| {
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                r#"
+                    [package]
+                    name = "reads"
+                    version = "0.1.0"
+                    edition = "2024"
+
+                    [dependencies]
+                    lists = { path = "lists" }
+                "#,
+            )
+            .file(
+                "build.rs",
+                r#"
+                    fn main() {
+                        let list = std::env::var("DEP_LISTS_FILE").unwrap();
+                        let path = std::fs::read_to_string(&list).unwrap();
+                        let text = std::fs::read_to_string(&path).expect(&path);
+                        println!("cargo::rustc-env=TEXT={}", text.trim());
+                        println!("cargo::rustc-env=LIST={list}");
+                    }
+                "#,
+            )
+            .file(
+                "src/main.rs",
+                r#"
+                    fn main() { println!("{} {}", env!("TEXT"), env!("LIST")); }
+                "#,
+            )
+            .file(
+                "lists/Cargo.toml",
+                r#"
+                    [package]
+                    name = "lists"
+                    version = "0.1.0"
+                    edition = "2024"
+                    links = "lists"
+                "#,
+            )
+            .file(
+                "lists/build.rs",
+                r#"
+                    fn main() {
+                        let file = format!("{}/list.txt", std::env::var("OUT_DIR").unwrap());
+                        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                        let data = format!("{dir}/data.txt");
+                        std::fs::write(&file, data).unwrap();
+                        println!("cargo::metadata=FILE={file}");
+                    }
+                "#,
+            )
+            .file("lists/data.txt", "listed\n")
+            .file("lists/src/lib.rs", "")
+            .build()
+    };
+    for name in ["a", "b"] {
+        let p = lists(name);
+        let mut build = buck(&p, "build -v");
+        if name == "b" {
+            build.with_stderr_contains("[..]cached: [..]local: 0)[..]");
+        }
+        build.run();
+        let ran = p.process(p.bin("reads")).run();
+        let said = String::from_utf8(ran.stdout).unwrap();
+        assert!(said.starts_with("listed "), "{said}");
+        assert!(said.contains("/buck-out/v2/"), "{said}");
+    }
+}
+
 /// A package whose build script generates code, sets a cfg and sets an env var.
 fn with_build_script(name: &str) -> ProjectBuilder {
     project()
