@@ -35,6 +35,7 @@ use landlock::{
 use serde::{Deserialize, Serialize};
 
 use super::apply::Plan;
+use super::checkout;
 #[cfg(windows)]
 use super::restricted;
 use super::seal;
@@ -124,7 +125,7 @@ impl Roots {
 /// A path as a string literal spells it, each `\` doubled: how generated
 /// code on Windows names a file (`include_bytes!("C:\\...")`). `None` where
 /// that is the path itself.
-fn escaped(path: &str) -> Option<String> {
+pub(super) fn escaped(path: &str) -> Option<String> {
     path.contains('\\').then(|| path.replace('\\', r"\\"))
 }
 
@@ -729,6 +730,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut strict = false;
     let mut reads = Vec::new();
     let mut tools = Vec::new();
+    let mut keyed_by_checkout = false;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
@@ -766,6 +768,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                     .context("--read needs PATH=IDENTITY")?;
                 if let Some(name) = tool_name(path) {
                     tools.push(name.to_owned());
+                    continue;
+                }
+                if path == checkout::CHECKOUT {
+                    keyed_by_checkout = true;
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
@@ -1226,9 +1232,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             return Ok(1);
         }
     }
-    if let (Some(unit), Some(package)) = (&unit, package.filter(|_| output.status.success())) {
-        let at = Path::new(cwd.as_deref().unwrap_or(root));
-        let unlisted = outside_package(&out, at, &roots, Path::new(&package), &reads)?;
+    if let Some(unit) = unit.filter(|_| !script && output.status.success()) {
+        let mut unlisted = Vec::new();
+        if let Some(package) = &package {
+            let at = Path::new(cwd.as_deref().unwrap_or(root));
+            unlisted = outside_package(&out, at, &roots, Path::new(package), &reads)?;
+        }
+        if !keyed_by_checkout && checkout::named_by(&out, &roots, package.is_some())? {
+            unlisted.push(checkout::CHECKOUT.to_owned());
+        }
         if !unlisted.is_empty() {
             // As a script's: not kept, the command not naming them.
             let mut err = std::io::stderr().lock();

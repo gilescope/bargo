@@ -615,6 +615,143 @@ fn a_script_reads_the_paths_another_script_wrote() {
     }
 }
 
+/// A package `named` whose program, test and build script each keep a path
+/// into the checkout: by `env!`, by `cargo::rustc-env`, and by a proc macro.
+fn names_its_checkout(name: &str, nonce: u32) -> Project {
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["here"]
+
+                [package]
+                name = "named"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                here = { path = "here" }
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    println!("cargo::rustc-env=DATA={dir}/data.txt");
+                }
+            "#,
+        )
+        .file("data.txt", "mine")
+        .file(
+            "src/lib.rs",
+            &format!("pub const N: u32 = {nonce}; pub fn n() -> u32 {{ N }}"),
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", env!("DATA"), named::n()); }"#,
+        )
+        .file(
+            "src/bin/by_macro.rs",
+            r#"fn main() { println!("{}", here::here!()); }"#,
+        )
+        .file(
+            "tests/reads.rs",
+            r#"
+                #[test]
+                fn reads_its_own() {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    assert_eq!(env!("CARGO_MANIFEST_DIR"), dir);
+                    assert!(env!("CARGO_BIN_EXE_named").starts_with(&dir));
+                    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt");
+                    assert_eq!(std::fs::read_to_string(data).unwrap(), "mine");
+                    assert!(named::n() > 0);
+                }
+            "#,
+        )
+        .file(
+            "here/Cargo.toml",
+            r#"
+                [package]
+                name = "here"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "here/src/lib.rs",
+            r#"
+                #[proc_macro]
+                pub fn here(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                    format!("{dir:?}").parse().unwrap()
+                }
+            "#,
+        )
+        .build()
+}
+
+/// A crate with the checkout's path built in (`env!("CARGO_MANIFEST_DIR")`)
+/// is this checkout's alone: from the cache, a test would read, and write,
+/// the files of the checkout that built it. What does not name the checkout
+/// is still shared, the same package's library included.
+#[cargo_test]
+fn a_test_reads_the_files_of_its_own_checkout() {
+    require_buck!();
+    let nonce = (nonce() % 1_000_000_000 + 1) as u32;
+    let a = names_its_checkout("a", nonce);
+    buck(&a, "test --test reads").run();
+    let b = names_its_checkout("b", nonce);
+    // Not `b`'s to read.
+    a.change_file("data.txt", "another checkout's");
+    // The proc macro, the script's crate and run, and the library are
+    // shared; both programs and the test name the checkout.
+    buck(&b, "test --test reads")
+        .with_stderr_contains("[..]Commands: 7 (cached: 4, remote: 0, local: 3)[..]")
+        .run();
+    // Its own are kept.
+    buck(&b, "test --test reads -v")
+        .with_stderr_contains("[FRESH] named v0.1.0 ([ROOT]/b)")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+}
+
+/// As [`a_test_reads_the_files_of_its_own_checkout`], for a path a build
+/// script passes on.
+#[cargo_test]
+fn a_path_from_a_build_script_is_in_its_own_checkout() {
+    require_buck!();
+    let nonce = (nonce() % 1_000_000_000 + 1) as u32;
+    for name in ["a", "b"] {
+        let p = names_its_checkout(name, nonce);
+        buck(&p, "build --bin named").run();
+        p.process(p.bin("named"))
+            .with_stdout_data(format!("[ROOT]/{name}/data.txt {nonce}\n"))
+            .run();
+    }
+}
+
+/// As [`a_test_reads_the_files_of_its_own_checkout`], for a path a proc
+/// macro writes into the crate, as `rust-embed` does: rustc's dep-info does
+/// not say that it did.
+#[cargo_test]
+fn a_path_from_a_proc_macro_is_in_its_own_checkout() {
+    require_buck!();
+    let nonce = (nonce() % 1_000_000_000 + 1) as u32;
+    for name in ["a", "b"] {
+        let p = names_its_checkout(name, nonce);
+        buck(&p, "build --bin by_macro").run();
+        p.process(p.bin("by_macro"))
+            .with_stdout_data(format!("[ROOT]/{name}\n"))
+            .run();
+    }
+}
+
 /// A package whose build script generates code, sets a cfg and sets an env var.
 fn with_build_script(name: &str) -> ProjectBuilder {
     project()
