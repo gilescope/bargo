@@ -27,8 +27,10 @@ use crate::util::errors::CargoResult;
 /// was learned: `@CHECKOUT@=<digest of its path>`.
 pub(super) const CHECKOUT: &str = "@CHECKOUT@";
 
-/// Debug information names where a program was linked, not where it looks.
-const DEBUG_INFO: &[&str] = &["pdb", "dwp"];
+/// Written beside a program, and never read by it: debug information, and
+/// the exports file MSVC's linker makes with a DLL. They name where it was
+/// linked, not where it looks.
+const BESIDE: &[&str] = &["pdb", "dwp", "exp"];
 
 /// How much of an output is read at a time.
 const CHUNK: usize = 1 << 20;
@@ -66,7 +68,7 @@ pub(super) fn named_by(out: &Path, roots: &Roots, own: bool) -> CargoResult<Opti
             if let Some(var) = in_env(&paths::read(&path)?, &paths) {
                 return Ok(Some(format!("`env!` reads `{var}`")));
             }
-        } else if path.is_file() && !extension.is_some_and(|x| DEBUG_INFO.contains(&x)) {
+        } else if path.is_file() && !extension.is_some_and(|x| BESIDE.contains(&x)) {
             outputs.push(path);
         }
     }
@@ -192,6 +194,26 @@ mod tests {
         assert!(!found("/home/me/a/target/bargo"));
         assert!(!found("/home/me/b"));
         assert!(!found(""));
+    }
+
+    #[test]
+    fn a_side_file_of_the_linker_s_does_not_count() {
+        let out = std::env::temp_dir().join(format!("bargo-checkout-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let roots = Roots {
+            project: "/home/me/a/target/bargo".to_owned(),
+            workspace: "/home/me/a".to_owned(),
+        };
+        let mut found = Vec::new();
+        for name in ["x.dll.exp", "x.pdb", "x.dll"] {
+            let file = out.join(name);
+            std::fs::write(&file, "cwd\0/home/me/a\0exe").unwrap();
+            found.push(named_by(&out, &roots, true).unwrap());
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::remove_dir(&out).unwrap();
+        let dll = "`x.dll` holds `cwd./home/me/a.exe`".to_owned();
+        assert_eq!(found, [None, None, Some(dll)]);
     }
 
     #[test]
