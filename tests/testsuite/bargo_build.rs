@@ -705,7 +705,17 @@ fn a_test_reads_the_files_of_its_own_checkout() {
     require_buck!();
     let nonce = (nonce() % 1_000_000_000 + 1) as u32;
     let a = names_its_checkout("a", nonce);
-    buck(&a, "test --test reads").run();
+    // Whichever crates name the checkout, and by what.
+    let learned =
+        |krate: &str, by: &str| format!("[..]Learned `named` ({krate}) names this checkout: {by}");
+    buck(&a, "test --test reads -v")
+        .with_stderr_contains(learned("test \"reads\" test", "`env!` reads [..]"))
+        .with_stderr_contains(learned("bin \"named\"", "`env!` reads `DATA`"))
+        .with_stderr_contains(learned("bin \"by_macro\"", "`by_macro[..]` holds `[..]`"))
+        .with_stderr_does_not_contain("[..]Learned `named` (lib)[..]")
+        .with_stderr_does_not_contain("[..]Learned `named` (build script)[..]")
+        .with_stderr_does_not_contain("[..]Learned `here`[..]")
+        .run();
     let b = names_its_checkout("b", nonce);
     // Not `b`'s to read.
     a.change_file("data.txt", "another checkout's");

@@ -1238,8 +1238,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let at = Path::new(cwd.as_deref().unwrap_or(root));
             unlisted = outside_package(&out, at, &roots, Path::new(package), &reads)?;
         }
-        if !keyed_by_checkout && checkout::named_by(&out, &roots, package.is_some())? {
-            unlisted.push(checkout::CHECKOUT.to_owned());
+        if !keyed_by_checkout
+            && let Some(how) = checkout::named_by(&out, &roots, package.is_some())?
+        {
+            unlisted.push(format!("{}{how}", checkout::CHECKOUT));
         }
         if !unlisted.is_empty() {
             // As a script's: not kept, the command not naming them.

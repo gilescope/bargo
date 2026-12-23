@@ -840,8 +840,15 @@ fn learn_reads(
         let id = unit.pkg.package_id();
         let script = unit.mode.is_run_custom_build();
         let key = crate_key(unit);
-        if paths.remove(checkout::CHECKOUT) && lock.learn_checkout(id, key.clone()) {
-            let names = format!("`{}` ({key}) names this checkout", id.name());
+        let how = paths
+            .iter()
+            .find_map(|p| p.strip_prefix(checkout::CHECKOUT))
+            .map(|how| how.replace(action::ROOT, "."));
+        paths.retain(|p| !p.starts_with(checkout::CHECKOUT));
+        if let Some(how) = how
+            && lock.learn_checkout(id, key.clone())
+        {
+            let names = format!("`{}` ({key}) names this checkout: {how}", id.name());
             gctx.shell()
                 .verbose(|shell| shell.status("Learned", &names))?;
             named += 1;

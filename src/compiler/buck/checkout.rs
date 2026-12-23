@@ -32,6 +32,9 @@ const DEBUG_INFO: &[&str] = &["pdb", "dwp"];
 
 /// How much of an output is read at a time.
 const CHUNK: usize = 1 << 20;
+/// How much of what is around a path is shown, before it and from it.
+const BEFORE: usize = 40;
+const AFTER: usize = 160;
 
 /// `CHECKOUT`'s read for the workspace at `root`.
 pub(super) fn read(root: &Path) -> String {
@@ -48,10 +51,10 @@ pub(super) fn too_short(root: &Path) -> bool {
     root.components().filter(named).count() < 2
 }
 
-/// Whether the crate rustc wrote to `out` names the checkout, by a variable
-/// `env!` read or, if `own`, for a crate of the workspace, by what is in it:
-/// rustc does not say what a proc macro read.
-pub(super) fn named_by(out: &Path, roots: &Roots, own: bool) -> CargoResult<bool> {
+/// How the crate rustc wrote to `out` names the checkout, if it does: by a
+/// variable `env!` read or, if `own`, for a crate of the workspace, by what
+/// is in it, as rustc does not say what a proc macro read.
+pub(super) fn named_by(out: &Path, roots: &Roots, own: bool) -> CargoResult<Option<String>> {
     let paths = Paths::new(roots);
     let mut outputs = Vec::new();
     for entry in
@@ -60,8 +63,8 @@ pub(super) fn named_by(out: &Path, roots: &Roots, own: bool) -> CargoResult<bool
         let path = entry?.path();
         let extension = path.extension().and_then(|x| x.to_str());
         if extension == Some("d") {
-            if in_env(&paths::read(&path)?, &paths) {
-                return Ok(true);
+            if let Some(var) = in_env(&paths::read(&path)?, &paths) {
+                return Ok(Some(format!("`env!` reads `{var}`")));
             }
         } else if path.is_file() && !extension.is_some_and(|x| DEBUG_INFO.contains(&x)) {
             outputs.push(path);
@@ -69,23 +72,36 @@ pub(super) fn named_by(out: &Path, roots: &Roots, own: bool) -> CargoResult<bool
     }
     for path in outputs.iter().filter(|_| own) {
         let file = paths::open(path)?;
-        if paths
+        let found = paths
             .in_stream(file, CHUNK)
-            .with_context(|| format!("failed to read `{}`", path.display()))?
-        {
-            return Ok(true);
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+        if let Some(text) = found {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            return Ok(Some(format!("`{name}` holds `{text}`")));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
-/// Whether a variable dep-info says `env!` read names the checkout.
-fn in_env(dep_info: &str, paths: &Paths) -> bool {
+/// The text around `at`, on one line: enough to tell what wrote it.
+fn around(text: &[u8], at: usize) -> String {
+    let text = &text[at.saturating_sub(BEFORE)..text.len().min(at + AFTER)];
+    let shown = |b: &u8| match b {
+        b'`' => '.',
+        b if b.is_ascii_graphic() || *b == b' ' => char::from(*b),
+        _ => '.',
+    };
+    text.iter().map(shown).collect()
+}
+
+/// The first variable dep-info says `env!` read that names the checkout.
+fn in_env<'a>(dep_info: &'a str, paths: &Paths) -> Option<&'a str> {
     let read = dep_info
         .lines()
         .filter_map(|l| l.strip_prefix("# env-dep:"));
     read.filter_map(|var| var.split_once('='))
-        .any(|(_, value)| paths.in_bytes(value.as_bytes()))
+        .find(|(_, value)| paths.find(value.as_bytes(), value.len()).is_some())
+        .map(|(name, _)| name)
 }
 
 /// The checkout's path, and bargo's project's, in each way they are spelled.
@@ -98,16 +114,18 @@ impl Paths {
         Paths(std::iter::once(plain).chain(spelled).collect())
     }
 
-    /// Whether `text` names the checkout anywhere but in bargo's project.
-    fn in_bytes(&self, text: &[u8]) -> bool {
-        self.0.iter().any(|(checkout, project)| {
+    /// Where in `text`, before `end`, the checkout is named, anywhere but in
+    /// bargo's project.
+    fn find(&self, text: &[u8], end: usize) -> Option<usize> {
+        self.0.iter().find_map(|(checkout, project)| {
             memmem::find_iter(text, checkout.as_bytes())
-                .any(|at| !text[at..].starts_with(project.as_bytes()))
+                .take_while(|at| *at < end)
+                .find(|at| !text[*at..].starts_with(project.as_bytes()))
         })
     }
 
-    /// As [`Paths::in_bytes`], reading `chunk` bytes at a time.
-    fn in_stream(&self, mut file: impl Read, chunk: usize) -> std::io::Result<bool> {
+    /// As [`Paths::find`], reading `chunk` bytes at a time: what is around it.
+    fn in_stream(&self, mut file: impl Read, chunk: usize) -> std::io::Result<Option<String>> {
         // A path cut short by the end of what was read is looked for again
         // with the next: too short, a project's looks like the checkout's.
         let longest = self.0.iter().map(|(c, p)| c.len().max(p.len())).max();
@@ -116,16 +134,12 @@ impl Paths {
         loop {
             let read = (&mut file).take(chunk as u64).read_to_end(&mut text)?;
             if read == 0 {
-                return Ok(self.in_bytes(&text));
+                let found = self.find(&text, text.len());
+                return Ok(found.map(|at| around(&text, at)));
             }
             let whole = text.len().saturating_sub(longest);
-            let found = self.0.iter().any(|(checkout, project)| {
-                memmem::find_iter(&text, checkout.as_bytes())
-                    .take_while(|at| *at < whole)
-                    .any(|at| !text[at..].starts_with(project.as_bytes()))
-            });
-            if found {
-                return Ok(true);
+            if let Some(at) = self.find(&text, whole) {
+                return Ok(Some(around(&text, at)));
             }
             text.drain(..whole);
         }
@@ -147,7 +161,7 @@ mod tests {
     fn a_variable_env_read_names_the_checkout() {
         let named = |value: &str| {
             let text = format!("out/x.d: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:{value}\n");
-            in_env(&text, &paths())
+            in_env(&text, &paths()).is_some()
         };
         assert!(named("CARGO_MANIFEST_DIR=/home/me/a/member"));
         assert!(named("DATA=x=/home/me/a"));
@@ -156,14 +170,17 @@ mod tests {
         // Not set when `env!`'s sister `option_env!` looked.
         assert!(!named("UNSET"));
         // A source's path is not in the crate.
-        assert!(!in_env("out/x.d: /home/me/a/src/lib.rs\n", &paths()));
+        assert!(in_env("out/x.d: /home/me/a/src/lib.rs\n", &paths()).is_none());
     }
 
     #[test]
     fn a_path_across_two_reads_of_an_output_is_found() {
         let found = |text: &str| {
             let all: Vec<bool> = (1..=text.len() + 1)
-                .map(|chunk| paths().in_stream(text.as_bytes(), chunk).unwrap())
+                .map(|chunk| {
+                    let found = paths().in_stream(text.as_bytes(), chunk);
+                    found.unwrap().is_some()
+                })
                 .collect();
             assert!(all.iter().all(|f| *f == all[0]), "{text}: {all:?}");
             all[0]
