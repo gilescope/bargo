@@ -224,6 +224,12 @@ pub(super) fn confinement(writes: &[Write], ports: &[u16]) -> String {
     rules
 }
 
+/// A rule denying every read under `path`: after the others, as the last
+/// rule that matches wins.
+pub(super) fn unreadable(path: &str) -> String {
+    format!("(deny file-read* (subpath \"{}\"))\n", quote(path))
+}
+
 /// A `sandbox-exec` profile that denies every read except the system,
 /// everything under `subpaths`, and exactly the paths in `literals`. The
 /// directories in `searched` can be looked at, but not into.

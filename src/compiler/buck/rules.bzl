@@ -89,10 +89,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         cmd,
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
-        # A script given a value that is no one else's to see runs here, and
-        # its result stays here: no executor or cache elsewhere sees it.
-        local_only = bool(ctx.attrs.sealed_env),
-        allow_cache_upload = not ctx.attrs.sealed_env,
+        # A script given a value that is no one else's to see, and whatever
+        # is built from what it made, runs here and is never uploaded.
+        local_only = ctx.attrs.private,
+        allow_cache_upload = not ctx.attrs.private,
     )
     return [
         DefaultInfo(default_output = out, sub_targets = {"stderr": [DefaultInfo(default_output = stderr)]}),
@@ -116,6 +116,8 @@ bargo_unit = rule(
         # Variables whose values are not in the command: each by the HMAC its
         # value is keyed by, which the action reads it from (`secret_env.rs`).
         "sealed_env": attrs.dict(attrs.string(), attrs.string(), sorted = True, default = {}),
+        # Run here and never uploaded: see `private_units` in mod.rs.
+        "private": attrs.bool(default = False),
         "program": attrs.list(_PART),
         # Documented crates a documentation unit links to: rustdoc links to
         # a crate's pages only if its directory exists in the output.
@@ -184,6 +186,7 @@ def bargo_units(graph):
             unconfined = graph.get("unconfined", False) or unit.get("unconfined", False),
             env = unit["env"],
             sealed_env = unit.get("sealed_env", {}),
+            private = unit.get("private", False),
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),
             linked = unit.get("linked") or [],

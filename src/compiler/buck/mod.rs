@@ -561,6 +561,10 @@ fn build(
             output.with_context(|| format!("buck2 reported no output for unit `{name}`"))
         };
 
+        // Set, and not given to the script this round, as every one
+        // `given_unnamed` is, and every one each action is given.
+        let given = |var: &str| secret_env::given_unnamed(var) || FORWARDED_ENV.contains(&var);
+        let withheld = |var: &str| gctx.get_env(var).is_ok() && !given(var);
         // What every script printed, as cargo parses it.
         let mut scripts = Vec::new();
         let mut again = false;
@@ -584,7 +588,7 @@ fn build(
                 if let Some(parsed) = parsed {
                     let learned =
                         lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
-                    if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+                    if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                         again = true;
                     }
                 }
@@ -601,7 +605,7 @@ fn build(
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
             let learned = lock.learn_env(unit.pkg.package_id(), &parsed.rerun_if_env_changed);
-            if learned.iter().any(|var| gctx.get_env(var).is_ok()) && rerun.insert(name) {
+            if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
             scripts.push((name, unit, project.join(out), parsed));
@@ -1238,6 +1242,58 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
     found
 }
 
+/// The variables `id`'s build script is given, and keyed by: every one set
+/// that says how native code is built (`given_unnamed`), whether or not it
+/// names it, and any other it names. A script may read one before it names
+/// it, or never name it (cc before 1.0.74): given all, it runs once, as under
+/// cargo. Keyed by all, its result is the same in every checkout on a
+/// machine, and on every machine built from one image. The cost: changing
+/// one, `PKG_CONFIG_PATH` say, runs every script again.
+fn script_env(public: &BTreeSet<&str>, lock: &Learned, id: PackageId) -> BTreeSet<String> {
+    public
+        .iter()
+        .copied()
+        .chain(lock.env(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The units that run a script given a sealed value, and every unit built,
+/// directly or through others, from what one printed or wrote: each could
+/// hold the value, so none is run elsewhere or uploaded. (Documentation
+/// chained after one of them is added by the caller.)
+fn private_units<'a>(
+    runner: &BuildRunner<'_, '_>,
+    units: impl Iterator<Item = &'a Unit>,
+    seals: impl Fn(&Unit) -> bool,
+) -> BTreeSet<Unit> {
+    fn walk(
+        runner: &BuildRunner<'_, '_>,
+        unit: &Unit,
+        seals: &dyn Fn(&Unit) -> bool,
+        seen: &mut BTreeMap<Unit, bool>,
+    ) -> bool {
+        if let Some(private) = seen.get(unit) {
+            return *private;
+        }
+        seen.insert(unit.clone(), false);
+        let mut private = seals(unit);
+        for dep in runner.unit_deps(unit) {
+            private |= walk(runner, &dep.unit, seals, seen);
+        }
+        seen.insert(unit.clone(), private);
+        private
+    }
+    let mut seen = BTreeMap::new();
+    for unit in units {
+        walk(runner, unit, &seals, &mut seen);
+    }
+    seen.into_iter()
+        .filter(|(_, p)| *p)
+        .map(|(u, _)| u)
+        .collect()
+}
+
 /// Every unit to build, under a name that is the same in every checkout.
 fn named_units<'a>(runner: &'a BuildRunner<'_, '_>) -> CargoResult<BTreeMap<String, &'a Unit>> {
     let mut units = BTreeMap::new();
@@ -1448,11 +1504,44 @@ fn export(
     let mut tools_found = BTreeMap::from([("rustc".to_owned(), rustc_identity.clone())]);
     // Made only once a script reads a variable that is not public.
     let project = project_dir(runner);
-    let mut sealer: Option<secret_env::Sealed> = None;
+    let mut sealer: Option<secret_env::Sealer> = None;
     // Named, rustup does not go looking for a `rust-toolchain` file in
     // every directory above the one a tool runs in.
     if let Some(toolchain) = toolchain {
         base_env.insert("RUSTUP_TOOLCHAIN".to_owned(), json!([toolchain]));
+    }
+
+    // What every script is given: found once, not once a script.
+    let given_unnamed: BTreeSet<&str> = gctx
+        .env()
+        .map(|(k, _)| k)
+        .filter(|k| secret_env::given_unnamed(k))
+        .collect();
+    // Not public, and not one bargo gives every action itself, as it does
+    // `HOME` and `PATH` out of the key: what a script naming it is given
+    // from a private file.
+    let sealed = |k: &str| !secret_env::is_public(k) && !FORWARDED_ENV.contains(&k);
+    let seals = |unit: &Unit| {
+        if !unit.mode.is_run_custom_build() {
+            return false;
+        }
+        let mut names = lock.env(unit.pkg.package_id());
+        names.any(|k| gctx.get_env(k).is_ok() && sealed(k))
+    };
+    let mut private = match units.values().any(|unit| seals(unit)) {
+        true => private_units(runner, units.values().copied(), seals),
+        false => BTreeSet::new(),
+    };
+    // A page of documentation starts from a copy of the one before it.
+    let chained = docs.mode == doc::Mode::Chained;
+    for chain in docs.order.values().filter(|_| chained) {
+        let mut after = false;
+        for unit in chain.iter().map(|name| units[*name]) {
+            after |= private.contains(unit);
+            if after {
+                private.insert(unit.clone());
+            }
+        }
     }
 
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
@@ -1541,14 +1630,21 @@ fn export(
         // A value is in the command only if it is no secret: any other is
         // keyed by its HMAC, and read by the action from a private file.
         let mut sealed_env = BTreeMap::new();
-        for key in lock.env(unit.pkg.package_id()).filter(|_| script) {
+        let names = if script {
+            script_env(&given_unnamed, lock, unit.pkg.package_id())
+        } else {
+            BTreeSet::new()
+        };
+        for key in &names {
+            let key = key.as_str();
             if let Ok(value) = gctx.get_env(key) {
                 if secret_env::is_public(key) {
                     env.insert(key.to_owned(), json!([value]));
-                } else {
-                    let sealer = match &sealer {
+                } else if sealed(key) {
+                    // One bargo gives every action is in the clear already.
+                    let sealer = match &mut sealer {
                         Some(sealer) => sealer,
-                        None => sealer.insert(secret_env::Sealed::new(gctx, &project)?),
+                        None => sealer.insert(secret_env::Sealer::new(gctx, &project)?),
                     };
                     sealed_env.insert(key.to_owned(), sealer.seal(key, value)?);
                 }
@@ -1796,6 +1892,7 @@ fn export(
             "seed": seed,
             "linked": docs.linked.get(*name),
             "unconfined": unconfined.contains(&unit.pkg.package_id()),
+            "private": private.contains(unit),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -1804,7 +1901,11 @@ fn export(
         }
         exported.push(full);
     }
-    exported.extend(docs.merge_units(runner, units, &base_env)?);
+    exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
+    match &sealer {
+        Some(sealer) => sealer.prune()?,
+        None => secret_env::prune_all(&project)?,
+    }
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
@@ -2416,31 +2517,7 @@ fn const_random_seed(gctx: &GlobalContext) -> CargoResult<String> {
 /// 32 random bytes as hex, made once for this machine in the cargo home as
 /// `file`, readable by its owner alone.
 fn machine_secret(gctx: &GlobalContext, file: &str) -> CargoResult<String> {
-    let path = gctx.cargo_home().as_path_unlocked().join(file);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let seed = match options.open(&path) {
-        Ok(mut file) => {
-            let seed = hex::encode(rand::random::<[u8; 32]>());
-            std::io::Write::write_all(&mut file, seed.as_bytes())
-                .and_then(|()| file.sync_all())
-                .with_context(|| format!("failed to write `{}`", path.display()))?;
-            seed
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => paths::read(&path)?,
-        Err(e) => return Err(e).with_context(|| format!("failed to make `{}`", path.display())),
-    };
-    let seed = seed.trim().to_owned();
-    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!(
-            "`{}` is not a seed: expected 64 hex digits, as bargo writes\n\
-             help: remove it, and bargo will make a new one",
-            path.display()
-        );
-    }
-    Ok(seed)
+    secret_env::secret_at(&gctx.cargo_home().as_path_unlocked().join(file))
 }
 
 /// Where the cache is and how to reach it.

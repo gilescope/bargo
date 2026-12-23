@@ -976,6 +976,20 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let profile = profile.get_or_insert_with(|| seal::ALLOW_ALL.to_owned());
         profile.push_str(&seal::confinement(writes, &fix_ports));
     }
+    // The values bargo seals were read above, for this action alone: on
+    // macOS the program reads none of them, its own or another's. Linux and
+    // Windows confine writes only (see the README).
+    if let Some(profile) = profile.as_mut() {
+        let real = Path::new(project).canonicalize();
+        let real = real.with_context(|| format!("failed to resolve `{project}`"))?;
+        for project in [real.as_path(), Path::new(project)] {
+            let sealed = super::secret_env::dir(project);
+            let sealed = sealed
+                .to_str()
+                .context("bargo's project path is not UTF-8")?;
+            profile.push_str(&seal::unreadable(sealed));
+        }
+    }
     #[cfg(windows)]
     let program = match confined {
         true => program,
