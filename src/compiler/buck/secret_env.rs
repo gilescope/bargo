@@ -274,9 +274,15 @@ impl Sealer {
             .with_context(|| format!("failed to make a file in `{}`", self.dir.display()))?;
         std::io::Write::write_all(&mut tmp, value.as_bytes())
             .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
-        // Another build's file holds the same value: either may stay.
-        tmp.persist(&path)
-            .with_context(|| format!("failed to write `{}`", path.display()))?;
+        // Another build's file holds the same value, and stays: on Windows it
+        // cannot be replaced while an action has it open.
+        match tmp.persist_noclobber(&path) {
+            Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => {
+                let failed = || format!("failed to write `{}`", path.display());
+                return Err(e.error).with_context(failed);
+            }
+            _ => {}
+        }
         self.sealed.insert(sealed.clone());
         Ok(sealed)
     }
@@ -665,6 +671,21 @@ mod tests {
             !err.contains("gone") && err.contains("failed to read"),
             "{err}"
         );
+    }
+
+    /// Windows refuses to replace a file another build has open.
+    #[test]
+    fn a_value_another_build_wrote_is_not_written_again() {
+        let project = tempfile::tempdir().unwrap();
+        let hex = sealer(project.path()).seal("X", "v").unwrap();
+        let path = project.path().join(DIR).join(&hex);
+        let then = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(&path, then).unwrap();
+        assert_eq!(sealer(project.path()).seal("X", "v").unwrap(), hex);
+        let now = filetime::FileTime::from_last_modification_time(&path.metadata().unwrap());
+        assert_eq!(now, then);
+        let held = std::fs::read_dir(project.path().join(DIR)).unwrap();
+        assert_eq!(held.count(), 1, "nothing else is left there");
     }
 
     #[test]
