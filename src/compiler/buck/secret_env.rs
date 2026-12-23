@@ -12,7 +12,8 @@
 //! shared with every machine that sets it alike. Any other is keyed by an
 //! HMAC of its value under a key kept in this cargo home, and given to the
 //! script from a file in bargo's project, owner-only on Unix ([`Sealer`]),
-//! that no confined program may read (on macOS). The script's action, and
+//! that no confined program may read (on macOS) and that goes when the build
+//! ends ([`Values`]). The script's action, and
 //! every unit built from what it made, runs here and is never uploaded
 //! (`private_units`).
 //!
@@ -20,9 +21,9 @@
 //! secret into the command. So [`SECRET_WORDS`] overrides every other rule.
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use cargo_util::Sha256;
@@ -30,6 +31,7 @@ use cargo_util::paths;
 
 use crate::context::GlobalContext;
 use crate::util::errors::CargoResult;
+use crate::util::flock;
 
 /// Where a sealed value is kept, in bargo's project: read by the action's
 /// wrapper before the script starts, so outside every directory an action
@@ -239,8 +241,8 @@ fn is_target(text: &str) -> bool {
 pub(super) struct Sealer {
     key: Vec<u8>,
     dir: PathBuf,
-    /// Sealed by this build: what [`Sealer::prune`] keeps.
-    used: BTreeSet<String>,
+    /// Written already, by this one.
+    sealed: BTreeSet<String>,
 }
 
 impl Sealer {
@@ -252,113 +254,118 @@ impl Sealer {
         Ok(Self {
             key,
             dir: project.join(DIR),
-            used: BTreeSet::new(),
+            sealed: BTreeSet::new(),
         })
     }
 
     /// What keys `value` of `name`, and the name of the file the action reads
     /// it from: an HMAC, so nothing of the value can be read from it. The file
-    /// is written if it is not there yet, readable by its owner alone.
+    /// is readable by its owner alone, and there until [`Values::clear`].
     pub(super) fn seal(&mut self, name: &str, value: &str) -> CargoResult<String> {
         let sealed = hex::encode(hmac(&self.key, &[name.as_bytes(), b"\0", value.as_bytes()]));
-        if self.used.contains(&sealed) {
+        if self.sealed.contains(&sealed) {
             return Ok(sealed);
         }
         let path = self.dir.join(&sealed);
-        // In use again: not old enough for another bargo to prune.
-        let touched = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
-        let missing = match touched {
-            // A bargo pruning alongside may have moved it aside meanwhile.
-            Ok(()) => !path.exists(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => {
-                let failed = || format!("failed to mark `{}` used", path.display());
-                return Err(e).with_context(failed);
+        make_private_dir(&self.dir)?;
+        // Under a name no other process has, owner-only (on Unix), and
+        // removed if anything fails before it is in place.
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)
+            .with_context(|| format!("failed to make a file in `{}`", self.dir.display()))?;
+        std::io::Write::write_all(&mut tmp, value.as_bytes())
+            .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
+        // Another build's file holds the same value, and stays: on Windows it
+        // cannot be replaced while an action has it open.
+        match tmp.persist_noclobber(&path) {
+            Err(e) if e.error.kind() != std::io::ErrorKind::AlreadyExists => {
+                let failed = || format!("failed to write `{}`", path.display());
+                return Err(e.error).with_context(failed);
             }
-        };
-        if missing {
-            make_private_dir(&self.dir)?;
-            // Under a name no other process has, owner-only (on Unix), and
-            // removed if anything fails before it is in place.
-            let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)
-                .with_context(|| format!("failed to make a file in `{}`", self.dir.display()))?;
-            std::io::Write::write_all(&mut tmp, value.as_bytes())
-                .and_then(|()| tmp.as_file().sync_all())
-                .with_context(|| format!("failed to write `{}`", tmp.path().display()))?;
-            // A racer's file holds the same value: either may stay.
-            tmp.persist(&path)
-                .with_context(|| format!("failed to write `{}`", path.display()))?;
+            _ => {}
         }
-        self.used.insert(sealed.clone());
+        self.sealed.insert(sealed.clone());
         Ok(sealed)
     }
 }
 
-impl Sealer {
-    /// Removes every value no build has sealed for [`KEEP`]: a rotated
-    /// token's old value is not kept at rest for longer.
-    pub(super) fn prune(&self) -> CargoResult<()> {
-        prune(&self.dir, &self.used)
+/// Locked, shared, by every build for as long as it may seal a value or run
+/// an action that reads one. Beside [`DIR`], which goes when they do.
+const LOCK: &str = "sealed-env.lock";
+
+/// The values sealed in a project, for as long as a build may use them. The
+/// last build to end removes them all: `target` may outlive it, as in the
+/// image layer a container build saves.
+pub(super) struct Values {
+    dir: PathBuf,
+    /// Until cleared.
+    lock: Option<File>,
+}
+
+impl Values {
+    /// Before anything is sealed in `project`. Removes what a build that was
+    /// killed left, if no other build runs.
+    pub(super) fn hold(project: &Path) -> CargoResult<Self> {
+        let path = project.join(LOCK);
+        // Not truncated: on Windows that is a write, which another build's
+        // lock denies.
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let lock = options
+            .open(&path)
+            .with_context(|| format!("failed to open `{}`", path.display()))?;
+        let dir = project.join(DIR);
+        remove_unused(&dir, &lock)?;
+        // Waits only while another build removes the values.
+        flock::lock_shared(&lock)
+            .with_context(|| format!("failed to lock `{}`", path.display()))?;
+        let lock = Some(lock);
+        Ok(Self { dir, lock })
     }
-}
 
-/// How long a value no build has sealed is kept: longer than any build
-/// runs, so a value another bargo sealed is still there when its action
-/// reads it.
-const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+    /// Once no action of this build runs: removes every value, unless another
+    /// build still holds them, which then does.
+    pub(super) fn clear(mut self) -> CargoResult<()> {
+        self.release()
+    }
 
-/// Removes the values in `project` no build has sealed for [`KEEP`], when
-/// this one sealed none.
-pub(super) fn prune_all(project: &Path) -> CargoResult<()> {
-    prune(&project.join(DIR), &BTreeSet::new())
-}
-
-fn prune(dir: &Path, used: &BTreeSet<String>) -> CargoResult<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.with_context(|| format!("failed to read `{}`", dir.display()))?,
-    };
-    for entry in entries {
-        let entry = entry.with_context(|| format!("failed to read `{}`", dir.display()))?;
-        let name = entry.file_name();
-        if used.contains(name.to_string_lossy().as_ref()) {
-            continue;
-        }
-        // Another bargo's, sealed since this one started, or on its way in
-        // (a dot): left until it is old, as is one a bargo was killed writing.
-        // Gone already, if a bargo pruning alongside took it first.
-        let path = entry.path();
-        let modified = match entry.metadata().and_then(|m| m.modified()) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            modified => modified.with_context(|| format!("failed to read `{}`", path.display()))?,
+    fn release(&mut self) -> CargoResult<()> {
+        let Some(lock) = self.lock.take() else {
+            return Ok(());
         };
-        if !modified.elapsed().is_ok_and(|age| age > KEEP) {
-            continue;
-        }
-        let name = name.to_string_lossy();
-        // Left by a bargo that stopped while pruning: no one marks it used.
-        if name.starts_with(".pruning-") {
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    let failed = || format!("failed to remove `{}`", path.display());
-                    return Err(e).with_context(failed);
-                }
-                _ => continue,
-            }
-        }
-        // Moved aside first, then checked again: a bargo that marked it used
-        // meanwhile, and so did not write it, gets it back.
-        let aside = dir.join(aside_name(&name));
-        match std::fs::rename(&path, &aside) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            moved => moved.with_context(|| format!("failed to move `{}`", path.display()))?,
-        }
-        settle(&path, &aside)?;
+        // Not upgraded in place: two builds ending together would each wait
+        // for the other, or neither remove anything.
+        flock::unlock(&lock).context("failed to unlock the sealed values")?;
+        remove_unused(&self.dir, &lock)
     }
-    Ok(())
+}
+
+/// For a build that failed.
+impl Drop for Values {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            // Its failure is the one to report; the next build tries again.
+            tracing::error!("sealed values are left behind: {e:#}");
+        }
+    }
+}
+
+/// Removes `dir` if no build holds `lock`, which this process does not.
+fn remove_unused(dir: &Path, lock: &File) -> CargoResult<()> {
+    match flock::try_lock_exclusive(lock) {
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).context("failed to lock the sealed values");
+        }
+        Ok(()) => {}
+    }
+    let removed = match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("failed to remove `{}`", dir.display()))
+        }
+        _ => Ok(()),
+    };
+    flock::unlock(lock).context("failed to unlock the sealed values")?;
+    removed
 }
 
 /// 32 random bytes as hex, made once at `path`, readable by its owner alone
@@ -378,33 +385,6 @@ pub(super) fn secret_at(path: &Path) -> CargoResult<String> {
         );
     }
     Ok(seed)
-}
-
-/// Where a pruner moves `name` aside: its own, so one pruner cannot move a
-/// value over another's and have it removed in its place.
-fn aside_name(name: &str) -> String {
-    format!(".pruning-{}-{name}", hex::encode(rand::random::<[u8; 8]>()))
-}
-
-/// Removes `aside`, the value at `path` moved aside to be pruned, unless it
-/// was marked used since it was found old and nothing is at `path`: then
-/// it goes back. Another bargo pruning may have taken it first.
-fn settle(path: &Path, aside: &Path) -> CargoResult<()> {
-    let modified = match std::fs::metadata(aside).and_then(|m| m.modified()) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        modified => modified.with_context(|| format!("failed to read `{}`", aside.display()))?,
-    };
-    let fresh = !modified.elapsed().is_ok_and(|age| age > KEEP);
-    let settled = match fresh && !path.exists() {
-        true => std::fs::rename(aside, path),
-        false => std::fs::remove_file(aside),
-    };
-    match settled {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("failed to prune `{}`", aside.display()))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// A new secret at `path`, or the one a racer put there first.
@@ -585,7 +565,7 @@ mod tests {
         Sealer {
             key: vec![7; 32],
             dir: dir.join(DIR),
-            used: BTreeSet::new(),
+            sealed: BTreeSet::new(),
         }
     }
 
@@ -629,49 +609,6 @@ mod tests {
         }
     }
 
-    /// Older than [`KEEP`].
-    fn age(path: &Path) {
-        let then = std::time::SystemTime::now() - KEEP - Duration::from_secs(60);
-        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(then)).unwrap();
-    }
-
-    #[test]
-    fn a_value_another_build_is_using_is_kept() {
-        let project = tempfile::tempdir().unwrap();
-        let theirs = sealer(project.path()).seal("X", "theirs").unwrap();
-        let mut ours = sealer(project.path());
-        ours.seal("X", "ours").unwrap();
-        ours.prune().unwrap();
-        assert_eq!(unseal(project.path(), "X", &theirs).unwrap(), "theirs");
-    }
-
-    #[test]
-    fn what_no_build_has_used_for_a_while_is_removed() {
-        let project = tempfile::tempdir().unwrap();
-        let dir = project.path().join(DIR);
-        let old = sealer(project.path()).seal("X", "old").unwrap();
-        age(&dir.join(&old));
-        // Left by a bargo killed while sealing.
-        std::fs::write(dir.join(".tmpstale"), "old").unwrap();
-        age(&dir.join(".tmpstale"));
-        std::fs::write(dir.join(".tmpfresh"), "new").unwrap();
-        prune_all(project.path()).unwrap();
-        assert!(!dir.join(&old).exists());
-        assert!(!dir.join(".tmpstale").exists());
-        assert!(dir.join(".tmpfresh").exists());
-    }
-
-    #[test]
-    fn sealing_a_value_again_keeps_it() {
-        let project = tempfile::tempdir().unwrap();
-        let dir = project.path().join(DIR);
-        let hex = sealer(project.path()).seal("X", "v").unwrap();
-        age(&dir.join(&hex));
-        sealer(project.path()).seal("X", "v").unwrap();
-        prune_all(project.path()).unwrap();
-        assert!(dir.join(&hex).exists());
-    }
-
     #[test]
     fn every_target_rustc_knows_is_one() {
         // A secret word wins even here: `pauthtest` holds `AUTH`.
@@ -690,69 +627,12 @@ mod tests {
     }
 
     #[test]
-    fn bargos_pruning_alongside_each_other_both_succeed() {
-        let project = tempfile::tempdir().unwrap();
-        let dir = project.path().join(DIR);
-        let old = sealer(project.path()).seal("X", "old").unwrap();
-        // Another bargo's, moved aside and not yet removed.
-        std::fs::write(dir.join(format!(".pruning-{old}")), "old").unwrap();
-        age(&dir.join(&old));
-        age(&dir.join(format!(".pruning-{old}")));
-        prune_all(project.path()).unwrap();
-        prune_all(project.path()).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_value_another_pruner_took_first_is_gone() {
-        let project = tempfile::tempdir().unwrap();
-        let dir = project.path().join(DIR);
-        let hex = sealer(project.path()).seal("X", "v").unwrap();
-        let aside = dir.join(format!(".pruning-1-{hex}"));
-        std::fs::rename(dir.join(&hex), &aside).unwrap();
-        age(&aside);
-        // The racer.
-        prune_all(project.path()).unwrap();
-        settle(&dir.join(&hex), &aside).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn pruners_move_a_value_aside_each_under_its_own_name() {
-        assert_ne!(aside_name("ab"), aside_name("ab"));
-        assert!(aside_name("ab").starts_with(".pruning-"));
-    }
-
-    #[test]
-    fn a_value_marked_used_while_aside_goes_back() {
-        let project = tempfile::tempdir().unwrap();
-        let dir = project.path().join(DIR);
-        let hex = sealer(project.path()).seal("X", "v").unwrap();
-        let aside = dir.join(format!(".pruning-{hex}"));
-        std::fs::rename(dir.join(&hex), &aside).unwrap();
-        // Fresh: marked used after it was found old.
-        settle(&dir.join(&hex), &aside).unwrap();
-        assert_eq!(unseal(project.path(), "X", &hex).unwrap(), "v");
-        assert!(!aside.exists());
-    }
-
-    #[test]
-    fn a_value_that_cannot_be_marked_used_is_an_error() {
-        let project = tempfile::tempdir().unwrap();
-        let mut sealer = sealer(project.path());
-        let hex = hex::encode(hmac(&sealer.key, &[b"X", b"\0", b"v"]));
-        std::fs::create_dir_all(sealer.dir.join(&hex)).unwrap();
-        let err = format!("{:#}", sealer.seal("X", "v").unwrap_err());
-        assert!(err.contains("failed to mark"), "{err}");
-    }
-
-    #[test]
     fn a_secret_that_exists_is_only_read() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("seed");
         let first = secret_at(&path).unwrap();
         let before = std::fs::metadata(home.path()).unwrap().modified().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(secret_at(&path).unwrap(), first);
         let after = std::fs::metadata(home.path()).unwrap().modified().unwrap();
         assert_eq!(before, after, "a file was made and removed beside it");
@@ -793,18 +673,83 @@ mod tests {
         );
     }
 
-    /// A rotated token's old value is not kept once no build uses it.
+    /// Windows refuses to replace a file another build has open.
     #[test]
-    fn only_the_values_this_build_sealed_are_kept() {
+    fn a_value_another_build_wrote_is_not_written_again() {
         let project = tempfile::tempdir().unwrap();
-        let mut old = sealer(project.path());
-        let gone = old.seal("X", "old").unwrap();
-        age(&project.path().join(DIR).join(&gone));
-        let mut sealed = sealer(project.path());
-        let kept = sealed.seal("X", "new").unwrap();
-        sealed.prune().unwrap();
-        let dir = project.path().join(DIR);
-        assert!(dir.join(&kept).exists());
-        assert!(!dir.join(&gone).exists());
+        let hex = sealer(project.path()).seal("X", "v").unwrap();
+        let path = project.path().join(DIR).join(&hex);
+        let then = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(&path, then).unwrap();
+        assert_eq!(sealer(project.path()).seal("X", "v").unwrap(), hex);
+        let now = filetime::FileTime::from_last_modification_time(&path.metadata().unwrap());
+        assert_eq!(now, then);
+        let held = std::fs::read_dir(project.path().join(DIR)).unwrap();
+        assert_eq!(held.count(), 1, "nothing else is left there");
+    }
+
+    #[test]
+    fn the_last_build_to_end_removes_the_values() {
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let ours = Values::hold(project).unwrap();
+        let theirs = Values::hold(project).unwrap();
+        let hex = sealer(project).seal("X", "v").unwrap();
+        ours.clear().unwrap();
+        assert_eq!(unseal(project, "X", &hex).unwrap(), "v", "still in use");
+        theirs.clear().unwrap();
+        assert!(!project.join(DIR).exists());
+    }
+
+    /// Truncating is a write, which another build's lock denies on Windows.
+    #[test]
+    fn a_build_that_starts_does_not_write_to_the_lock() {
+        let project = tempfile::tempdir().unwrap();
+        let lock = project.path().join(LOCK);
+        std::fs::write(&lock, "kept").unwrap();
+        Values::hold(project.path()).unwrap().clear().unwrap();
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_build_that_starts_removes_only_what_none_holds() {
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        // Left by a build that was killed.
+        let left = sealer(project).seal("X", "left").unwrap();
+        let first = Values::hold(project).unwrap();
+        assert!(unseal(project, "X", &left).is_err());
+        let hex = sealer(project).seal("X", "v").unwrap();
+        let second = Values::hold(project).unwrap();
+        assert_eq!(unseal(project, "X", &hex).unwrap(), "v", "in use");
+        drop((first, second));
+        assert!(
+            !project.join(DIR).exists(),
+            "a failed build removes them too"
+        );
+    }
+
+    /// Whatever other builds start and end alongside, a value is there from
+    /// when it is sealed until its own build lets go; after the last, none is.
+    #[test]
+    fn builds_alongside_never_lose_a_value_nor_leave_one() {
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        std::thread::scope(|scope| {
+            for build in 0..8 {
+                scope.spawn(move || {
+                    for round in 0..50 {
+                        let values = Values::hold(project).unwrap();
+                        // Some share a value, some have their own.
+                        let value = format!("{}", (build * round) % 5);
+                        let hex = sealer(project).seal("X", &value).unwrap();
+                        std::thread::yield_now();
+                        assert_eq!(unseal(project, "X", &hex).unwrap(), value);
+                        values.clear().unwrap();
+                    }
+                });
+            }
+        });
+        assert!(!project.join(DIR).exists());
     }
 }

@@ -438,6 +438,9 @@ fn build(
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
+    paths::create_dir_all(project)?;
+    // Held until no action that reads a sealed value can run.
+    let values = secret_env::Values::hold(project)?;
     // Digests of the packages' directories: the workspace is listed once.
     // Listed while cargo resolved, which writes the lockfile.
     let lockfile = runner.bcx.ws.lock_root();
@@ -510,6 +513,8 @@ fn build(
     let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
+    // How many times each unit looked at paths not listed for it.
+    let mut unsettled: BTreeMap<String, usize> = BTreeMap::new();
     let recorder = timing::Recorder::start(runner, project)?;
     let unconfined = unconfined_packages(runner, units.values().copied())?;
     // Units that were fresh: up to date before this build.
@@ -552,6 +557,13 @@ fn build(
                 outputs
             }
             Round::Denied(denied) => {
+                for (name, paths) in &denied {
+                    let rounds = unsettled.entry(name.clone()).or_insert(0);
+                    *rounds += 1;
+                    if *rounds == MAX_ROUNDS {
+                        return Err(never_settles(units[name], paths));
+                    }
+                }
                 learn_reads(gctx, &units, &mut lock, denied)?;
                 // Again, with the new paths in the scripts' cache keys.
                 continue;
@@ -680,6 +692,7 @@ fn build(
         };
         break;
     }
+    values.clear()?;
 
     lock.save(gctx, &buck2_version())?;
     for (name, out) in &root_outputs {
@@ -766,6 +779,30 @@ fn upward(ws: &Path, path: &str) -> Option<String> {
             .contains(&rest)
             .then(|| format!("{}{rest}", "../".repeat(up + 1)))
     })
+}
+
+/// How many times one unit may look at paths not listed for it before it is
+/// taken never to settle. Each time it ran with all it had looked at before.
+const MAX_ROUNDS: usize = 8;
+
+/// The error for a `unit` that looks at new `paths` each time it runs.
+fn never_settles(unit: &Unit, paths: &BTreeSet<String>) -> anyhow::Error {
+    let name = unit.pkg.name();
+    let reader = match unit.mode.is_run_custom_build() {
+        true => format!("the build script of `{name}`"),
+        false => format!("`{name}`"),
+    };
+    let some = paths.iter().take(3);
+    let some = some.map(|path| format!("\n  `{}`", seal::checked(path).unwrap_or(path)));
+    anyhow::format_err!(
+        "{reader} reads paths it did not read before each time it runs; \
+         stopped after {MAX_ROUNDS} times. The last time, {} such as:{}\n\
+         note: bargo runs it again to key its result on them, so it would never end\n\
+         help: names made at random or from the time do this; \
+         set {SEAL_ENV}=off to build without watching what is read",
+        paths.len(),
+        some.collect::<String>(),
+    )
 }
 
 /// Records the paths build scripts looked at that were not listed for them.
@@ -1904,10 +1941,6 @@ fn export(
         exported.push(full);
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
-    match &sealer {
-        Some(sealer) => sealer.prune()?,
-        None => secret_env::prune_all(&project)?,
-    }
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
