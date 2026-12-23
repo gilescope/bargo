@@ -40,10 +40,10 @@ static size_t append(char *to, size_t used, size_t size, const char *from) {
 }
 
 // Writes down `path`, which is relative to `dirfd` unless it is absolute,
-// after a `?` if it was only `checked`: looked at without reading what it
-// holds, as `stat` and `access` do. Never changes `errno`: callers read it
-// after the call this precedes.
-static void record_as(int dirfd, const char *path, int checked) {
+// after `mark` unless that is 0: `?` if it was only looked at without reading
+// what it holds, as `stat` and `access` do, `+` if this process made it. Never
+// changes `errno`: callers read it after the call this precedes or follows.
+static void record_as(int dirfd, const char *path, char mark) {
   if (path == NULL || path[0] == '\0') return;
   const char *log = getenv("BARGO_WITNESS_LOG");
   if (log == NULL) return;
@@ -68,10 +68,10 @@ static void record_as(int dirfd, const char *path, int checked) {
   if (used >= sizeof line) goto done;
   // One path a line: a path with a newline in it cannot be written down.
   if (memchr(line, '\n', used) != NULL) goto done;
-  if (checked) {
+  if (mark != 0) {
     if (used + 2 >= sizeof line) goto done;
     memmove(line + 1, line, used++);
-    line[0] = '?';
+    line[0] = mark;
   }
   line[used++] = '\n';
   // Opened each time rather than kept: a process may close or reuse any
@@ -91,7 +91,37 @@ done:
 static void record(int dirfd, const char *path) { record_as(dirfd, path, 0); }
 
 // What was only checked: keyed by whether it is there, and as what.
-static void check(int dirfd, const char *path) { record_as(dirfd, path, 1); }
+static void check(int dirfd, const char *path) { record_as(dirfd, path, '?'); }
+
+// Whether `flags` open a file only by making it.
+static int makes(int flags) {
+  return (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+}
+
+// Writes down what a call that `makes` a file came to, once it has: `failed`,
+// it learned that something is there, or that a directory is not. That is
+// written instead of the file: its name may be random, never tried again.
+static void record_made(int dirfd, const char *path, int failed) {
+  if (!failed) {
+    record_as(dirfd, path, '+');
+    return;
+  }
+  if (errno != ENOENT || path == NULL) {
+    check(dirfd, path);
+    return;
+  }
+  char parent[PATH_MAX];
+  size_t length = strlen(path);
+  if (length >= sizeof parent) return;
+  memcpy(parent, path, length + 1);
+  char *slash = strrchr(parent, '/');
+  if (slash == NULL) {
+    check(dirfd, ".");
+    return;
+  }
+  slash[slash == parent] = '\0';
+  check(dirfd, parent);
+}
 
 // Writes down where `file` is looked for, as `execvp` looks: each directory
 // on PATH in turn until one has it.
@@ -144,8 +174,13 @@ static void record_search(const char *file) {
     MODE(flags)                                                 \
     const int failed = -1;                                      \
     NEXT(int (*)(const char *, int, ...), #name)                \
-    record(AT_FDCWD, path);                                     \
-    return next_(path, flags, mode);                            \
+    if (!makes(flags)) {                                        \
+      record(AT_FDCWD, path);                                   \
+      return next_(path, flags, mode);                          \
+    }                                                           \
+    int fd = next_(path, flags, mode);                          \
+    record_made(AT_FDCWD, path, fd < 0);                        \
+    return fd;                                                  \
   }
 WRAP_OPEN(open)
 WRAP_OPEN(open64)
@@ -156,8 +191,13 @@ WRAP_OPEN(open64)
     MODE(flags)                                                 \
     const int failed = -1;                                      \
     NEXT(int (*)(int, const char *, int, ...), #name)           \
-    record(dirfd, path);                                        \
-    return next_(dirfd, path, flags, mode);                     \
+    if (!makes(flags)) {                                        \
+      record(dirfd, path);                                      \
+      return next_(dirfd, path, flags, mode);                   \
+    }                                                           \
+    int fd = next_(dirfd, path, flags, mode);                   \
+    record_made(dirfd, path, fd < 0);                           \
+    return fd;                                                  \
   }
 WRAP_OPENAT(openat)
 WRAP_OPENAT(openat64)
