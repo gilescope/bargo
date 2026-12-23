@@ -2793,6 +2793,124 @@ fn learned_reads_are_one_line_unless_verbose() {
         .run();
 }
 
+/// `noisy`, in a workspace, whose build script runs `body`, with `stamp` a
+/// name no other run uses and `up` the workspace's directory.
+fn noisy(body: &str) -> Project {
+    let script = format!(
+        r#"
+            fn main() {{
+                // {nonce}
+                use std::io::Write as _;
+                let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+                let stamp = format!("{{}}-{{}}", now.as_nanos(), std::process::id());
+                let up = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                let make = |path: &std::path::Path| {{
+                    std::fs::File::options().write(true).create_new(true).open(path)
+                }};
+                let _ = (&stamp, &make, std::io::stdout().flush());
+                {body}
+            }}
+        "#,
+        nonce = nonce(),
+    );
+    project()
+        .file(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"noisy\"]\n",
+        )
+        .file("noisy/Cargo.toml", &basic_manifest("noisy", "0.1.0"))
+        .file("noisy/build.rs", &script)
+        .file("noisy/src/main.rs", "fn main() {}")
+        .build()
+}
+
+/// A script that looks for a new path each time it runs never settles: that
+/// is said, not repeated for ever.
+#[cargo_test]
+fn a_script_that_never_reads_the_same_paths_is_an_error() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = noisy(r#"let _ = std::fs::read(up.join(format!("gone-{stamp}")));"#);
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] the build script of `noisy` reads paths it did not read before \
+             each time it runs[..]",
+        )
+        .with_stderr_contains("[..]gone-[..]")
+        .with_stderr_contains("[..]BARGO_SEAL=off[..]")
+        .run();
+}
+
+/// A file a script makes, under a name nothing had, and removes again is
+/// nothing it depends on: git names its temporary files at random, and a
+/// script that runs it in the source tree would never settle.
+#[cargo_test]
+fn a_file_a_script_makes_and_removes_is_not_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = noisy(
+        r#"
+            // As git does: a try, the directory it lacked, another try.
+            let dir = up.join("made");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(make(&dir.join(format!("try-{stamp}"))).is_err());
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join(format!("scratch-{stamp}"));
+            make(&path).unwrap().write_all(b"x").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            assert!(path.metadata().unwrap().is_file());
+            std::fs::remove_file(&path).unwrap();
+        "#,
+    );
+    let build = |args: &str| {
+        let mut build = buck(&p, args);
+        build.env("BARGO_CONFINE", "off");
+        build.with_stderr_does_not_contain("[..]scratch-[..]");
+        build.with_stderr_does_not_contain("[..]try-[..]");
+        build
+    };
+    build("build -v").run();
+    build("build -v")
+        .with_stderr_does_not_contain("[..]Learned[..]")
+        .run();
+}
+
+/// A file a script replaces is one it depends on, as is one it makes and
+/// leaves.
+#[cargo_test]
+fn a_file_a_script_reads_and_replaces_is_learned() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = noisy(
+        r#"
+            let path = up.join("replaced.txt");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            make(&path).unwrap().write_all(text.as_bytes()).unwrap();
+            println!("cargo::warning=it says {}", text.trim());
+        "#,
+    );
+    p.change_file("replaced.txt", "one");
+    let build = || {
+        let mut build = buck(&p, "build -v");
+        build.env("BARGO_CONFINE", "off");
+        build
+    };
+    build()
+        .with_stderr_contains("[..]reads `replaced.txt`[..]")
+        .with_stderr_contains("[..]it says one[..]")
+        .run();
+    p.change_file("replaced.txt", "two");
+    build().with_stderr_contains("[..]it says two[..]").run();
+}
+
 /// `--locked` is about `Cargo.lock`: what a build script reads is still
 /// learned, into the target directory.
 #[cargo_test]
