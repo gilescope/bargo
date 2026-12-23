@@ -436,6 +436,9 @@ fn build(
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
+    paths::create_dir_all(project)?;
+    // Held until no action that reads a sealed value can run.
+    let values = secret_env::Values::hold(project)?;
     // Digests of the packages' directories: the workspace is listed once.
     // Listed while cargo resolved, which writes the lockfile.
     let lockfile = runner.bcx.ws.lock_root();
@@ -687,6 +690,7 @@ fn build(
         };
         break;
     }
+    values.clear()?;
 
     lock.save(gctx, &buck2_version())?;
     for (name, out) in &root_outputs {
@@ -1935,10 +1939,6 @@ fn export(
         exported.push(full);
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
-    match &sealer {
-        Some(sealer) => sealer.prune()?,
-        None => secret_env::prune_all(&project)?,
-    }
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),

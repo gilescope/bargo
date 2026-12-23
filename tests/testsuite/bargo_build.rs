@@ -871,9 +871,9 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<std::path::PathBuf> {
 
 /// A script that names a variable gets its value, and runs again when it
 /// changes, as under cargo. The value itself is written only where bargo
-/// keeps it for the script, readable by its owner alone: never into a
-/// command, a cache key or anything an action cache could share. Under
-/// cargo a value stays on this machine.
+/// keeps it for the script, and only while it builds: never into a command,
+/// a cache key or anything an action cache could share, nor left in `target`,
+/// which a container build saves in an image layer.
 #[cargo_test]
 fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
     require_buck!();
@@ -901,30 +901,40 @@ fn a_learned_variable_s_value_is_keyed_but_never_written_into_the_build() {
         .run();
 
     let held = files_holding(&p.root().join("target"), &secret);
-    assert_eq!(held.len(), 1, "the value is sealed once: {held:?}");
-    for path in &held {
-        assert!(
-            path.parent().is_some_and(|dir| dir.ends_with("sealed-env")),
-            "the value is written to `{}`",
-            path.display()
-        );
-        #[cfg(unix)]
-        {
-            let mode = std::fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(
-                mode & 0o077,
-                0,
-                "`{}` is readable by others",
-                path.display()
-            );
-        }
-    }
+    assert!(held.is_empty(), "the value outlived the build: {held:?}");
 
     let longer = format!("{secret}-and-more");
     buck(&p, "build").env("BARGO_TEST_TOKEN", &longer).run();
     p.process(p.bin("tokened"))
         .with_stdout_data(format!("{}\n", longer.len()))
         .run();
+}
+
+/// A build that fails leaves no value behind either.
+#[cargo_test]
+fn a_failed_build_leaves_no_value_behind() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("tokened", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-env-changed=BARGO_TEST_TOKEN");
+                    assert!(std::env::var("BARGO_TEST_TOKEN").is_err(), "it was given");
+                }
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let secret = format!("sentinel-{}", nonce());
+    buck(&p, "build")
+        .env("BARGO_TEST_TOKEN", &secret)
+        .with_status(101)
+        .with_stderr_contains("[..]it was given[..]")
+        .run();
+    let held = files_holding(&p.root().join("target"), &secret);
+    assert!(held.is_empty(), "the value outlived the build: {held:?}");
 }
 
 /// What a script makes of a value only this machine may see, as a

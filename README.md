@@ -35,8 +35,9 @@ a hostile repository.
 [3] Except a file both labelled Low integrity and granting Everyone or
 your logon session, which few are.
 [4] A variable a script names that is not build configuration (a token,
-say) is kept, for that script, in `target/bargo/sealed-env`: owner-only
-on Unix, the target directory's permissions on Windows.
+say) is kept, for that script, in `target/bargo/sealed-env` while a build
+runs: owner-only on Unix, the target directory's permissions on Windows. A
+build that is killed leaves it there until the next.
 
 The last row: a repository's `.cargo/config.toml` can name a program, such
 as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
