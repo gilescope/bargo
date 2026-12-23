@@ -13,8 +13,13 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
         label = name,
         configuration = cfg,
         executor_config = CommandExecutorConfig(
-            local_enabled = not ctx.attrs.remote,
+            # Where the cache executes, it runs every action but the private
+            # ones (`local_only`), which a remote-only executor refuses.
+            # Limited: each action has one place to run, with no race between
+            # the two and no fallback from one to the other.
+            local_enabled = True,
             remote_enabled = ctx.attrs.remote,
+            use_limited_hybrid = ctx.attrs.remote,
             remote_cache_enabled = ctx.attrs.cache,
             allow_cache_uploads = ctx.attrs.cache and not ctx.attrs.remote,
             remote_execution_use_case = "buck2-default",
