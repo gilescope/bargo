@@ -138,6 +138,14 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     compile_read: BTreeSet<String>,
+    /// Which of its crates have the checkout's path built in: see
+    /// [`checkout`](super::checkout).
+    #[serde(
+        default,
+        rename = "names-checkout",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    names_checkout: BTreeSet<String>,
 }
 
 impl Learned {
@@ -209,6 +217,7 @@ impl Learned {
                 package.read = learned.read;
                 package.check = learned.check;
                 package.compile_read = learned.compile_read;
+                package.names_checkout = learned.names_checkout;
             }
         }
         self.sources = sources;
@@ -297,6 +306,18 @@ impl Learned {
             .into_iter()
             .filter(|p| known.insert(p.clone()))
             .collect()
+    }
+
+    /// Whether `id`'s crate `name` is recorded to name its checkout.
+    pub(super) fn names_checkout(&self, id: PackageId, name: &str) -> bool {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found.is_some_and(|p| p.names_checkout.contains(name))
+    }
+
+    /// Records that `id`'s crate `name` names its checkout; whether it is new.
+    pub(super) fn learn_checkout(&mut self, id: PackageId, name: String) -> bool {
+        let known = &mut entry(&mut self.current, &self.sources, id).names_checkout;
+        known.insert(name)
     }
 
     /// Writes [`FILE`] if this build changed it, and shares what changed in
@@ -523,6 +544,7 @@ impl Package {
             && self.read.is_empty()
             && self.check.is_empty()
             && self.compile_read.is_empty()
+            && self.names_checkout.is_empty()
     }
 
     /// What of it holds for a package of another source: its variables,
@@ -537,6 +559,7 @@ impl Package {
             read: keep(&self.read),
             check: keep(&self.check),
             compile_read: keep(&self.compile_read),
+            names_checkout: self.names_checkout.clone(),
             ..Package::default()
         }
     }

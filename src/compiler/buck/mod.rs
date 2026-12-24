@@ -29,6 +29,7 @@
 
 pub mod action;
 mod apply;
+mod checkout;
 mod doc;
 mod durations;
 #[cfg(unix)]
@@ -229,7 +230,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 /// 10. rustc's dep-info names the checkout by placeholder. Before, by path.
 /// 11. A script is given another's `OUT_DIR` with this checkout's paths put
 ///    back in its files. Before, it read the placeholders there.
-const EPOCH: u32 = 11;
+/// 12. A crate that names its checkout is keyed by it. Before, another
+///    checkout was given it, and read this one's files.
+const EPOCH: u32 = 12;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -805,7 +808,15 @@ fn never_settles(unit: &Unit, paths: &BTreeSet<String>) -> anyhow::Error {
     )
 }
 
-/// Records the paths build scripts looked at that were not listed for them.
+/// Names a crate among its package's, whatever it is built for: a library's
+/// unit tests are another crate than the library.
+fn crate_key(unit: &Unit) -> String {
+    let test = if unit.mode.is_any_test() { " test" } else { "" };
+    format!("{}{test}", unit.target.description_named())
+}
+
+/// Records the paths build scripts looked at that were not listed for them,
+/// and the crates that name their checkout.
 fn learn_reads(
     gctx: &GlobalContext,
     units: &BTreeMap<String, &Unit>,
@@ -821,12 +832,27 @@ fn learn_reads(
     // that searches PATH reads one per entry.
     let mut learned = 0;
     let mut readers = BTreeSet::new();
-    for (name, paths) in denied {
+    let mut named = 0;
+    for (name, mut paths) in denied {
         let unit = units
             .get(&name)
             .with_context(|| format!("paths reported for unknown unit `{name}`"))?;
         let id = unit.pkg.package_id();
         let script = unit.mode.is_run_custom_build();
+        let key = crate_key(unit);
+        let how = paths
+            .iter()
+            .find_map(|p| p.strip_prefix(checkout::CHECKOUT))
+            .map(|how| how.replace(action::ROOT, "."));
+        paths.retain(|p| !p.starts_with(checkout::CHECKOUT));
+        if let Some(how) = how
+            && lock.learn_checkout(id, key.clone())
+        {
+            let names = format!("`{}` ({key}) names this checkout: {how}", id.name());
+            gctx.shell()
+                .verbose(|shell| shell.status("Learned", &names))?;
+            named += 1;
+        }
         let new = match script {
             true => lock.learn_reads(id, paths),
             false => lock.learn_compile_reads(id, paths),
@@ -857,7 +883,16 @@ fn learn_reads(
             .shell()
             .status("Learned", format!("{paths} read by {n} packages"))?,
     }
-    if learned == 0 {
+    match named {
+        0 => {}
+        1 => gctx
+            .shell()
+            .status("Learned", "1 crate names this checkout")?,
+        n => gctx
+            .shell()
+            .status("Learned", format!("{n} crates name this checkout"))?,
+    }
+    if learned + named == 0 {
         bail!(
             "build scripts still report paths already learned for them:{again}\n\
              help: set {SEAL_ENV}=off to build without watching them"
@@ -1898,6 +1933,12 @@ fn export(
                 let at = identity(&ws_root.join(path))?;
                 reads.push(format!("{}/{path}={at}", action::ROOT));
             }
+        }
+        // The checkout itself, for a crate with its path built in.
+        let names_checkout = lock.names_checkout(unit.pkg.package_id(), &crate_key(unit))
+            || package_dir.is_some() && checkout::too_short(ws_root);
+        if names_checkout && !script {
+            reads.push(checkout::read(ws_root));
         }
         let package_dir = package_dir
             .map(|dir| {
