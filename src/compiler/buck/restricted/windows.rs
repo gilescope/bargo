@@ -49,7 +49,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use super::{command_line, env_block};
+use super::{command_line, env_block, until_unraced};
 use crate::util::errors::CargoResult;
 
 /// What bargo's write grants name: the SID Windows derives for an
@@ -482,7 +482,8 @@ const WINDOW_STATION_USE: u32 = 0x1 | 0x2 | 0x20 | 0x100;
 /// at once (`0xc0000142`) under a service, as CI runs builds. Both last
 /// only as long as the session. A service's window station and desktop
 /// carry no label, so read as Medium, which a Low program may not write:
-/// both are labelled Low too.
+/// both are labelled Low too. Every action does this, as buck2's daemon may
+/// have another desktop than bargo, so many may at once.
 fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
     // SAFETY: both return this process's and thread's own handles, not to
     // be closed; neither can fail for a process with a desktop.
@@ -492,7 +493,7 @@ fn reach_desktop(restriction: &Restriction) -> CargoResult<()> {
     for (handle, mask) in [(station, WINDOW_STATION_USE), (desktop, desktop_use)] {
         if !handle.is_null() {
             let mask = mask | READ_CONTROL;
-            open_to(handle, SE_WINDOW_OBJECT, restriction, mask)
+            until_unraced(|| open_to(handle, SE_WINDOW_OBJECT, restriction, mask))
                 .context("failed to let bargo's actions use the desktop")?;
         }
     }
