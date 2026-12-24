@@ -71,25 +71,32 @@ impl Plan {
     }
 
     /// Adds the flags and environment to `cmd`. `outputs` are the scripts'
-    /// output directories.
+    /// output directories. Returns each `OUT_DIR` a `DEP_*` variable names by
+    /// a [view](action::out_dir_view), as the view and itself.
     pub(super) fn apply(
         &self,
         cmd: &mut ProcessBuilder,
         roots: &action::Roots,
         outputs: &[PathBuf],
-    ) -> CargoResult<()> {
+    ) -> CargoResult<Vec<(PathBuf, PathBuf)>> {
         anyhow::ensure!(
             outputs.len() == self.scripts.len(),
             "{} build script outputs for {} build scripts",
             outputs.len(),
             self.scripts.len()
         );
-        let parsed = self
-            .scripts
-            .iter()
-            .zip(outputs)
-            .map(|(script, dir)| script.parse(roots, dir))
-            .collect::<CargoResult<Vec<_>>>()?;
+        let mut views = Vec::new();
+        let mut parsed = Vec::new();
+        for (at, (script, dir)) in self.scripts.iter().zip(outputs).enumerate() {
+            let mut out_dir = dir.join(action::SCRIPT_OUT_DIR);
+            // Read by a script, which is not told of the placeholders there.
+            let read = self.dep_metadata.iter().any(|(dep, ..)| *dep == at);
+            if read && let Some(view) = action::out_dir_view(&out_dir, roots)? {
+                views.push((view.clone(), out_dir));
+                out_dir = view;
+            }
+            parsed.push(script.parse(roots, dir, &out_dir)?);
+        }
         if !self.to_link.is_empty() {
             let to_link: Vec<_> = self
                 .to_link
@@ -108,17 +115,17 @@ impl Plan {
         let deps = self.dep_metadata.iter();
         let deps = deps.map(|(at, links, name)| (&parsed[*at], links.as_deref(), name.as_str()));
         upstream::apply_dep_metadata_env(cmd, deps, self.any_build_script_metadata);
-        Ok(())
+        Ok(views)
     }
 }
 
 impl Script {
-    /// Parses what the script saved in `dir`, as cargo would have.
-    fn parse(&self, roots: &action::Roots, dir: &Path) -> CargoResult<BuildOutput> {
+    /// Parses what the script saved in `dir`, as cargo would have, with its
+    /// `OUT_DIR` at `out_dir`.
+    fn parse(&self, roots: &action::Roots, dir: &Path, out_dir: &Path) -> CargoResult<BuildOutput> {
         let saved = paths::read_bytes(&dir.join(action::SCRIPT_STDOUT))?;
-        let out_dir = dir.join(action::SCRIPT_OUT_DIR);
         // Saved with placeholders; this is the checkout, and `out_dir` the script's.
-        let saved = action::load_stdout(&saved, &out_dir, roots)?;
+        let saved = action::load_stdout(&saved, out_dir, roots)?;
         let msrv: Option<RustVersion> = self
             .msrv
             .as_deref()
@@ -129,8 +136,8 @@ impl Script {
             &saved,
             self.library_name.clone(),
             &self.package,
-            &out_dir,
-            &out_dir,
+            out_dir,
+            out_dir,
             self.nightly_features_allowed,
             &self.targets.targets(),
             &msrv,
