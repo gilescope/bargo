@@ -35,6 +35,7 @@ use landlock::{
 use serde::{Deserialize, Serialize};
 
 use super::apply::Plan;
+use super::checkout;
 #[cfg(windows)]
 use super::restricted;
 use super::seal;
@@ -124,7 +125,7 @@ impl Roots {
 /// A path as a string literal spells it, each `\` doubled: how generated
 /// code on Windows names a file (`include_bytes!("C:\\...")`). `None` where
 /// that is the path itself.
-fn escaped(path: &str) -> Option<String> {
+pub(super) fn escaped(path: &str) -> Option<String> {
     path.contains('\\').then(|| path.replace('\\', r"\\"))
 }
 
@@ -729,6 +730,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut strict = false;
     let mut reads = Vec::new();
     let mut tools = Vec::new();
+    let mut keyed_by_checkout = false;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
@@ -766,6 +768,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                     .context("--read needs PATH=IDENTITY")?;
                 if let Some(name) = tool_name(path) {
                     tools.push(name.to_owned());
+                    continue;
+                }
+                if path == checkout::CHECKOUT {
+                    keyed_by_checkout = true;
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
@@ -821,6 +827,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
 
     // What the build scripts this unit uses printed, as flags and environment.
     let mut extra_args = Vec::new();
+    let mut views = Vec::new();
     if let Some(plan) = &plan {
         let mut applied = ProcessBuilder::new(&program);
         // Added to rather than replaced, and only what the command set.
@@ -829,7 +836,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some((_, value)) => applied.env(dylib, value),
             None => applied.env_remove(dylib),
         };
-        plan.apply(&mut applied, &roots, &script_outputs)?;
+        views = plan.apply(&mut applied, &roots, &script_outputs)?;
         extra_args.extend(applied.get_args().cloned());
         for (key, value) in applied.get_envs() {
             let value = value.as_ref().and_then(|v| v.to_str());
@@ -1225,9 +1232,17 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             return Ok(1);
         }
     }
-    if let (Some(unit), Some(package)) = (&unit, package.filter(|_| output.status.success())) {
-        let at = Path::new(cwd.as_deref().unwrap_or(root));
-        let unlisted = outside_package(&out, at, &roots, Path::new(&package), &reads)?;
+    if let Some(unit) = unit.filter(|_| !script && output.status.success()) {
+        let mut unlisted = Vec::new();
+        if let Some(package) = &package {
+            let at = Path::new(cwd.as_deref().unwrap_or(root));
+            unlisted = outside_package(&out, at, &roots, Path::new(package), &reads)?;
+        }
+        if !keyed_by_checkout
+            && let Some(how) = checkout::named_by(&out, &roots, package.is_some())?
+        {
+            unlisted.push(format!("{}{how}", checkout::CHECKOUT));
+        }
         if !unlisted.is_empty() {
             // As a script's: not kept, the command not naming them.
             let mut err = std::io::stderr().lock();
@@ -1264,9 +1279,13 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     if script {
         drop_caches(&out)?;
-        unroot(&out, script_out_dir.as_deref(), &roots)?;
+        unroot(&out, script_out_dir.as_deref(), &views, &roots)?;
         // The script saw absolute paths; what is saved must not name the checkout.
-        let stdout = save_stdout(&output.stdout, script_out_dir.as_deref(), &roots);
+        let stdout = save_stdout(
+            &without_views(&output.stdout, &views),
+            script_out_dir.as_deref(),
+            &roots,
+        );
         write(&out.join(SCRIPT_STDOUT), &stdout)?;
         let mut err = std::io::stderr().lock();
         if output.status.success() {
@@ -1855,7 +1874,28 @@ pub(super) fn load_stdout(saved: &[u8], out_dir: &Path, roots: &Roots) -> CargoR
     Ok(roots.expand(&root_path(saved, OUT_DIR, out_dir)))
 }
 
-fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
+/// `text` with the directory itself in place of each view of it: a view is
+/// this checkout's alone, and made only when a script needs it.
+fn without_views(text: &[u8], views: &[(PathBuf, PathBuf)]) -> Vec<u8> {
+    let mut text = text.to_vec();
+    for (view, dir) in views {
+        let (Some(view), Some(dir)) = (view.to_str(), dir.to_str()) else {
+            continue;
+        };
+        if let (Some(view), Some(dir)) = (escaped(view), escaped(dir)) {
+            text = replace(&text, view.as_bytes(), dir.as_bytes());
+        }
+        text = replace(&text, view.as_bytes(), dir.as_bytes());
+    }
+    text
+}
+
+fn unroot(
+    out: &Path,
+    out_dir: Option<&str>,
+    views: &[(PathBuf, PathBuf)],
+    roots: &Roots,
+) -> CargoResult<()> {
     for entry in walkdir::WalkDir::new(out) {
         let entry = entry?;
         if !entry.file_type().is_file() || entry.metadata()?.len() > MAX_TEXT {
@@ -1866,7 +1906,8 @@ fn unroot(out: &Path, out_dir: Option<&str>, roots: &Roots) -> CargoResult<()> {
             continue;
         };
         if roots.named_in(text) {
-            paths::write(entry.path(), unroot_text(text, out_dir, roots))?;
+            let text = utf8_in_utf8_out(without_views(text.as_bytes(), views));
+            paths::write(entry.path(), unroot_text(&text, out_dir, roots))?;
         }
     }
     Ok(())
@@ -1936,7 +1977,7 @@ fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
 /// generated code is in the crate's hash, and a dependent compiled against
 /// one action's metadata must link with the other's library. Made once,
 /// whole, by renaming it into place, so the two may race to make it.
-fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
+pub(super) fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
     let named = |path: &Path| -> CargoResult<Option<String>> {
         if std::fs::metadata(path)?.len() > MAX_TEXT {
             return Ok(None);
