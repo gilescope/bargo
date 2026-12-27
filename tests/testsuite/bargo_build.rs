@@ -341,6 +341,33 @@ fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
     );
 }
 
+/// `RUSTC` may name a program that runs `rustc` itself. On an action's PATH
+/// that is the compiler, never the program: it would start itself for ever,
+/// until the user can start no process at all.
+#[cfg(unix)]
+#[cargo_test]
+fn a_rustc_wrapper_that_runs_rustc_does_not_run_itself() {
+    require_buck!();
+    let p = workspace("foo", "42")
+        // Stops at its second start: left to go on, it takes the machine.
+        .file(
+            "wrapper",
+            "#!/bin/sh\n\
+             if [ -n \"$WRAPPED\" ]; then echo 'the wrapper ran itself' >&2; exit 1; fi\n\
+             WRAPPED=1 exec rustc \"$@\"\n",
+        )
+        .build();
+    let wrapper = p.root().join("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    buck(&p, "build -p app")
+        .env("RUSTC", &wrapper)
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data("answer 42\n")
+        .run();
+}
+
 /// rustc's dep-info names its outputs and sources by absolute path. Kept as
 /// written, a crate compiled again in another checkout (after a cache miss)
 /// differs from the cached one, and so does every dependent's key.

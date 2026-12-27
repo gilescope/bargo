@@ -573,13 +573,13 @@ fn make_dsyms(out: &Path, cwd: &Path, path: Option<&std::ffi::OsStr>) -> CargoRe
 }
 
 #[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_: &Path) -> bool {
+pub(super) fn is_executable(_: &Path) -> bool {
     false
 }
 
