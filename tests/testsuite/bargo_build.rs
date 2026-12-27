@@ -6504,3 +6504,76 @@ fn action_tool_that_is_not_a_name_is_an_error() {
         )
         .run();
 }
+
+/// A script that reads `outside`, unknown to its key when it is not watched.
+fn verified(p: &Project) -> cargo_test_support::Execs {
+    let mut e = buck(p, "build");
+    e.env("BARGO_SEAL", "off").env("BARGO_VERIFY", "on");
+    e
+}
+
+#[cargo_test]
+fn verify_finds_nothing_in_a_sound_build() {
+    require_buck!();
+    let p = workspace("sound", "42").build();
+    buck(&p, "build")
+        .env("BARGO_VERIFY", "on")
+        .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same[..]")
+        .run();
+    let dir = p.root().join("target/bargo/buck-out");
+    assert!(dir.join("v2").exists());
+    assert!(!dir.join("bargo-given").exists() && !dir.join("bargo-again").exists());
+}
+
+#[cargo_test]
+fn verify_names_a_result_that_is_out_of_date() {
+    require_buck!();
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "one").unwrap();
+    let p = reads_outside(&outside);
+    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    std::fs::write(&outside, "two").unwrap();
+    // Nothing says that the script is to run again.
+    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    verified(&p)
+        .with_status(101)
+        .with_stderr_contains("[..]built again without the cache, 1 unit differs[..]")
+        .with_stderr_contains("[..]build script[..]`out/[..]`[..]")
+        .run();
+}
+
+#[cargo_test]
+fn verify_tells_a_unit_no_build_makes_twice_from_a_wrong_result() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("clock", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/now"), now.to_string()).unwrap();
+                }
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    verified(&p)
+        .with_stderr_contains("[WARNING] [..]different each time it is built[..]")
+        .run();
+}
+
+#[cargo_test]
+fn verify_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("v", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_VERIFY", "sometimes")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_VERIFY=sometimes is not a setting")
+        .run();
+}

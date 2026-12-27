@@ -47,6 +47,7 @@ mod share;
 mod timing;
 mod tree;
 mod upstream;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -425,6 +426,130 @@ pub(crate) fn compile<'gctx>(
     runner.finish(false)
 }
 
+/// The names of the graph's metadata-only actions.
+fn metadata_units(graph: &Value) -> impl Iterator<Item = String> {
+    let units = graph["units"].as_array().into_iter().flatten();
+    units
+        .filter_map(|unit| unit["name"].as_str())
+        .filter(|name| name.ends_with(META))
+        .map(str::to_owned)
+}
+
+/// Builds every unit again without the cache, and fails if one is not what
+/// `outputs` holds: see [`verify`].
+fn verify_build(
+    runner: &BuildRunner<'_, '_>,
+    project: &Path,
+    graph: &Arc<Value>,
+    units: &BTreeMap<String, &Unit>,
+    targets: &[&str],
+    outputs: &BTreeMap<String, Outputs>,
+    sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+) -> CargoResult<()> {
+    let gctx = runner.bcx.gctx;
+    let named = |name: &str| {
+        let unit = units.get(name.strip_suffix(META).unwrap_or(name));
+        unit.map_or_else(
+            || name.to_owned(),
+            |unit| match unit.mode.is_run_custom_build() {
+                true => format!("the build script of `{}`", unit.pkg.package_id()),
+                false => format!("{} of `{}`", crate_key(unit), unit.pkg.package_id()),
+            },
+        )
+    };
+    let user = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
+    let build = || -> CargoResult<BTreeMap<String, Outputs>> {
+        let all = |_: &str| true;
+        let round = run_buck2(runner, project, graph, units, targets, all, sizes, false);
+        // Its directory is moved next.
+        kill_daemon(user, project);
+        match round? {
+            Round::Built(outputs) => Ok(outputs),
+            Round::Failed(_) => {
+                let failures = report::failures(project)?;
+                let (name, failure) = failures.first_key_value().context("no unit failed")?;
+                gctx.shell().err().write_all(&failure.stderr)?;
+                let name = named(name);
+                bail!("{name} builds with the cache and fails without it: its output is above")
+            }
+            Round::Denied(denied) => {
+                let (name, paths) = denied.first_key_value().context("nothing was read")?;
+                let paths = paths.iter().take(3);
+                let paths = paths.map(|path| seal::checked(path).unwrap_or(path));
+                bail!(
+                    "{} reads what its result in the cache is not keyed by: `{}`\n\
+                     help: change a file of its package and build, and bargo learns of it",
+                    named(name),
+                    paths.format("`, `")
+                )
+            }
+        }
+    };
+    kill_daemon(user, project);
+    let space = verify::Space::new(project, outputs)?;
+    gctx.shell()
+        .status("Verifying", "the build: again, without the cache")?;
+    let again = build()?;
+    let differing = space.from_given(outputs, &again)?;
+    if differing.is_empty() {
+        space.restore()?;
+        let count = targets.len();
+        let same = format!("{count} units: built again without the cache, the same");
+        return gctx.shell().status("Verified", same);
+    }
+    // One that is different each time is no fault of the cache's.
+    space.next()?;
+    let unsteady = space.from_again(&again, &build()?)?;
+    space.restore()?;
+    let listed = graph["units"].as_array().into_iter().flatten();
+    let listed: BTreeMap<&str, &Value> = listed
+        .filter_map(|unit| Some((unit["name"].as_str()?, &unit["deps"])))
+        .collect();
+    let deps = |name: &str| -> Vec<String> {
+        let deps = listed.get(name).and_then(|deps| deps.as_array());
+        let deps = deps.into_iter().flatten().filter_map(Value::as_str);
+        deps.map(str::to_owned).collect()
+    };
+    let changed = |name: &str| {
+        let file = differing[name].replace('\\', "/");
+        format!("{}: `{file}`", named(name))
+    };
+    let causes = verify::causes(&differing, deps);
+    let (unsteady, wrong): (Vec<&str>, Vec<&str>) = causes
+        .iter()
+        .partition(|name| unsteady.contains_key(**name));
+    for name in unsteady {
+        gctx.shell().warn(format!(
+            "different each time it is built, {}",
+            changed(name)
+        ))?;
+    }
+    let built_from = differing.len() - causes.len();
+    if 0 < built_from {
+        gctx.shell().note(format!(
+            "{built_from} more differ, as what is built from those does: not compared further"
+        ))?;
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let list: String = wrong
+        .iter()
+        .map(|n| format!("\n  {}", changed(n)))
+        .collect();
+    let differ = match wrong.len() {
+        1 => "1 unit differs".to_owned(),
+        count => format!("{count} units differ"),
+    };
+    bail!(
+        "built again without the cache, {differ} from what this build was given:{list}\n\
+         note: something that shapes it is not in its key, which is a bug in bargo unless \
+         {SEAL_ENV}=off\n\
+         help: `{CACHE_ENV}={CACHE_OFF}` and a new target directory build without the \
+         cached result"
+    )
+}
+
 /// Returns each unit's unused dependencies.
 fn build(
     runner: &BuildRunner<'_, '_>,
@@ -522,6 +647,7 @@ fn build(
     let mut rerun = BTreeSet::new();
     // How many times each unit looked at paths not listed for it.
     let mut unsettled: BTreeMap<String, usize> = BTreeMap::new();
+    let verifying = verify::wanted(gctx)?;
     let recorder = timing::Recorder::start(runner, project)?;
     let unconfined = unconfined_packages(runner, units.values().copied())?;
     // Units that were fresh: up to date before this build.
@@ -553,11 +679,20 @@ fn build(
                 .get(name)
                 .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
                 || uplifted.contains(name)
+                || verifying
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
         let sizes = &recorder.sizes;
-        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full, sizes)? {
+        // What dependents compile against is a result of its own in the cache.
+        let metadata: Vec<String> = match verifying {
+            true => metadata_units(&graph).collect(),
+            false => Vec::new(),
+        };
+        let metadata = metadata.iter().map(String::as_str);
+        let targets: Vec<&str> = targets.iter().copied().chain(metadata).collect();
+        let round = run_buck2(runner, project, &graph, &units, &targets, full, sizes, true)?;
+        let outputs = match round {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -635,6 +770,9 @@ fn build(
         // that is not about the environment fails again, as it would have.
         if again {
             continue;
+        }
+        if verifying && failures.is_empty() {
+            verify_build(runner, project, &graph, &units, &targets, &outputs, sizes)?;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
         // Nothing ran or was fetched, as when the daemon held the last
@@ -932,6 +1070,8 @@ fn run_buck2(
     targets: &[&str],
     full: impl Fn(&str) -> bool,
     sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+    // Without it, every action runs: see `verify`.
+    cached: bool,
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
@@ -992,6 +1132,7 @@ fn run_buck2(
         .arg("--event-log")
         .arg(report::EVENT_LOG)
         .arg(format!("--num-threads={threads}"))
+        .args((!cached).then_some("--config=bargo.cache=false"))
         .arg("@.bargo/targets.args")
         .current_dir(root);
     // A running daemon learns of the graph bargo just wrote from the file
