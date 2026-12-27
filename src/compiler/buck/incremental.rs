@@ -15,6 +15,7 @@
 //! whatever is there, so nothing shared was ever built on any.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -213,12 +214,15 @@ pub(super) fn settle_names(out: &Path) -> CargoResult<()> {
 }
 
 /// Replaces the tags in `bytes` by as many zeros: an archive's names keep
-/// their length, and its members their place.
+/// their length, and its members their place. A COFF object also holds its
+/// own name in a section of debug info, and a checksum of that section, which
+/// is made right again.
 fn untag(bytes: &mut [u8]) -> bool {
     const END: &[u8] = b".rcgu.o";
     /// A random `u32` in base 36, which rustc pads.
     const TAG: usize = 7;
     let ends: Vec<usize> = memmem::find_iter(bytes, END).collect();
+    let sums = checksums(bytes, &ends);
     let mut changed = false;
     for end in ends {
         let Some(start) = end.checked_sub(TAG) else {
@@ -231,7 +235,92 @@ fn untag(bytes: &mut [u8]) -> bool {
             changed = true;
         }
     }
+    for (at, section) in sums {
+        let sum = checksum(&bytes[section]).to_le_bytes();
+        bytes[at..at + sum.len()].copy_from_slice(&sum);
+    }
     changed
+}
+
+/// Where the COFF objects in the archive `bytes` keep the checksum of each
+/// section that holds one of `names` (offsets, in order), and that section.
+/// Only a checksum that is right is listed, so nothing misread is changed.
+fn checksums(bytes: &[u8], names: &[usize]) -> Vec<(usize, Range<usize>)> {
+    /// An archive's magic, and the header of each member.
+    const MAGIC: &[u8] = b"!<arch>\n";
+    const HEADER: usize = 60;
+    let mut sums = Vec::new();
+    if !bytes.starts_with(MAGIC) {
+        return sums;
+    }
+    let mut at = MAGIC.len();
+    while let Some(header) = bytes.get(at..at + HEADER) {
+        let size = std::str::from_utf8(&header[48..58]).unwrap_or_default();
+        let Ok(size) = size.trim_end().parse::<usize>() else {
+            break;
+        };
+        let start = at + HEADER;
+        let Some(object) = start
+            .checked_add(size)
+            .and_then(|end| bytes.get(start..end))
+        else {
+            break;
+        };
+        for (sum, section) in coff_checksums(object).unwrap_or_default() {
+            let (sum, section) = (start + sum, start + section.start..start + section.end);
+            let next = names.partition_point(|&name| name < section.start);
+            let named = names.get(next).is_some_and(|name| section.contains(name));
+            if named && le32(bytes, sum) == Some(checksum(&bytes[section.clone()])) {
+                sums.push((sum, section));
+            }
+        }
+        // Members start at even offsets.
+        at = start + size + size % 2;
+    }
+    sums
+}
+
+/// Where a COFF object keeps the checksum of each of its sections, and that
+/// section. `None` if it is not one. The form for over 65,279 sections is not
+/// read: its checksums are left as they are.
+/// <https://learn.microsoft.com/windows/win32/debug/pe-format>
+fn coff_checksums(object: &[u8]) -> Option<Vec<(usize, Range<usize>)>> {
+    const SYMBOL: usize = 18;
+    const STATIC: u8 = 3;
+    let field = |at: usize| le32(object, at).map(|value| value as usize);
+    let half =
+        |at: usize| Some(usize::from(*object.get(at)?) | usize::from(*object.get(at + 1)?) << 8);
+    let (sections, symbols, count) = (half(2)?, field(8)?, field(12)?);
+    let headers = 20 + half(16)?;
+    let mut sums = Vec::new();
+    let mut index = 0;
+    while index < count {
+        let at = symbols + index * SYMBOL;
+        let symbol = object.get(at..at + SYMBOL)?;
+        let (section, class, records) = (half(at + 12)?, symbol[16], symbol[17]);
+        // A static symbol with a record after it stands for its section.
+        if class == STATIC && records > 0 && (1..=sections).contains(&section) {
+            let header = headers + (section - 1) * 40;
+            let (size, start) = (field(header + 16)?, field(header + 20)?);
+            object.get(start..start + size)?;
+            sums.push((at + SYMBOL + 8, start..start + size));
+        }
+        index += 1 + usize::from(records);
+    }
+    Some(sums)
+}
+
+fn le32(bytes: &[u8], at: usize) -> Option<u32> {
+    let bytes = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The checksum COFF objects hold of a section: CRC-32 with neither its first
+/// nor its last inversion.
+fn checksum(section: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(!0);
+    hasher.update(section);
+    !hasher.finalize()
 }
 
 #[cfg(test)]
@@ -331,5 +420,42 @@ mod tests {
         // One made without incremental state has no tag.
         let mut bytes = b"util.util.0b1c2d3e4f5a6b7c-cgu.0.rcgu.o".to_vec();
         assert!(!untag(&mut bytes));
+    }
+
+    /// A library with one COFF object, whose one section holds `text`.
+    fn coff_library(text: &[u8]) -> Vec<u8> {
+        let (raw, symbols) = (60u32, 60 + text.len() as u32);
+        let mut object = Vec::new();
+        object.extend(0x8664u16.to_le_bytes());
+        object.extend(1u16.to_le_bytes());
+        object.extend(0u32.to_le_bytes());
+        object.extend(symbols.to_le_bytes());
+        object.extend(2u32.to_le_bytes());
+        object.extend([0; 4]);
+        object.extend(b".debug$S");
+        object.extend([0; 8]);
+        object.extend((text.len() as u32).to_le_bytes());
+        object.extend(raw.to_le_bytes());
+        object.extend([0; 16]);
+        object.extend(text);
+        // The section's symbol: section 1, static, one auxiliary record.
+        object.extend(b".debug$S");
+        object.extend([0, 0, 0, 0, 1, 0, 0, 0, 3, 1]);
+        object.extend((text.len() as u32).to_le_bytes());
+        object.extend([0; 4]);
+        object.extend(checksum(text).to_le_bytes());
+        object.extend([0; 6]);
+        let mut library = b"!<arch>\n".to_vec();
+        library.extend(format!("{:<48}{:<10}`\n", "a.o/", object.len()).bytes());
+        library.extend(object);
+        library
+    }
+
+    /// A COFF object holds its own name, in a section it holds a checksum of.
+    #[test]
+    fn a_section_s_checksum_follows_the_tag_in_it() {
+        let mut library = coff_library(b"util.cgu.1p3evd9.rcgu.o");
+        assert!(untag(&mut library));
+        assert!(library == coff_library(b"util.cgu.0000000.rcgu.o"));
     }
 }
