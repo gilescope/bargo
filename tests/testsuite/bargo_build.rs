@@ -6505,15 +6505,23 @@ fn action_tool_that_is_not_a_name_is_an_error() {
         .run();
 }
 
-/// Checks the cache, with scripts not watched: what one reads is not in its key.
-fn verified(p: &Project) -> cargo_test_support::Execs {
+/// Builds with scripts not watched, so what one reads is not in its key.
+/// Linked files are the same each time: on Windows a program otherwise has the
+/// time it was linked at in it, and a `.pdb` is never the same twice.
+fn unwatched(p: &Project) -> cargo_test_support::Execs {
     let mut e = buck(p, "build");
-    e.env("BARGO_SEAL", "off").env("BARGO_VERIFY", "on");
-    // Else a program has the time it was linked at in it.
+    e.env("BARGO_SEAL", "off");
     #[cfg(all(windows, target_env = "msvc"))]
-    e.env("RUSTFLAGS", "-Clink-arg=/Brepro");
+    e.env("RUSTFLAGS", "-Clink-arg=/Brepro -Cstrip=symbols");
     #[cfg(all(windows, not(target_env = "msvc")))]
     e.env("RUSTFLAGS", "-Clink-arg=-Wl,--no-insert-timestamp");
+    e
+}
+
+/// As [`unwatched`], and checks the cache.
+fn verified(p: &Project) -> cargo_test_support::Execs {
+    let mut e = unwatched(p);
+    e.env("BARGO_VERIFY", "on");
     e
 }
 
@@ -6536,10 +6544,10 @@ fn verify_names_a_result_that_is_out_of_date() {
     let outside = paths::root().join("outside.txt");
     std::fs::write(&outside, "one").unwrap();
     let p = reads_outside(&outside);
-    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    unwatched(&p).run();
     std::fs::write(&outside, "two").unwrap();
     // Nothing says that the script is to run again.
-    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    unwatched(&p).run();
     verified(&p)
         .with_status(101)
         .with_stderr_contains("[..]built again without the cache, 1 unit differs[..]")
