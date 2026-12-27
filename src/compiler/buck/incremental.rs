@@ -167,6 +167,11 @@ impl State {
         })
     }
 
+    /// Whether what is built on it stays in this checkout.
+    pub(super) fn private(&self) -> bool {
+        self.private
+    }
+
     /// Where rustc keeps it.
     pub(super) fn path(&self) -> PathBuf {
         self.dir.join(STATE)

@@ -1051,6 +1051,15 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     };
     let mut all: Vec<OsString> = args.map(|a| into_slot(expand(a)).into()).collect();
     all.extend(extra_args);
+    // Kept here, a program needs no `.dSYM`, which takes longer to make than
+    // all else: a debugger finds its objects where it was linked, by paths
+    // that are then whole, as cargo's are.
+    if dsym && state.as_ref().is_some_and(State::private) {
+        dsym = false;
+        if let Some(at) = all.iter().position(|arg| arg == super::RELATIVE_OBJECTS) {
+            all.drain(at - 1..=at);
+        }
+    }
     if let Some(state) = &state {
         let mut arg = OsString::from("-Cincremental=");
         arg.push(state.path());

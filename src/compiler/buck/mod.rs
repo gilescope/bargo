@@ -1819,7 +1819,7 @@ fn export(
         }
         if debug_info != AppleDebugInfo::None {
             // `.` is where the action runs, which `dsymutil` reads from too.
-            args.extend([json!(["-C"]), json!(["link-arg=-Wl,-oso_prefix,."])]);
+            args.extend([json!(["-C"]), json!([RELATIVE_OBJECTS])]);
         }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.
@@ -3033,6 +3033,10 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     Ok(outputs)
 }
 
+/// The `-C` value that has a linked output name its objects from where it was
+/// linked. The action takes it, and the `-C` before it, out for one kept here.
+const RELATIVE_OBJECTS: &str = "link-arg=-Wl,-oso_prefix,.";
+
 /// How a unit's debug info is kept on an Apple target, where by default
 /// (`-C split-debuginfo=unpacked`) it stays in the object files a linked
 /// output names by path, rather than being copied in.
@@ -3126,8 +3130,12 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             // An executable's debug info, packed for an Apple target:
             // `foo.dSYM` beside `foo`, as cargo puts it.
             let dsym = dsym_of(&built);
+            let beside = dsym_of(dst);
             if dsym.is_dir() {
-                copy_dir(&dsym, &dsym_of(dst))?;
+                copy_dir(&dsym, &beside)?;
+            } else if beside.is_dir() {
+                // Of the program that was here before.
+                paths::remove_dir_all(&beside)?;
             }
         }
     }

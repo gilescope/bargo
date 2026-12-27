@@ -531,6 +531,50 @@ fn a_cached_binary_is_debuggable_without_the_checkout_that_linked_it() {
     );
 }
 
+/// A program built from an edit stays in its checkout, so its debug info is
+/// left in the objects it was linked from, as cargo leaves it: gathering it
+/// in a `.dSYM` takes longer than the rest of the build. The one an earlier
+/// build put there is another program's, and goes.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn an_edited_binary_is_debuggable_from_its_objects() {
+    require_buck!();
+    if Command::new("lldb").arg("--version").output().is_err() {
+        eprintln!("skipping: no lldb on PATH");
+        return;
+    }
+    let answer = nonce() % 1_000_000_000;
+    let p = workspace("foo", &answer.to_string()).build();
+    let bin = p.bin("app");
+    let dsym = bin.with_extension("dSYM");
+    as_a_user(&p, "build -p app").run();
+    assert!(dsym.is_dir(), "a shared binary has no `app.dSYM`");
+
+    p.change_file("util/src/lib.rs", &answers(answer + 1));
+    as_a_user(&p, "build -p app").run();
+    assert!(!dsym.exists(), "an edited binary has an `app.dSYM`");
+    // Run elsewhere than the workspace, as a debugger may be. `app`'s own
+    // objects, and those in `util`'s library.
+    for (function, line) in [("app::main", "main.rs:1"), ("util::answer", "lib.rs:1")] {
+        let lldb = Command::new("lldb")
+            .current_dir("/")
+            .args(["-b", "-o", &format!("breakpoint set -n {function}")])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        let lldb = String::from_utf8_lossy(&lldb.stdout);
+        assert!(
+            lldb.contains(&format!("at {line}")),
+            "lldb found no line for `{function}`:\n{lldb}"
+        );
+    }
+
+    // Undone, it is the shared one again, with its `.dSYM`.
+    p.change_file("util/src/lib.rs", &answers(answer));
+    as_a_user(&p, "build -p app").run();
+    assert!(dsym.is_dir(), "a binary from the cache has no `app.dSYM`");
+}
+
 /// rustc's dep-info names its outputs and sources by absolute path. Kept as
 /// written, a crate compiled again in another checkout (after a cache miss)
 /// differs from the cached one, and so does every dependent's key.
