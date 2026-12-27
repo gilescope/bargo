@@ -73,7 +73,6 @@ impl Space {
         two: &BTreeMap<String, Outputs>,
     ) -> CargoResult<BTreeMap<String, String>> {
         let (dir, one) = one;
-        let within = |out: &str| Path::new(out).components().skip(2).collect::<PathBuf>();
         let mut differing = BTreeMap::new();
         for (name, one) in one {
             let two = two
@@ -82,7 +81,7 @@ impl Space {
             let (Some(one), Some(two)) = (&one.out, &two.out) else {
                 continue;
             };
-            let (one, two) = (dir.join(within(one)), self.place.join(within(two)));
+            let (one, two) = (unit_dir(dir, one), unit_dir(&self.place, two));
             if let Some(file) = first_difference(&one, &two)? {
                 differing.insert(name.clone(), file);
             }
@@ -127,6 +126,24 @@ impl Drop for Space {
         if let Err(err) = self.restore() {
             tracing::debug!("{err:#}");
         }
+    }
+}
+
+/// Where `out`, `buck-out/v2/...` as buck2 reported it, is in the build now at
+/// `dir`. buck2 may name a unit's directory by what is in it, and link to that
+/// from `out`: on Windows by the absolute path the build was made at.
+fn unit_dir(dir: &Path, out: &str) -> PathBuf {
+    let out = dir.join(Path::new(out).components().skip(2).collect::<PathBuf>());
+    let Ok(link) = std::fs::read_link(&out) else {
+        return out;
+    };
+    let parts: Vec<_> = link.components().collect();
+    match parts
+        .iter()
+        .rposition(|part| part.as_os_str() == "buck-out")
+    {
+        Some(at) => dir.join(parts.iter().skip(at + 2).collect::<PathBuf>()),
+        None => paths::normalize_path(&out.with_file_name(link)),
     }
 }
 
@@ -224,6 +241,37 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// buck2 names a unit's directory by what is in it, and links to that.
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_s_directory_may_be_a_link() {
+        for absolute in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let place = dir.path().join("buck-out/v2");
+            let make = |text: &str| {
+                let real = Path::new("art/u").join(text).join("out");
+                paths::create_dir_all(place.join(&real)).unwrap();
+                paths::write(place.join(&real).join("f"), text).unwrap();
+                paths::create_dir_all(place.join("art/cfg/u")).unwrap();
+                let to = match absolute {
+                    true => place.join(&real),
+                    false => Path::new("../../..").join(&real),
+                };
+                super::super::symlink_dir(&to, &place.join("art/cfg/u/out")).unwrap();
+            };
+            let out = Some("buck-out/v2/art/cfg/u/out".to_owned());
+            let outputs = BTreeMap::from([("u".to_owned(), Outputs { out, stderr: None })]);
+            make("given");
+            let space = Space::new(dir.path(), &outputs).unwrap();
+            make("other");
+            let found = space.from_given(&outputs, &outputs).unwrap();
+            assert_eq!(Path::new(&found["u"]), Path::new("out").join("f"));
+            space.next().unwrap();
+            make("other");
+            assert!(space.from_again(&outputs, &outputs).unwrap().is_empty());
+        }
     }
 
     #[test]

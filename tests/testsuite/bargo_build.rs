@@ -6505,10 +6505,15 @@ fn action_tool_that_is_not_a_name_is_an_error() {
         .run();
 }
 
-/// A script that reads `outside`, unknown to its key when it is not watched.
+/// Checks the cache, with scripts not watched: what one reads is not in its key.
 fn verified(p: &Project) -> cargo_test_support::Execs {
     let mut e = buck(p, "build");
     e.env("BARGO_SEAL", "off").env("BARGO_VERIFY", "on");
+    // Else a program has the time it was linked at in it.
+    #[cfg(all(windows, target_env = "msvc"))]
+    e.env("RUSTFLAGS", "-Clink-arg=/Brepro");
+    #[cfg(all(windows, not(target_env = "msvc")))]
+    e.env("RUSTFLAGS", "-Clink-arg=-Wl,--no-insert-timestamp");
     e
 }
 
@@ -6516,9 +6521,9 @@ fn verified(p: &Project) -> cargo_test_support::Execs {
 fn verify_finds_nothing_in_a_sound_build() {
     require_buck!();
     let p = workspace("sound", "42").build();
-    buck(&p, "build")
-        .env("BARGO_VERIFY", "on")
+    verified(&p)
         .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same[..]")
+        .with_stderr_does_not_contain("[..]different each time it is built[..]")
         .run();
     let dir = p.root().join("target/bargo/buck-out");
     assert!(dir.join("v2").exists());
