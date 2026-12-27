@@ -5661,7 +5661,10 @@ fn buck_reports_a_failed_build_script_as_the_job_queue_does() {
 fn without_confined_note(transcript: &str) -> String {
     const NOTE: &[&str] = &[
         "note: bargo ran it without the network",
-        "help: if it needs more, and you trust it",
+        "help: if `foo` needs more, and you trust it",
+        "or, for every build on this machine, in ",
+        "[bargo]",
+        "unconfined = [",
     ];
     let mut out: Vec<&str> = Vec::new();
     for line in transcript.lines() {
