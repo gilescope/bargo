@@ -235,7 +235,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 /// 13. A script's `OUT_DIR` with paths put back is at the same path in every
 ///    checkout. Before, a library made in one did not go with the metadata
 ///    of it another had cached.
-const EPOCH: u32 = 13;
+/// 14. On macOS a proc macro's install name is its crate's. Before, the path
+///    it was linked at, so one made again in another checkout was another file.
+const EPOCH: u32 = 14;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -1794,7 +1796,24 @@ fn export(
         }
         if debug_info != AppleDebugInfo::None {
             // `.` is where the action runs, which `dsymutil` reads from too.
-            args.extend([json!(["-C"]), json!(["link-arg=-Wl,-oso_prefix,."])]);
+            // A downloaded crate's is its own directory, and a target
+            // directory may be anywhere: then both use the project's.
+            let at = cmd.get_cwd().unwrap_or(runner.bcx.ws.root());
+            // `CARGO_TARGET_DIR=../x` is `<cwd>/../x` here, not below it.
+            let project = paths::normalize_path(&project_dir(runner));
+            let prefix = match project.starts_with(at) {
+                true => ".".to_owned(),
+                false => format!("{}/", action::PROJECT),
+            };
+            let prefix = format!("link-arg=-Wl,-oso_prefix,{prefix}");
+            args.extend([json!(["-C"]), json!([prefix])]);
+            if unit.target.proc_macro() && !unit.mode.is_any_test() {
+                // Else its own path, which names this checkout and changes
+                // the key of all that uses it. rustc loads it by path.
+                let name = format!("{}.dylib", unit.target.crate_name());
+                let name = format!("link-arg=-Wl,-install_name,@rpath/{name}");
+                args.extend([json!(["-C"]), json!([name])]);
+            }
         }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.

@@ -531,8 +531,8 @@ fn outside_package(
     Ok(found.into_iter().collect())
 }
 
-/// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, where
-/// rustc ran, as the executable names its objects relative to it. With
+/// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, which the
+/// executable names its objects relative to. With
 /// `dsymutil`'s parallel linker, where it has one: three times as fast on a
 /// big binary as rustc's `packed`, whose `dsymutil` is single-threaded, and
 /// as reproducible.
@@ -546,10 +546,12 @@ fn make_dsyms(out: &Path, cwd: &Path, path: Option<&std::ffi::OsStr>) -> CargoRe
         }
         let mut dsym = exe.clone().into_os_string();
         dsym.push(".dSYM");
+        // It writes the name it is given in the bundle.
+        let given = exe.strip_prefix(cwd).unwrap_or(&exe);
         let run = |extra: &[&str]| {
             let mut cmd = Command::new("dsymutil");
             cmd.args(extra)
-                .arg(&exe)
+                .arg(given)
                 .arg("-o")
                 .arg(&dsym)
                 .current_dir(cwd);
@@ -1288,6 +1290,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     if dsym && output.status.success() {
         let at = Path::new(cwd.as_deref().unwrap_or(root));
+        // Where the binary's object names start: see `-oso_prefix`.
+        let project = Path::new(project);
+        let at = if project.starts_with(at) { at } else { project };
         let path = cmd.get_envs().find(|(key, _)| *key == "PATH");
         make_dsyms(&out, at, path.and_then(|(_, path)| path))?;
         // In the `.dSYM` now, which a binary from the cache brings.
