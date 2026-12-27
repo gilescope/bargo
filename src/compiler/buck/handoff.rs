@@ -34,6 +34,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use cargo_util::paths;
 
+use super::incremental::State;
 use crate::CargoResult;
 use crate::util::flock;
 
@@ -108,6 +109,8 @@ pub(super) struct Handoff {
     slot: PathBuf,
     /// The metadata action, which ends at the `.rmeta`.
     meta: bool,
+    /// The incremental state rustc is given, readied as it starts.
+    state: Option<State>,
 }
 
 /// What an action does next, by its slot.
@@ -137,7 +140,12 @@ pub(super) enum Handed {
 impl Handoff {
     pub(super) fn new(project: &str, unit: &str, meta: bool) -> Handoff {
         let slot = Path::new(project).join(HANDOFF).join(unit);
-        Handoff { slot, meta }
+        let state = None;
+        Handoff { slot, meta, state }
+    }
+
+    pub(super) fn with_state(self, state: Option<State>) -> Handoff {
+        Handoff { state, ..self }
     }
 
     /// Where rustc writes what goes in the action's output.
@@ -213,6 +221,9 @@ impl Handoff {
                     std::thread::sleep(POLL);
                 }
                 Next::Start => {
+                    if let Some(state) = &self.state {
+                        state.ready()?;
+                    }
                     let (token, makeflags) = match token.take() {
                         Some(token) => (Some(token), None),
                         None => take()?.unzip(),
@@ -518,6 +529,7 @@ mod tests {
         let meta = Handoff {
             slot: full.slot.clone(),
             meta: true,
+            state: None,
         };
         assert_eq!(meta.next(&lock).unwrap(), Next::Wait);
         paths::write(full.slot.join(READY), "").unwrap();

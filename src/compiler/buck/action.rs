@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use super::apply::Plan;
 use super::checkout;
+use super::incremental;
+use super::incremental::State;
 #[cfg(windows)]
 use super::restricted;
 use super::seal;
@@ -743,6 +745,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut fix_ports: Vec<u16> = Vec::new();
     let mut handoff = None;
     let mut handoff_meta = false;
+    let mut state = None;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -812,6 +815,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--package") => package = args.next().map(|dir| expand(dir)),
             Some("--handoff") => handoff = args.next(),
             Some("--handoff-meta") => handoff_meta = true,
+            Some("--incremental") => {
+                let unit = args.next().context("--incremental needs a unit")?;
+                state = Some(State::of(Path::new(project), unit)?);
+            }
             Some("--fix-port") => {
                 let port = args.next().context("--fix-port needs a port")?;
                 fix_ports.push(port.parse().context("--fix-port is not a port")?);
@@ -1020,7 +1027,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         cmd.arg(&program);
     }
     #[cfg(unix)]
-    let handoff = handoff.map(|unit| super::handoff::Handoff::new(project, unit, handoff_meta));
+    let handoff = handoff.map(|unit| {
+        super::handoff::Handoff::new(project, unit, handoff_meta).with_state(state.clone())
+    });
     #[cfg(not(unix))]
     let handoff: Option<std::convert::Infallible> = {
         anyhow::ensure!(
@@ -1042,6 +1051,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     };
     let mut all: Vec<OsString> = args.map(|a| into_slot(expand(a)).into()).collect();
     all.extend(extra_args);
+    if let Some(state) = &state {
+        let mut arg = OsString::from("-Cincremental=");
+        arg.push(state.path());
+        all.push(arg);
+    }
     if !script {
         // Keeps the checkout's absolute paths out of debuginfo and `file!()`.
         // The last that matches wins: the project, often in the workspace,
@@ -1167,6 +1181,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let _ = file.write_all(line.as_bytes());
         }
     };
+    // A pipelined library's is readied by the action that starts its rustc.
+    if let Some(state) = state.as_ref().filter(|_| handoff.is_none()) {
+        state.ready()?;
+    }
     #[cfg(windows)]
     let ran = if confined {
         let output = restricted::output(&restricted::restriction()?, &cmd);
@@ -1258,6 +1276,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     unroot_dep_info(&out, &roots)?;
+    if let Some(state) = state.as_ref().filter(|_| output.status.success()) {
+        incremental::settle_names(&out)?;
+        state.keep()?;
+    }
     if !output.status.success()
         && show
         && let Some(unit) = &unit

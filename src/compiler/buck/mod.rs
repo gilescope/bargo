@@ -34,6 +34,7 @@ mod doc;
 mod durations;
 #[cfg(unix)]
 mod handoff;
+mod incremental;
 mod learned;
 #[cfg(unix)]
 mod priority;
@@ -1631,6 +1632,7 @@ fn export(
 
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
+    let unset = runner.bcx.profiles.incremental_is_unset();
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -1667,6 +1669,9 @@ fn export(
         let mut linker = Some("cc".to_owned());
         // One named by its path, which rustc runs wherever PATH points.
         let mut linker_at = None;
+        // cargo's choice, for a development build, or the user's.
+        let mut state = false;
+        let mut counted = false;
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1685,11 +1690,13 @@ fn export(
                     Some(value) => value,
                     None => cmd_args.next().flatten().context("`-C` without a value")?,
                 };
-                // Incremental state is per checkout and would defeat the shared cache.
+                // Kept in bargo's project, and used by its own rules.
                 if value.starts_with("incremental=") {
+                    state = true;
                     continue;
                 }
                 unpacked |= value == "split-debuginfo=unpacked";
+                counted |= value.starts_with("codegen-units=");
                 if let Some(named) = value.strip_prefix("linker=") {
                     linker = (!named.contains(['/', '\\'])).then(|| named.to_owned());
                     linker_at = Path::new(named).is_absolute().then(|| named.to_owned());
@@ -1703,6 +1710,17 @@ fn export(
             }
             // A script runs in its package's directory, not the workspace root.
             args.push(paths.rewrite(arg));
+        }
+
+        let compiled = !script && !doc;
+        let local = unit.pkg.package_id().source_id().is_path();
+        if compiled && !state && incremental::by_default(runner.bcx.ws, unset, local, &unit.profile)
+        {
+            state = true;
+            if !counted {
+                let units = format!("codegen-units={}", incremental::RELEASE_UNITS);
+                args.extend([json!(["-C"]), json!([units])]);
+            }
         }
 
         let mut env = base_env.clone();
@@ -1983,6 +2001,7 @@ fn export(
             "linked": docs.linked.get(*name),
             "unconfined": unconfined.contains(&unit.pkg.package_id()),
             "private": private.contains(unit),
+            "incremental": (compiled && state).then_some(name),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -1992,6 +2011,7 @@ fn export(
         exported.push(full);
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
+    incremental::settle(&project, &mut exported)?;
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
