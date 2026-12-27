@@ -46,6 +46,7 @@ mod secret_env;
 mod share;
 mod timing;
 mod tree;
+mod unconfined;
 mod upstream;
 
 use std::collections::BTreeMap;
@@ -99,8 +100,6 @@ use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use crate::workspace::PackageId;
-use crate::workspace::PackageIdSpec;
-use crate::workspace::PackageIdSpecQuery as _;
 use crate::workspace::TargetKind;
 use crate::workspace::Workspace;
 use upstream::ArtifactInfo;
@@ -194,10 +193,6 @@ fn tool_identity(
     Ok(at)
 }
 
-/// Packages whose actions run unconfined, as `-p` names them, separated by
-/// commas: trusted as cargo trusts every package. From the process's
-/// environment only, as [`CONFINE_ENV`] is.
-const UNCONFINED_ENV: &str = "BARGO_UNCONFINED";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
 const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
@@ -519,7 +514,7 @@ fn build(
     // How many times each unit looked at paths not listed for it.
     let mut unsettled: BTreeMap<String, usize> = BTreeMap::new();
     let recorder = timing::Recorder::start(runner, project)?;
-    let unconfined = unconfined_packages(runner, units.values().copied())?;
+    let unconfined = unconfined::packages(gctx, units.values().map(|u| u.pkg.package_id()))?;
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
@@ -557,6 +552,11 @@ fn build(
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
+                for (name, failure) in &mut failures {
+                    if let Some(unit) = units.get(name.as_str()) {
+                        unconfined::explain(gctx, unit.pkg.package_id(), failure);
+                    }
+                }
                 outputs
             }
             Round::Denied(denied) => {
@@ -1999,43 +1999,6 @@ fn export(
         .finish_hex();
     graph["generation"] = json!(generation[..16]);
     Ok(graph)
-}
-
-/// The packages of `units` that [`UNCONFINED_ENV`] names, said once a build.
-/// A name that matches none is an error, as a misspelt one would otherwise
-/// leave its package confined without a word.
-fn unconfined_packages<'a>(
-    runner: &BuildRunner<'_, '_>,
-    units: impl Iterator<Item = &'a Unit>,
-) -> CargoResult<BTreeSet<PackageId>> {
-    let gctx = runner.bcx.gctx;
-    let Ok(names) = gctx.get_env(UNCONFINED_ENV) else {
-        return Ok(BTreeSet::new());
-    };
-    let specs = names
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| Ok((name, PackageIdSpec::parse(name)?)))
-        .collect::<CargoResult<Vec<_>>>()
-        .with_context(|| format!("{UNCONFINED_ENV}={names} is not a list of packages"))?;
-    let ids: BTreeSet<PackageId> = units.map(|unit| unit.pkg.package_id()).collect();
-    let mut unconfined = BTreeSet::new();
-    for (name, spec) in &specs {
-        let matched: Vec<_> = ids.iter().filter(|id| spec.matches(**id)).collect();
-        if matched.is_empty() {
-            bail!(
-                "{UNCONFINED_ENV} names `{name}`, which is not in this build\n\
-                 help: name packages as `-p` does: `name` or `name@version`"
-            );
-        }
-        unconfined.extend(matched);
-    }
-    for id in &unconfined {
-        gctx.shell()
-            .status("Unconfined", format!("{id} ({UNCONFINED_ENV})"))?;
-    }
-    Ok(unconfined)
 }
 
 /// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
