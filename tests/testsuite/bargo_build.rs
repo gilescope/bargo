@@ -6507,12 +6507,12 @@ fn action_tool_that_is_not_a_name_is_an_error() {
 
 /// Builds with scripts not watched, so what one reads is not in its key.
 /// Linked files are the same each time: on Windows a program otherwise has the
-/// time it was linked at in it, and a `.pdb` is never the same twice.
+/// time it was linked at in it.
 fn unwatched(p: &Project) -> cargo_test_support::Execs {
     let mut e = buck(p, "build");
     e.env("BARGO_SEAL", "off");
     #[cfg(all(windows, target_env = "msvc"))]
-    e.env("RUSTFLAGS", "-Clink-arg=/Brepro -Cstrip=symbols");
+    e.env("RUSTFLAGS", "-Clink-arg=/Brepro");
     #[cfg(all(windows, not(target_env = "msvc")))]
     e.env("RUSTFLAGS", "-Clink-arg=-Wl,--no-insert-timestamp");
     e

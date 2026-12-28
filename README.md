@@ -57,7 +57,8 @@ it can write anywhere you can, the shared cache included.
 the cache, and compares what each crate and build script made. It fails if a
 cached result is not what a fresh build makes, and warns of a crate that no two
 builds make alike. It costs a full build, so it is for CI and for finding bugs.
-Compiler messages are not compared.
+Compiler messages and `.pdb` files are not compared. On Windows link with
+`/Brepro`: a program otherwise holds the time it was linked, and gets the warning.
 
 ## Why
 

@@ -184,12 +184,14 @@ fn first_difference(one: &Path, two: &Path) -> CargoResult<Option<String>> {
     Ok(None)
 }
 
-/// Every file and symbolic link in `dir`, relative to it.
+/// Every file and symbolic link in `dir`, relative to it, but for `.pdb`s: no
+/// two links on Windows make the same one, and nothing is built from it.
 fn files(dir: &Path) -> CargoResult<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     for entry in walkdir::WalkDir::new(dir) {
         let entry = entry?;
-        if !entry.file_type().is_dir() {
+        let pdb = entry.path().extension().is_some_and(|ext| ext == "pdb");
+        if !entry.file_type().is_dir() && !pdb {
             files.insert(entry.path().strip_prefix(dir)?.to_owned());
         }
     }
@@ -272,6 +274,21 @@ mod tests {
             make("other");
             assert!(space.from_again(&outputs, &outputs).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_pdb_is_not_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("1/out"), dir.path().join("2/out"));
+        for (out, text) in [(&one, "one"), (&two, "two")] {
+            paths::create_dir_all(out).unwrap();
+            paths::write(out.join("app.pdb"), text).unwrap();
+            paths::write(out.join("app.exe"), "same").unwrap();
+        }
+        assert_eq!(first_difference(&one, &two).unwrap(), None);
+        paths::write(two.join("z"), "").unwrap();
+        let found = first_difference(&one, &two).unwrap().unwrap();
+        assert_eq!(Path::new(&found), Path::new("out").join("z"));
     }
 
     #[test]
