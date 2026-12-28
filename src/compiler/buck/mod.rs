@@ -3072,9 +3072,14 @@ fn write_project(
         project.join(action::HOME_FILE),
         action::path_file_bytes(home),
     )?;
-    // A bare name, as cargo runs it, is what the shell's PATH finds.
+    // The compiler itself: `RUSTC` may name a program that runs `rustc`, which
+    // must not find itself. Failing that, a bare name, as cargo runs it, is
+    // what the shell's PATH finds.
+    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
+    let compiler = sysroot.join("bin").join("rustc");
     let rustc = &runner.bcx.rustc().path;
     let rustc = match rustc.parent() {
+        _ if action::is_executable(&compiler) => compiler,
         Some(dir) if dir.as_os_str().is_empty() => rustc
             .to_str()
             .and_then(|name| action::find_tool(name, &shell))
