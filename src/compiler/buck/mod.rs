@@ -34,6 +34,7 @@ mod doc;
 mod durations;
 #[cfg(unix)]
 mod handoff;
+mod incremental;
 mod learned;
 #[cfg(unix)]
 mod priority;
@@ -100,6 +101,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::Package;
 use crate::workspace::PackageId;
 use crate::workspace::TargetKind;
 use crate::workspace::Workspace;
@@ -580,7 +582,7 @@ fn build(
     for unit in units.values() {
         let id = unit.pkg.package_id();
         if !sources.contains_key(&id) {
-            sources.insert(id, source(&mut trees, id, unit.pkg.root())?);
+            sources.insert(id, source(gctx, &mut trees, &unit.pkg)?);
         }
     }
     lock.seed(sources);
@@ -1386,13 +1388,23 @@ fn git_head(root: &Path) -> String {
     .clone()
 }
 
-/// What `id`, whose package is in `dir`, is learned of: a downloaded
-/// package is its version, from its source; the workspace's are whatever is
-/// in their directory.
-fn source(trees: &mut tree::Trees, id: PackageId, dir: &Path) -> CargoResult<String> {
-    match id.source_id().is_path() {
-        true => trees.identity(dir),
-        false => Ok(id.source_id().as_encoded_url().to_string()),
+/// Whether cargo downloaded `pkg` to where it keeps such packages, so that
+/// its version or commit names what is in it. Any other is whatever is in its
+/// directory: the workspace's, and a vendored one, which its id still says is
+/// from crates.io.
+fn downloaded(gctx: &GlobalContext, pkg: &Package) -> bool {
+    let kept = [gctx.registry_source_path(), gctx.git_checkouts_path()];
+    !pkg.package_id().source_id().is_path()
+        && kept
+            .iter()
+            .any(|kept| pkg.root().starts_with(kept.as_path_unlocked()))
+}
+
+/// What `pkg` is learned of: see [`downloaded`].
+fn source(gctx: &GlobalContext, trees: &mut tree::Trees, pkg: &Package) -> CargoResult<String> {
+    match downloaded(gctx, pkg) {
+        true => Ok(pkg.package_id().source_id().as_encoded_url().to_string()),
+        false => trees.identity(pkg.root()),
     }
 }
 
@@ -1767,6 +1779,7 @@ fn export(
 
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
+    let unset = runner.bcx.profiles.incremental_is_unset();
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -1803,6 +1816,9 @@ fn export(
         let mut linker = Some("cc".to_owned());
         // One named by its path, which rustc runs wherever PATH points.
         let mut linker_at = None;
+        // cargo's choice, for a development build, or the user's.
+        let mut state = false;
+        let mut counted = false;
         let mut cmd_args = cmd.get_args().map(|a| a.to_str());
         while let Some(arg) = cmd_args.next() {
             let arg = arg.context("argument is not UTF-8")?;
@@ -1821,11 +1837,13 @@ fn export(
                     Some(value) => value,
                     None => cmd_args.next().flatten().context("`-C` without a value")?,
                 };
-                // Incremental state is per checkout and would defeat the shared cache.
+                // Kept in bargo's project, and used by its own rules.
                 if value.starts_with("incremental=") {
+                    state = true;
                     continue;
                 }
                 unpacked |= value == "split-debuginfo=unpacked";
+                counted |= value.starts_with("codegen-units=");
                 if let Some(named) = value.strip_prefix("linker=") {
                     linker = (!named.contains(['/', '\\'])).then(|| named.to_owned());
                     linker_at = Path::new(named).is_absolute().then(|| named.to_owned());
@@ -1839,6 +1857,17 @@ fn export(
             }
             // A script runs in its package's directory, not the workspace root.
             args.push(paths.rewrite(arg));
+        }
+
+        let compiled = !script && !doc;
+        let local = unit.pkg.package_id().source_id().is_path();
+        if compiled && !state && incremental::by_default(runner.bcx.ws, unset, local, &unit.profile)
+        {
+            state = true;
+            if !counted {
+                let units = format!("codegen-units={}", incremental::RELEASE_UNITS);
+                args.extend([json!(["-C"]), json!([units])]);
+            }
         }
 
         let mut env = base_env.clone();
@@ -1946,7 +1975,7 @@ fn export(
                 true => ".".to_owned(),
                 false => format!("{}/", action::PROJECT),
             };
-            let prefix = format!("link-arg=-Wl,-oso_prefix,{prefix}");
+            let prefix = format!("{OBJECT_PREFIX}{prefix}");
             args.extend([json!(["-C"]), json!([prefix])]);
             if unit.target.proc_macro() && !unit.mode.is_any_test() {
                 // Else its own path, which names this checkout and changes
@@ -1998,8 +2027,8 @@ fn export(
         let can = !WITNESS.is_empty() || seal == "strict";
         let sealed = script && can && seal != "off";
         let mut reads = Vec::new();
-        if unit.pkg.package_id().source_id().is_path() {
-            // Anything else is downloaded, named by its version or commit.
+        let downloaded = downloaded(gctx, &unit.pkg);
+        if !downloaded {
             let dir = unit.pkg.root();
             let at = trees.identity(dir)?;
             let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
@@ -2087,11 +2116,10 @@ fn export(
             };
             reads.push(format!("{mark}{path}={at}"));
         }
-        // A crate of the workspace: what it reads outside its package.
+        // A crate in the workspace: what it reads outside its package.
         let ws_root = runner.bcx.ws.root();
         let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
-        let package_dir =
-            package_dir.filter(|_| !script && !doc && unit.pkg.package_id().source_id().is_path());
+        let package_dir = package_dir.filter(|_| !script && !doc && !downloaded);
         if package_dir.is_some() {
             for path in lock.compile_reads(unit.pkg.package_id()) {
                 let at = identity(&ws_root.join(path))?;
@@ -2137,6 +2165,7 @@ fn export(
             "linked": docs.linked.get(*name),
             "unconfined": unconfined.contains(&unit.pkg.package_id()),
             "private": private.contains(unit),
+            "incremental": (compiled && state).then_some(name),
         });
         let mut full = full;
         if let Some(meta) = metas.get(name) {
@@ -2152,6 +2181,7 @@ fn export(
         exported.push(full);
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
+    incremental::settle(&project, &mut exported)?;
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
@@ -3141,6 +3171,10 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     Ok(outputs)
 }
 
+/// The `-C` value that has a linked output name its objects from the directory
+/// after it. The action takes it, and the `-C` before it, out for one kept here.
+const OBJECT_PREFIX: &str = "link-arg=-Wl,-oso_prefix,";
+
 /// How a unit's debug info is kept on an Apple target, where by default
 /// (`-C split-debuginfo=unpacked`) it stays in the object files a linked
 /// output names by path, rather than being copied in.
@@ -3234,8 +3268,12 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             // An executable's debug info, packed for an Apple target:
             // `foo.dSYM` beside `foo`, as cargo puts it.
             let dsym = dsym_of(&built);
+            let beside = dsym_of(dst);
             if dsym.is_dir() {
-                copy_dir(&dsym, &dsym_of(dst))?;
+                copy_dir(&dsym, &beside)?;
+            } else if beside.is_dir() {
+                // Of the program that was here before.
+                paths::remove_dir_all(&beside)?;
             }
         }
     }
