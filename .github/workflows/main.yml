@@ -76,7 +76,10 @@ jobs:
     strategy:
       matrix:
         # No macos-15 while its runners queue (the macOS legs below are off too).
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+        # Windows on Arm only where a leg uses it: see `test-after-merge`.
+        os: ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]'
+          || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "windows-11-arm"]') }}
     name: Build bargo ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -219,11 +222,6 @@ jobs:
           rust: stable-msvc
           target_env: msvc
           other: i686-pc-windows-msvc
-        - name: Windows aarch64 MSVC stable
-          os: windows-11-arm
-          rust: stable-msvc
-          target_env: msvc
-          other: i686-pc-windows-msvc
     name: Tests ${{ matrix.name }}
     steps: &test-steps
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -329,7 +327,7 @@ jobs:
       if: always() && runner.os == 'Windows'
       run: cat "$RUNNER_TEMP/bazbuck-local.log" || true
 
-  # bargo: the legs that seldom fail alone, half of a run's machine time: on
+  # bargo: the legs that seldom fail alone, most of a run's machine time: on
   # master once a PR is merged, and on a branch by hand (`workflow_dispatch`).
   test-after-merge:
     if: github.event_name != 'pull_request'
@@ -355,6 +353,11 @@ jobs:
         - name: Windows x86_64 MSVC nightly
           os: windows-latest
           rust: nightly-msvc
+          target_env: msvc
+          other: i686-pc-windows-msvc
+        - name: Windows aarch64 MSVC stable
+          os: windows-11-arm
+          rust: stable-msvc
           target_env: msvc
           other: i686-pc-windows-msvc
         - name: Windows aarch64 MSVC nightly
