@@ -3897,6 +3897,127 @@ fn pipelined_library_whose_generated_code_names_out_dir_links() {
     p.process(p.bin("app")).with_stdout_data("6 true\n").run();
 }
 
+/// Builds a workspace in checkout `a`, where the cache gets the metadata of
+/// `base` but not its library, then in `b`, which makes the library itself:
+/// what the cache holds after evicting one of the two. `include` is the
+/// generated file `base` includes; `files.rs` holds its own path, `code.rs`
+/// does not. Returns what `b`'s build said, and its program prints `said`.
+#[cfg(unix)]
+fn library_made_apart_from_its_metadata(include: &str, base: &str, said: &str) -> String {
+    let nonce = nonce();
+    // At one path for both, as it is in every key: fails `base`, once it is
+    // compiled, for as long as `fail` is there.
+    let fail = paths::root().join("fail");
+    let wrapper = paths::root().join("rustc-wrapper");
+    let script = format!(
+        "#!/bin/sh\n\
+         prev=\nfor arg; do\n\
+           [ \"$prev\" = --crate-name ] && name=$arg\n\
+           prev=$arg\n\
+         done\n\
+         \"$@\" || exit\n\
+         [ \"$name\" = base ] && [ -e '{}' ] && exit 1\n\
+         exit 0\n",
+        fail.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checkout = |name: &str| {
+        let manifest = |name: &str, deps: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                 edition = \"2024\"\n[dependencies]\n{deps}"
+            )
+        };
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"base\", \"mid\", \"app\"]\n",
+            )
+            .file("base/Cargo.toml", &manifest("base", ""))
+            .file(
+                "base/build.rs",
+                r#"
+                    fn main() {
+                        let out = std::env::var("OUT_DIR").unwrap();
+                        let files = format!("pub const FILES: &[&str] = &[\"{out}/files.rs\"];");
+                        std::fs::write(format!("{out}/files.rs"), files).unwrap();
+                        let code = "pub fn two() -> usize { 2 }";
+                        std::fs::write(format!("{out}/code.rs"), code).unwrap();
+                    }
+                "#,
+            )
+            .file(
+                "base/src/lib.rs",
+                &format!(
+                    "// {nonce}\ninclude!(concat!(env!(\"OUT_DIR\"), \"/{include}\"));\n{base}"
+                ),
+            )
+            .file(
+                "mid/Cargo.toml",
+                &manifest("mid", "base = { path = \"../base\" }"),
+            )
+            .file("mid/src/lib.rs", "pub fn n() -> usize { base::n() * 3 }")
+            .file(
+                "app/Cargo.toml",
+                &manifest(
+                    "app",
+                    "base = { path = \"../base\" }\nmid = { path = \"../mid\" }",
+                ),
+            )
+            .file(
+                "app/src/main.rs",
+                r#"fn main() { println!("{} {}", base::n(), mid::n()); }"#,
+            )
+            .build()
+    };
+    let build = |p: &Project| {
+        let mut e = buck(p, "build -v");
+        e.env("RUSTC_WRAPPER", &wrapper);
+        e
+    };
+    std::fs::write(&fail, "").unwrap();
+    build(&checkout("a"))
+        .with_status(101)
+        .with_stderr_contains("[..]could not compile `base` (lib)[..]")
+        .run();
+    std::fs::remove_file(&fail).unwrap();
+
+    let b = checkout("b");
+    let output = build(&b).run();
+    b.process(b.bin("app")).with_stdout_data(said).run();
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A library is the same whichever checkout makes it, though its script
+/// writes `OUT_DIR` in a file the library does not read, as
+/// cranelift-assembler-x64's does: a library made here must go with the
+/// metadata another checkout put in the cache, and is not this one's alone.
+#[cfg(unix)]
+#[cargo_test]
+fn a_library_goes_with_its_metadata_from_another_checkout() {
+    require_buck!();
+    let said =
+        library_made_apart_from_its_metadata("code.rs", "pub fn n() -> usize { two() }", "2 6\n");
+    assert!(!said.contains("names this checkout"), "{said}");
+}
+
+/// As [`a_library_goes_with_its_metadata_from_another_checkout`], for one
+/// that holds its `OUT_DIR`, so is another in each checkout: the two that do
+/// not match are noticed, and both made here.
+#[cfg(unix)]
+#[cargo_test]
+fn a_library_unlike_its_cached_metadata_is_made_again() {
+    require_buck!();
+    let base = "pub fn n() -> usize { FILES.len() * 2 }";
+    let said = library_made_apart_from_its_metadata("files.rs", base, "2 6\n");
+    assert!(
+        said.contains("Learned `base` (lib) names this checkout"),
+        "{said}"
+    );
+}
+
 #[cargo_test]
 fn pipelined_library_using_const_random_links() {
     require_buck!();

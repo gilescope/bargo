@@ -233,7 +233,10 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    back in its files. Before, it read the placeholders there.
 /// 12. A crate that names its checkout is keyed by it. Before, another
 ///    checkout was given it, and read this one's files.
-const EPOCH: u32 = 12;
+/// 13. A script's `OUT_DIR` with paths put back is at the same path in every
+///    checkout. Before, a library made in one did not go with the metadata
+///    of it another had cached.
+const EPOCH: u32 = 13;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -443,6 +446,7 @@ fn build(
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
     paths::create_dir_all(project)?;
+    action::settle_out_dirs(&roots)?;
     // Held until no action that reads a sealed value can run.
     let values = secret_env::Values::hold(project)?;
     // Digests of the packages' directories: the workspace is listed once.
@@ -1988,6 +1992,12 @@ fn export(
         if let Some(meta) = metas.get(name) {
             full["handoff"] = json!(name);
             exported.push(metadata_only(&full, meta));
+            // An input, so that a library is never taken from the cache
+            // with metadata it does not go with, and one made here is
+            // checked against it.
+            let deps = full["deps"].as_array_mut().expect("a list of units");
+            deps.push(json!(meta));
+            full["made_for"] = json!([deps.len() - 1]);
         }
         exported.push(full);
     }

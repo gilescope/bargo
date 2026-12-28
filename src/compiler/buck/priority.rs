@@ -47,7 +47,11 @@ pub(super) fn priorities(graph: &Value, costs: &BTreeMap<String, u64>) -> BTreeM
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        for dep in deps.iter().filter_map(|d| index.get(d.as_str()?)) {
+        // A library's own metadata twin is no step before it: one rustc
+        // makes both.
+        let twin = |dep: &str| dep.strip_suffix(META) == Some(names[i]);
+        let deps = deps.iter().filter_map(Value::as_str).filter(|d| !twin(d));
+        for dep in deps.filter_map(|d| index.get(d)) {
             dependents[*dep].push(i);
         }
     }
