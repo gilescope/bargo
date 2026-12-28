@@ -36,6 +36,8 @@ mod durations;
 mod handoff;
 mod learned;
 #[cfg(unix)]
+mod machine;
+#[cfg(unix)]
 mod priority;
 mod report;
 #[cfg(any(windows, test))]
@@ -244,6 +246,12 @@ const EPOCH: u32 = 14;
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
 /// Unix only.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// How many jobs all the builds on this machine have between them (see
+/// [`machine`]), or `off` for no limit but each one's own. By default half as
+/// many again as there are cores. A build alone has its `-j`. Unix only.
+const MACHINE_JOBS_ENV: &str = "BARGO_MACHINE_JOBS";
+/// In cargo's home: a file for each build that is running.
+const MACHINE_DIR: &str = "bargo-builds";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
 const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
@@ -1092,7 +1100,10 @@ fn run_buck2(
     paths::write(&argfile, wanted.join("\n") + "\n")?;
     let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
     let jobs = runner.bcx.jobs();
-    let jobserver = Jobserver::new(root, jobs)?;
+    let shared = machine_jobs(gctx.get_env(MACHINE_JOBS_ENV).ok())?;
+    let builds = gctx.cargo_home().join(MACHINE_DIR);
+    let shared = shared.map(|budget| (builds.as_path_unlocked(), budget));
+    let jobserver = Jobserver::new(root, jobs, shared)?;
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
@@ -1110,7 +1121,13 @@ fn run_buck2(
                     .extend(sized);
                 priority::priorities(&graph, &costs)
             };
-            Some(priority::Broker::start(root, &jobserver.path, priorities)?)
+            let owed = jobserver.owed();
+            Some(priority::Broker::start(
+                root,
+                &jobserver.path,
+                owed,
+                priorities,
+            )?)
         }
         None => None,
     };
@@ -1283,11 +1300,21 @@ struct Jobserver {
     path: PathBuf,
     /// Holds the pipe open: a pipe no process has open loses its contents.
     _pipe: std::fs::File,
+    /// Keeps this build to its share of the machine, if it has one.
+    #[cfg(unix)]
+    machine: Option<machine::Machine>,
 }
 
 impl Jobserver {
-    /// A jobserver with `jobs` tokens, or none where named pipes are not to hand.
-    fn new(project: &Path, jobs: u32) -> CargoResult<Option<Jobserver>> {
+    /// A jobserver with `jobs` tokens, or none where named pipes are not to
+    /// hand. With fewer while other builds in `shared`'s directory run, to
+    /// keep to the jobs it says they all have.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn new(
+        project: &Path,
+        jobs: u32,
+        shared: Option<(&Path, u32)>,
+    ) -> CargoResult<Option<Jobserver>> {
         if !cfg!(unix) {
             return Ok(None);
         }
@@ -1303,15 +1330,60 @@ impl Jobserver {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
-        let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1).max(1)];
-        std::io::Write::write_all(&mut pipe, &tokens)?;
-        Ok(Some(Jobserver { path, _pipe: pipe }))
+        let jobs = jobs.max(1);
+        #[cfg(unix)]
+        let machine = shared.and_then(|(dir, budget)| {
+            machine::Machine::join(dir, budget, jobs, &path)
+                // As in a build that an action runs, which may not write there.
+                .inspect_err(|e| tracing::debug!("not sharing the machine's jobs: {e:#}"))
+                .ok()
+        });
+        #[cfg(unix)]
+        let filled = machine.is_some();
+        #[cfg(not(unix))]
+        let filled = false;
+        if !filled {
+            let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1)];
+            std::io::Write::write_all(&mut pipe, &tokens)?;
+        }
+        Ok(Some(Jobserver {
+            path,
+            _pipe: pipe,
+            #[cfg(unix)]
+            machine,
+        }))
+    }
+
+    /// The tokens the broker is to keep rather than give out.
+    #[cfg(unix)]
+    fn owed(&self) -> Arc<machine::Owed> {
+        self.machine
+            .as_ref()
+            .map_or_else(Arc::default, machine::Machine::owed)
     }
 }
 
 impl Drop for Jobserver {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What [`MACHINE_JOBS_ENV`], set to `value`, gives all builds, if it limits them.
+fn machine_jobs(value: Option<&str>) -> CargoResult<Option<u32>> {
+    match value {
+        Some("off") => Ok(None),
+        Some(value) => match value.parse() {
+            Ok(jobs) if jobs > 0 => Ok(Some(jobs)),
+            _ => bail!(
+                "`{MACHINE_JOBS_ENV}` is `{value}`, which is neither a number of jobs nor `off`\n\
+                 help: leave it out for half as many again as there are cores"
+            ),
+        },
+        None => Ok(std::thread::available_parallelism().ok().map(|cores| {
+            let cores = u32::try_from(cores.get()).unwrap_or(u32::MAX);
+            cores.saturating_add(cores / 2)
+        })),
     }
 }
 
