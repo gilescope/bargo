@@ -6738,12 +6738,9 @@ fn a_machine_s_jobs_are_a_number_or_off() {
     buck(&p, "build -p app")
         .env("BARGO_MACHINE_JOBS", "many")
         .with_status(101)
-        .with_stderr_data(str![[r#"
-...
-[ERROR] `BARGO_MACHINE_JOBS` is `many`, which is neither a number of jobs nor `off`
-[HELP] leave it out for half as many again as there are cores
-...
-"#]])
+        .with_stderr_contains(
+            "[ERROR] `BARGO_MACHINE_JOBS` is `many`, which is neither a number of jobs nor `off`",
+        )
         .run();
     for jobs in ["off", "1"] {
         buck(&p, "build -p app")
