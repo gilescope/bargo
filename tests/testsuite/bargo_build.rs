@@ -6584,6 +6584,94 @@ fn action_tool_that_is_not_a_name_is_an_error() {
         .run();
 }
 
+/// Builds with scripts not watched, so what one reads is not in its key.
+/// Linked files are the same each time: on Windows a program otherwise has the
+/// time it was linked at in it.
+fn unwatched(p: &Project) -> cargo_test_support::Execs {
+    let mut e = buck(p, "build");
+    e.env("BARGO_SEAL", "off");
+    #[cfg(all(windows, target_env = "msvc"))]
+    e.env("RUSTFLAGS", "-Clink-arg=/Brepro");
+    #[cfg(all(windows, not(target_env = "msvc")))]
+    e.env("RUSTFLAGS", "-Clink-arg=-Wl,--no-insert-timestamp");
+    e
+}
+
+/// As [`unwatched`], and checks the cache.
+fn verified(p: &Project) -> cargo_test_support::Execs {
+    let mut e = unwatched(p);
+    e.env("BARGO_VERIFY", "on");
+    e
+}
+
+#[cargo_test]
+fn verify_finds_nothing_in_a_sound_build() {
+    require_buck!();
+    let p = workspace("sound", "42").build();
+    verified(&p)
+        .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same[..]")
+        .with_stderr_does_not_contain("[..]different each time it is built[..]")
+        .run();
+    let dir = p.root().join("target/bargo/buck-out");
+    assert!(dir.join("v2").exists());
+    assert!(!dir.join("bargo-given").exists() && !dir.join("bargo-again").exists());
+}
+
+#[cargo_test]
+fn verify_names_a_result_that_is_out_of_date() {
+    require_buck!();
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "one").unwrap();
+    let p = reads_outside(&outside);
+    unwatched(&p).run();
+    std::fs::write(&outside, "two").unwrap();
+    // Nothing says that the script is to run again.
+    unwatched(&p).run();
+    verified(&p)
+        .with_status(101)
+        .with_stderr_contains("[..]built again without the cache, 1 unit differs[..]")
+        .with_stderr_contains("[..]build script[..]`out/[..]`[..]")
+        .run();
+}
+
+#[cargo_test]
+fn verify_tells_a_unit_no_build_makes_twice_from_a_wrong_result() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("clock", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/now"), now.to_string()).unwrap();
+                }
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    verified(&p)
+        .with_stderr_contains("[WARNING] [..]different each time it is built[..]")
+        // The program is all that is made from the script's output.
+        .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same")
+        .run();
+}
+
+#[cargo_test]
+fn verify_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("v", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_VERIFY", "sometimes")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_VERIFY=sometimes is not a setting")
+        .run();
+}
+
 #[cfg(target_os = "macos")]
 const MACRO: &str = r#"
     #[proc_macro]
