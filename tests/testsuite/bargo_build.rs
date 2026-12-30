@@ -261,6 +261,196 @@ fn second_checkout_hits_cache() {
     );
 }
 
+/// As [`buck`], with cargo's own choice of what is incremental, which the
+/// tests are otherwise run without.
+fn as_a_user(p: &Project, args: &str) -> cargo_test_support::Execs {
+    let mut e = buck(p, args);
+    e.env_remove("CARGO_INCREMENTAL");
+    e
+}
+
+/// As [`as_a_user`], with buck2's daemon: see [`buck_daemon`].
+fn as_a_user_with_daemon(p: &Project, args: &str) -> cargo_test_support::Execs {
+    let mut e = as_a_user(p, args);
+    e.env("BARGO_BUCK2_ARGS", "");
+    e
+}
+
+/// `util`'s source, answering `answer`, as [`workspace`] writes it.
+fn answers(answer: u128) -> String {
+    format!("pub fn answer() -> u32 {{ {answer} }}")
+}
+
+/// Whether a build of `p` left rustc's incremental state of `krate` behind.
+fn has_state(p: &Project, krate: &str) -> bool {
+    let kept = p.root().join("target/bargo/buck-out/bargo-incremental");
+    walkdir::WalkDir::new(kept)
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.file_type().is_dir() && name.starts_with(&format!("{krate}-"))
+        })
+}
+
+/// A crate built on the state an earlier build left is this checkout's
+/// alone, and so is what depends on it: rustc means it to be what a clean
+/// build makes, but only a clean build is shared.
+#[cargo_test]
+fn an_edited_crate_s_result_is_kept_to_its_checkout() {
+    require_buck!();
+    let answer = nonce() % 1_000_000_000;
+    let a = workspace("a", &answer.to_string()).build();
+    as_a_user(&a, "build -p app").run();
+    assert!(has_state(&a, "util"), "no state was kept of `util`");
+
+    // The first build started from nothing, so it is shared.
+    let b = workspace("b", &answer.to_string()).build();
+    as_a_user(&b, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+
+    a.change_file("util/src/lib.rs", &answers(answer + 1));
+    as_a_user(&a, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
+        .run();
+    a.process(a.bin("app"))
+        .with_stdout_data(format!("answer {}\n", answer + 1))
+        .run();
+
+    let c = workspace("c", &(answer + 1).to_string()).build();
+    as_a_user(&c, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 0, remote: 0, local: 2)[..]")
+        .run();
+}
+
+/// The shared cache is asked before the state is used: undoing an edit, or
+/// going back to a branch, builds nothing.
+#[cargo_test]
+fn an_undone_edit_comes_from_the_cache() {
+    require_buck!();
+    let answer = nonce() % 1_000_000_000;
+    let p = workspace("foo", &answer.to_string()).build();
+    as_a_user(&p, "build -p app").run();
+    p.change_file("util/src/lib.rs", &answers(answer + 1));
+    as_a_user(&p, "build -p app").run();
+    p.change_file("util/src/lib.rs", &answers(answer));
+    as_a_user(&p, "build -v -p app")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("answer {answer}\n"))
+        .run();
+}
+
+/// Release builds are incremental too, unlike cargo's, as an edit is rebuilt
+/// many times faster and the program is as fast. Not with fat LTO, which
+/// compiles it all again whatever changed, nor where the user said not to.
+#[cargo_test]
+fn release_is_incremental_unless_fat_lto_or_told_not_to() {
+    require_buck!();
+    let cases = [
+        ("plain", "", "", true),
+        ("thin", "lto = 'thin'", "", true),
+        ("fat", "lto = 'fat'", "", false),
+        ("fat-too", "lto = true", "", false),
+        ("told", "incremental = false", "", false),
+        ("env", "", "0", false),
+    ];
+    for (name, profile, env, kept) in cases {
+        let p = workspace(name, "42").build();
+        let manifest = p.read_file("Cargo.toml");
+        p.change_file(
+            "Cargo.toml",
+            &format!("{manifest}\n[profile.release]\n{profile}\n"),
+        );
+        let mut build = as_a_user(&p, "build --release -p app");
+        build.env("BARGO_CACHE_ADDRESS", "off");
+        if !env.is_empty() {
+            build.env("CARGO_INCREMENTAL", env);
+        }
+        build.run();
+        assert_eq!(has_state(&p, "util"), kept, "state of `util` in {name}");
+        p.process(p.release_bin("app"))
+            .with_stdout_data("answer 42\n")
+            .run();
+    }
+}
+
+/// Only crates that are edited here: never one downloaded.
+#[cargo_test]
+fn a_downloaded_crate_has_no_incremental_state() {
+    require_buck!();
+    let version = format!("1.0.{}", nonce());
+    cargo_test_support::registry::Package::new("fetched", &version)
+        .file("src/lib.rs", "pub fn f() -> u32 { 7 }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                fetched = "1"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            "fn main() { println!(\"{}\", fetched::f()); }",
+        )
+        .build();
+    as_a_user(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+    assert!(has_state(&p, "app"), "no state was kept of `app`");
+    assert!(!has_state(&p, "fetched"), "state was kept of `fetched`");
+}
+
+/// rustc names an incremental library's objects at random, build by build.
+/// Left so, nothing that depends on it would match what another checkout
+/// built, and each rebuild of it would rebuild them.
+#[cargo_test]
+fn an_incremental_library_is_the_same_bytes_in_every_checkout() {
+    require_buck!();
+    let built = ["a", "b"].map(|name| {
+        let p = workspace(name, "42").build();
+        as_a_user(&p, "build -p app")
+            .env("BARGO_CACHE_ADDRESS", "off")
+            .run();
+        assert!(has_state(&p, "util"), "no state was kept of `util`");
+        let rlib = walkdir::WalkDir::new(p.root().join("target/bargo/buck-out/v2"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+            .expect("the library of `util`");
+        std::fs::read(rlib.path()).unwrap()
+    });
+    assert!(built[0] == built[1], "`util` differs between checkouts");
+}
+
+/// Keeping state changes nothing about a build with nothing to do.
+#[cargo_test]
+fn a_build_after_the_first_incremental_one_runs_nothing() {
+    require_buck!();
+    let answer = nonce() % 1_000_000_000;
+    let p = workspace("foo", &answer.to_string()).build();
+    let _daemon = Daemon(&p);
+    for run in 0..2 {
+        // The second is of an edited crate, whose result is not shared.
+        p.change_file("util/src/lib.rs", &answers(answer + run));
+        as_a_user_with_daemon(&p, "build -p app").run();
+        as_a_user_with_daemon(&p, "build -v -p app")
+            .with_stderr_does_not_contain("[..]Commands: [1-9][..]")
+            .with_stderr_does_not_contain("[..]local: 1)[..]")
+            .with_stderr_does_not_contain("[..]local: 2)[..]")
+            .run();
+    }
+}
+
 /// What actions built unconfined (`BARGO_CONFINE=off`) could have forged, so
 /// a confined build never takes it: confinement is in every action's key.
 /// Unconfined builds still share with each other.
@@ -367,6 +557,50 @@ fn a_rustc_wrapper_that_runs_rustc_does_not_run_itself() {
     p.process(p.bin("app"))
         .with_stdout_data("answer 42\n")
         .run();
+}
+
+/// A program built from an edit stays in its checkout, so its debug info is
+/// left in the objects it was linked from, as cargo leaves it: gathering it
+/// in a `.dSYM` takes longer than the rest of the build. The one an earlier
+/// build put there is another program's, and goes.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn an_edited_binary_is_debuggable_from_its_objects() {
+    require_buck!();
+    if Command::new("lldb").arg("--version").output().is_err() {
+        eprintln!("skipping: no lldb on PATH");
+        return;
+    }
+    let answer = nonce() % 1_000_000_000;
+    let p = workspace("foo", &answer.to_string()).build();
+    let bin = p.bin("app");
+    let dsym = bin.with_extension("dSYM");
+    as_a_user(&p, "build -p app").run();
+    assert!(dsym.is_dir(), "a shared binary has no `app.dSYM`");
+
+    p.change_file("util/src/lib.rs", &answers(answer + 1));
+    as_a_user(&p, "build -p app").run();
+    assert!(!dsym.exists(), "an edited binary has an `app.dSYM`");
+    // Run elsewhere than the workspace, as a debugger may be. `app`'s own
+    // objects, and those in `util`'s library.
+    for (function, line) in [("app::main", "main.rs:1"), ("util::answer", "lib.rs:1")] {
+        let lldb = Command::new("lldb")
+            .current_dir("/")
+            .args(["-b", "-o", &format!("breakpoint set -n {function}")])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        let lldb = String::from_utf8_lossy(&lldb.stdout);
+        assert!(
+            lldb.contains(&format!("at {line}")),
+            "lldb found no line for `{function}`:\n{lldb}"
+        );
+    }
+
+    // Undone, it is the shared one again, with its `.dSYM`.
+    p.change_file("util/src/lib.rs", &answers(answer));
+    as_a_user(&p, "build -p app").run();
+    assert!(dsym.is_dir(), "a binary from the cache has no `app.dSYM`");
 }
 
 /// rustc's dep-info names its outputs and sources by absolute path. Kept as
@@ -7048,6 +7282,47 @@ fn a_program_in_a_target_directory_elsewhere_has_its_debug_symbols() {
         info.contains("src/main.rs"),
         "nothing on `main.rs`:\n{info}"
     );
+}
+
+/// The same program after an edit has no `.dSYM`: a debugger reads the objects
+/// it names, which must be whole paths wherever the target directory is.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn an_edited_program_in_a_target_directory_elsewhere_names_its_objects() {
+    require_buck!();
+    // Built from nothing, it leaves the state an edit is built on: one from
+    // the cache leaves none.
+    let says = |n: u128| format!("fn main() {{ println!(\"{n}\") }}");
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &says(n))
+        .build();
+    let elsewhere = paths::root().join("elsewhere");
+    let build = || {
+        as_a_user(&p, "build")
+            .env("CARGO_TARGET_DIR", &elsewhere)
+            .run();
+    };
+    build();
+    p.change_file("src/main.rs", &says(n + 1));
+    build();
+    assert!(!elsewhere.join("debug/app.dSYM").exists());
+    let symbols = Command::new("nm")
+        .arg("-ap")
+        .arg(elsewhere.join("debug/app"))
+        .output()
+        .unwrap();
+    let symbols = String::from_utf8_lossy(&symbols.stdout);
+    let objects: Vec<_> = symbols
+        .lines()
+        .filter_map(|line| line.split_once(" OSO "))
+        .map(|(_, object)| object.trim())
+        .collect();
+    assert!(!objects.is_empty(), "no objects named:\n{symbols}");
+    for object in objects {
+        assert!(object.starts_with('/'), "not a whole path: {object}");
+    }
 }
 
 #[cfg(unix)]

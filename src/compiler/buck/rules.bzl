@@ -70,6 +70,8 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args.append("--handoff-meta")
     if ctx.attrs.made_for != None:
         args += ["--made-for", _resolve(ctx.attrs.made_for, deps)]
+    if ctx.attrs.incremental != None:
+        args += ["--incremental", ctx.attrs.incremental]
     for port in ctx.attrs.fix_ports:
         args += ["--fix-port", str(port)]
     for parts in ctx.attrs.script_outputs:
@@ -92,9 +94,10 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         category = "build_script" if ctx.attrs.script else ("rustdoc" if ctx.attrs.doc else "rustc"),
         identifier = ctx.attrs.name,
         # A script given a value that is no one else's to see, and whatever
-        # is built from what it made, runs here and is never uploaded.
+        # is built from what it made, runs here and is never uploaded. One
+        # that is only unshared still looks in the cache.
         local_only = ctx.attrs.private,
-        allow_cache_upload = not ctx.attrs.private,
+        allow_cache_upload = not (ctx.attrs.private or ctx.attrs.unshared),
     )
     return [
         DefaultInfo(default_output = out, sub_targets = {"stderr": [DefaultInfo(default_output = stderr)]}),
@@ -120,6 +123,11 @@ bargo_unit = rule(
         "sealed_env": attrs.dict(attrs.string(), attrs.string(), sorted = True, default = {}),
         # Run here and never uploaded: see `private_units` in mod.rs.
         "private": attrs.bool(default = False),
+        # Names the rustc state a crate is compiled with: see `incremental.rs`.
+        "incremental": attrs.option(attrs.string(), default = None),
+        # Built on such state, or from what was: looked for in the cache, but
+        # never uploaded. Not in the command, so not in the key.
+        "unshared": attrs.bool(default = False),
         "program": attrs.list(_PART),
         # Documented crates a documentation unit links to: rustdoc links to
         # a crate's pages only if its directory exists in the output.
@@ -192,6 +200,8 @@ def bargo_units(graph):
             env = unit["env"],
             sealed_env = unit.get("sealed_env", {}),
             private = unit.get("private", False),
+            incremental = unit.get("incremental"),
+            unshared = unit.get("unshared", False),
             cwd = unit.get("cwd"),
             doc = unit.get("doc", False),
             linked = unit.get("linked") or [],

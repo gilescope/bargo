@@ -85,6 +85,24 @@ builds make alike. It costs a full build, so it is for CI and for finding bugs.
 Compiler messages and `.pdb` files are not compared. On Windows link with
 `/Brepro`: a program otherwise holds the time it was linked, and gets the warning.
 
+## What an edit rebuilds
+
+The crates you edit are built incrementally, as `cargo` does, and what you
+build stays yours:
+
+* The shared cache is asked first. Undoing an edit, or going back to a
+  branch, builds nothing.
+* A crate built from nothing is shared. Once it is built on the state an
+  earlier build left, it and all that is built from it stay in the checkout:
+  a bug in `rustc`'s incremental state cannot reach another.
+* Release builds are incremental too, unlike `cargo`'s, for the crates of
+  your workspace and its path dependencies. They keep a release build's 16
+  codegen units, so the program is about as fast. Not with fat LTO.
+* `incremental` in a profile, `build.incremental` and `CARGO_INCREMENTAL`
+  mean what they do to `cargo`. In CI (`CI` set), nothing is incremental.
+* On macOS a program kept in its checkout has no `.dSYM`: a debugger reads
+  its objects in `target/bargo`, as it does with `cargo`.
+
 ## Several builds at once
 
 A build alone has a job per core, or its `-j`. All your builds that run at
