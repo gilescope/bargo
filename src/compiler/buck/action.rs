@@ -215,6 +215,8 @@ pub(super) const FAILED: &str = "buck-out/bargo-failed";
 /// Build scripts' `OUT_DIR`s with this checkout's paths put back, relative to
 /// buck2's project: see [`out_dir_view`].
 const OUT_DIRS: &str = "buck-out/bargo-out-dirs";
+/// In [`OUT_DIRS`]: where the project and workspace were when they were made.
+const MADE_AT: &str = "made-at";
 /// Suffixes of the files in [`FAILED`] for each failed unit.
 pub(super) const STDOUT: &str = "stdout";
 pub(super) const STDERR: &str = "stderr";
@@ -529,8 +531,8 @@ fn outside_package(
     Ok(found.into_iter().collect())
 }
 
-/// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, where
-/// rustc ran, as the executable names its objects relative to it. With
+/// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, which the
+/// executable names its objects relative to. With
 /// `dsymutil`'s parallel linker, where it has one: three times as fast on a
 /// big binary as rustc's `packed`, whose `dsymutil` is single-threaded, and
 /// as reproducible.
@@ -544,10 +546,12 @@ fn make_dsyms(out: &Path, cwd: &Path, path: Option<&std::ffi::OsStr>) -> CargoRe
         }
         let mut dsym = exe.clone().into_os_string();
         dsym.push(".dSYM");
+        // It writes the name it is given in the bundle.
+        let given = exe.strip_prefix(cwd).unwrap_or(&exe);
         let run = |extra: &[&str]| {
             let mut cmd = Command::new("dsymutil");
             cmd.args(extra)
-                .arg(&exe)
+                .arg(given)
                 .arg("-o")
                 .arg(&dsym)
                 .current_dir(cwd);
@@ -573,13 +577,13 @@ fn make_dsyms(out: &Path, cwd: &Path, path: Option<&std::ffi::OsStr>) -> CargoRe
 }
 
 #[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_: &Path) -> bool {
+pub(super) fn is_executable(_: &Path) -> bool {
     false
 }
 
@@ -743,6 +747,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut fix_ports: Vec<u16> = Vec::new();
     let mut handoff = None;
     let mut handoff_meta = false;
+    let mut made_for = None;
     let mut args = args.iter();
     loop {
         match args.next().map(String::as_str) {
@@ -812,6 +817,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             Some("--package") => package = args.next().map(|dir| expand(dir)),
             Some("--handoff") => handoff = args.next(),
             Some("--handoff-meta") => handoff_meta = true,
+            Some("--made-for") => made_for = args.next().map(|dir| PathBuf::from(expand(dir))),
             Some("--fix-port") => {
                 let port = args.next().context("--fix-port needs a port")?;
                 fix_ports.push(port.parse().context("--fix-port is not a port")?);
@@ -1238,9 +1244,24 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             let at = Path::new(cwd.as_deref().unwrap_or(root));
             unlisted = outside_package(&out, at, &roots, Path::new(package), &reads)?;
         }
-        if !keyed_by_checkout
-            && let Some(how) = checkout::named_by(&out, &roots, package.is_some())?
+        let mut how = None;
+        if !keyed_by_checkout {
+            how = checkout::named_by(&out, &roots, package.is_some())?;
+        }
+        if how.is_none()
+            && let Some(metadata) = &made_for
+            && let Some(name) = unlike_metadata(&out, metadata)?
         {
+            anyhow::ensure!(
+                !keyed_by_checkout,
+                "`{unit}` is compiled to a different `{name}` each time, \
+                 so what was built against the one before cannot use it\n\
+                 help: set {}=off to compile what uses it only once it is done",
+                super::PIPELINE_ENV
+            );
+            how = Some(format!("`{name}` is another checkout's"));
+        }
+        if let Some(how) = how {
             unlisted.push(format!("{}{how}", checkout::CHECKOUT));
         }
         if !unlisted.is_empty() {
@@ -1269,6 +1290,9 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     }
     if dsym && output.status.success() {
         let at = Path::new(cwd.as_deref().unwrap_or(root));
+        // Where the binary's object names start: see `-oso_prefix`.
+        let project = Path::new(project);
+        let at = if project.starts_with(at) { at } else { project };
         let path = cmd.get_envs().find(|(key, _)| *key == "PATH");
         make_dsyms(&out, at, path.and_then(|(_, path)| path))?;
         // In the `.dSYM` now, which a binary from the cache brings.
@@ -1928,6 +1952,26 @@ fn unroot_dep_info(out: &Path, roots: &Roots) -> CargoResult<()> {
     Ok(())
 }
 
+/// The first `.rmeta` in `out`, a library's, that is not as in `metadata`, the
+/// output of its metadata action. Both come of one rustc, unless the cache had
+/// only the metadata: then this rustc must have made it again to the byte, as
+/// what depends on the library was compiled against the cache's.
+fn unlike_metadata(out: &Path, metadata: &Path) -> CargoResult<Option<String>> {
+    for entry in std::fs::read_dir(metadata)
+        .with_context(|| format!("failed to read `{}`", metadata.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "rmeta") {
+            continue;
+        }
+        let name = path.file_name().context("a file without a name")?;
+        if paths::read_bytes(&path)? != paths::read_bytes(&out.join(name))? {
+            return Ok(Some(name.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
+}
+
 /// Larger files are left as they are: generated code is small.
 const MAX_TEXT: u64 = 4 << 20;
 
@@ -1970,10 +2014,11 @@ fn argfile_text(args: &[OsString]) -> CargoResult<Option<String>> {
 /// if no file needs it.
 ///
 /// The copy is in [`OUT_DIRS`], named by what it is made from, so that both
-/// of a pipelined library's actions see `OUT_DIR` at one path: a path in
-/// generated code is in the crate's hash, and a dependent compiled against
-/// one action's metadata must link with the other's library. Made once,
-/// whole, by renaming it into place, so the two may race to make it.
+/// of a pipelined library's actions, in whichever checkout each ran, see
+/// `OUT_DIR` at one path within the project: the path of generated code is in
+/// the crate's hash, and a dependent compiled against one action's metadata
+/// must link with the other's library. Made once, whole, by renaming it into
+/// place, so the two may race to make it.
 pub(super) fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<PathBuf>> {
     let named = |path: &Path| -> CargoResult<Option<String>> {
         if std::fs::metadata(path)?.len() > MAX_TEXT {
@@ -1989,14 +2034,12 @@ pub(super) fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<
         .into_iter()
         .collect::<Result<_, _>>()?;
     files.sort_by(|a, b| a.path().cmp(b.path()));
+    // Without the checkout's path, which is in the copy's files alone:
+    // [`settle_out_dirs`] drops the copies of a checkout that moved.
     let mut hash = Sha256::new();
-    for part in [
-        out_dir.as_os_str().as_encoded_bytes(),
-        roots.project.as_bytes(),
-        roots.workspace.as_bytes(),
-    ] {
-        hash.update(part).update(b"\0");
-    }
+    let inside = out_dir.strip_prefix(&roots.project).unwrap_or(out_dir);
+    hash.update(inside.as_os_str().as_encoded_bytes())
+        .update(b"\0");
     let mut with_placeholders = Vec::new();
     for entry in files.iter().filter(|e| e.file_type().is_file()) {
         if let Some(text) = named(entry.path())? {
@@ -2060,12 +2103,47 @@ pub(super) fn out_dir_view(out_dir: &Path, roots: &Roots) -> CargoResult<Option<
     Ok(Some(view))
 }
 
+/// Drops the copies in [`OUT_DIRS`] if they were made with the project or the
+/// workspace elsewhere: they name, and link to, files where it was. Before a
+/// build, as its actions share them.
+pub(super) fn settle_out_dirs(roots: &Roots) -> CargoResult<()> {
+    let dirs = Path::new(&roots.project).join(OUT_DIRS);
+    let made_at = dirs.join(MADE_AT);
+    let here = format!("{}\n{}\n", roots.project, roots.workspace);
+    if std::fs::read_to_string(&made_at).is_ok_and(|at| at == here) {
+        return Ok(());
+    }
+    if dirs.exists() {
+        paths::remove_dir_all(&dirs)?;
+    }
+    paths::create_dir_all(&dirs)?;
+    paths::write(&made_at, here)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// Their files name where the checkout was, and their links lead there.
+    #[test]
+    fn copies_of_out_dirs_do_not_outlive_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_str().unwrap().to_owned();
+        let at = |workspace: &str| Roots {
+            project: project.clone(),
+            workspace: workspace.to_owned(),
+        };
+        let copy = dir.path().join(OUT_DIRS).join("copy");
+        settle_out_dirs(&at("/a")).unwrap();
+        std::fs::create_dir(&copy).unwrap();
+        settle_out_dirs(&at("/a")).unwrap();
+        assert!(copy.exists());
+        settle_out_dirs(&at("/b")).unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]
