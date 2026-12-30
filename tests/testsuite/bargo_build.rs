@@ -5737,6 +5737,183 @@ fn as_cargo_runs_under_rustup_like_its_proxy() {
         .run();
 }
 
+/// A stand-in for rustup with the toolchains `one`, its default, and `two`,
+/// which say they are different compilers. Its proxies pick as rustup's do: by
+/// `RUSTUP_TOOLCHAIN`, else the nearest `rust-toolchain.toml` above. Returns
+/// the PATH and the `RUSTUP_HOME` to run with.
+#[cfg(unix)]
+fn two_toolchains() -> (std::ffi::OsString, std::path::PathBuf) {
+    let script = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let sysroot = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+    let rustc = Path::new(sysroot.trim()).join("bin/rustc");
+    let home = paths::root().join("rustup-home");
+    for (name, hash) in [("one", "1"), ("two", "2")] {
+        script(
+            &home.join("toolchains").join(name).join("bin/rustc"),
+            &format!(
+                "if [ \"$*\" = -vV ]; then\n\
+                 '{0}' -vV | sed 's/^commit-hash: .*/commit-hash: {1}/'\n\
+                 else exec '{0}' \"$@\"; fi\n",
+                rustc.display(),
+                hash.repeat(40),
+            ),
+        );
+    }
+    // The name in the sysroot both print, which actions are given.
+    let real = Path::new(sysroot.trim()).file_name().unwrap();
+    std::os::unix::fs::symlink("one", home.join("toolchains").join(real)).unwrap();
+    let bin = paths::root().join("rustup-bin");
+    script(
+        &bin.join("rustup"),
+        r#"t=$RUSTUP_TOOLCHAIN d=$PWD
+if [ "${0##*/} $1" = "rustup run" ]; then
+    export RUSTUP_TOOLCHAIN="$2"
+    shift 2
+    exec "$@"
+fi
+while [ -z "$t" ] && [ -n "$d" ]; do
+    if [ -f "$d/rust-toolchain.toml" ]; then
+        t=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$d/rust-toolchain.toml")
+    fi
+    d=${d%/*}
+done
+t=${t:-one}
+if [ "${0##*/}" = rustup ]; then echo "$t (because)"; exit; fi
+export RUSTUP_TOOLCHAIN="$t"
+exec "$RUSTUP_HOME/toolchains/$t/bin/${0##*/}" "$@"
+"#,
+    );
+    std::os::unix::fs::symlink("rustup", bin.join("rustc")).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    (path.unwrap(), home)
+}
+
+/// Started by its own name, bargo has no proxy to name the toolchain. A crate
+/// may ship a `rust-toolchain.toml`, for its own developers: it is not to
+/// choose the compiler of who depends on it.
+#[cfg(unix)]
+#[cargo_test]
+fn a_dependency_s_toolchain_file_does_not_choose_the_compiler() {
+    let (path, home) = two_toolchains();
+    Package::new("pins", "1.0.0")
+        .file("rust-toolchain.toml", "[toolchain]\nchannel = \"two\"\n")
+        .file("build.rs", SAYS_ITS_COMPILER)
+        .file("src/lib.rs", r#"pub const BY: &str = env!("BY");"#)
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                pins = "1"
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", pins::BY); }"#)
+        .build();
+    p.cargo("run -q")
+        .env("BARGO_BACKEND", "cargo")
+        .env("PATH", path)
+        .env("RUSTUP_HOME", home)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .with_stdout_data(format!("{}\n", "1".repeat(40)))
+        .run();
+}
+
+/// A build script that passes on, as `BY`, the commit of the `rustc` that its
+/// PATH finds.
+#[cfg(unix)]
+const SAYS_ITS_COMPILER: &str = r#"
+    fn main() {
+        let out = std::process::Command::new("rustc").arg("-vV").output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let hash = out.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap();
+        println!("cargo::rustc-env=BY={hash}");
+    }
+"#;
+
+/// What a compiler said of itself is kept between builds, by rustup's
+/// variables. Without them it was kept when the toolchain changed, so results
+/// were looked up, and shared, as the old compiler's.
+#[cfg(unix)]
+#[cargo_test]
+fn another_toolchain_builds_again() {
+    require_buck!();
+    let (path, home) = two_toolchains();
+    for backend in ["buck", "cargo"] {
+        let p = project()
+            .at(backend)
+            .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+            .file("src/main.rs", &format!("fn main() {{}} // {}", nonce()))
+            .build();
+        let build = || {
+            let mut build = buck(&p, "build");
+            build
+                .env("BARGO_BACKEND", backend)
+                .env("PATH", &path)
+                .env("RUSTUP_HOME", &home)
+                .env_remove("RUSTUP_TOOLCHAIN");
+            build
+        };
+        build().with_stderr_contains("[COMPILING] foo[..]").run();
+        build()
+            .with_stderr_does_not_contain("[COMPILING] foo[..]")
+            .run();
+        // The compiler that buck2's results are keyed by.
+        let key = || {
+            let units = p.root().join("target/bargo/.bargo/units.json");
+            let units = std::fs::read(units).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&units).unwrap()["rustc"].clone()
+        };
+        let one = (backend == "buck").then(key);
+        p.change_file("rust-toolchain.toml", "[toolchain]\nchannel = \"two\"\n");
+        build().with_stderr_contains("[COMPILING] foo[..]").run();
+        if let Some(one) = one {
+            assert_ne!(one, key());
+        }
+    }
+}
+
+/// A `rustc` that is not rustup's, as in a Nix shell, stays the one used,
+/// though rustup is installed too.
+#[cfg(unix)]
+#[cargo_test]
+fn a_rustc_that_is_not_rustup_s_is_left_alone() {
+    let (path, home) = two_toolchains();
+    let own = paths::root().join("own-bin");
+    std::fs::create_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(home.join("toolchains/two/bin/rustc"), own.join("rustc")).unwrap();
+    let path = std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&path)));
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("build.rs", SAYS_ITS_COMPILER)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("BY")); }"#,
+        )
+        .build();
+    p.cargo("run -q")
+        .env("BARGO_BACKEND", "cargo")
+        .env("PATH", path.unwrap())
+        .env("RUSTUP_HOME", home)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .with_stdout_data(format!("{}\n", "2".repeat(40)))
+        .run();
+}
+
 /// `cargo doc` builds on buck2 by default, as `cargo build` does.
 #[cargo_test]
 fn doc_builds_with_buck2_by_default() {

@@ -317,8 +317,9 @@ pub(super) fn runner() -> Option<&'static Path> {
 
 /// Runs the wrapper and exits if bargo was started as one, as buck2 starts
 /// it for each action: no configuration to load, and the environment is set
-/// by the wrapper, not inherited. Installed as `cargo`, bargo also stands in
-/// for rustup's proxy: see [`as_proxy`]. Otherwise returns.
+/// by the wrapper, not inherited. As rustup's proxy does for cargo, bargo
+/// first runs itself under the active toolchain: see [`as_proxy`]. Otherwise
+/// returns.
 #[expect(
     clippy::disallowed_methods,
     reason = "runs before cargo, without a `GlobalContext` to read the environment through"
@@ -337,11 +338,12 @@ pub fn dispatch() {
         Some(EXEC) => exec(args.into_iter().skip(1)),
         #[cfg(unix)]
         Some(super::handoff::SUBCOMMAND) => super::handoff::supervise(args.into_iter().skip(1)),
-        _ if Path::new(&invoked)
-            .file_stem()
-            .is_some_and(|s| s == "cargo") =>
-        {
-            match as_proxy(&args, std::env::var_os("RUSTUP_TOOLCHAIN").is_some()) {
+        _ => {
+            let as_cargo = Path::new(&invoked)
+                .file_stem()
+                .is_some_and(|s| s == "cargo");
+            let under_rustup = std::env::var_os("RUSTUP_TOOLCHAIN").is_some();
+            match as_proxy(&args, as_cargo, under_rustup) {
                 Some(toolchain) => {
                     let plus = args
                         .first()
@@ -351,7 +353,6 @@ pub fn dispatch() {
                 None => return,
             }
         }
-        _ => return,
     };
     match result {
         Ok(code) => std::process::exit(code),
@@ -403,15 +404,43 @@ fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
 
 /// The toolchain to run bargo under, as rustup's proxy would run cargo:
 /// `+toolchain` if given, else rustup's active one, unless already running
-/// under rustup (`under_rustup`) or rustup is not installed.
-fn as_proxy(args: &[OsString], under_rustup: bool) -> Option<String> {
+/// under rustup (`under_rustup`) or rustup is not installed. Under its own
+/// name bargo takes no `+toolchain`, and runs as is where the `rustc` on PATH
+/// is not rustup's.
+///
+/// Not named, the toolchain would be chosen again wherever `rustc` runs: by a
+/// dependency's own `rust-toolchain.toml` too. And cargo, which keeps what
+/// `rustc` said of itself, would not see it change.
+fn as_proxy(args: &[OsString], as_cargo: bool, under_rustup: bool) -> Option<String> {
     let first = args.first().and_then(|a| a.to_str());
     if let Some(toolchain) = first.and_then(|a| a.strip_prefix('+')) {
-        return Some(toolchain.to_owned());
+        return as_cargo.then(|| toolchain.to_owned());
     }
-    if under_rustup {
+    if under_rustup || !(as_cargo || rustc_is_a_proxy()) {
         return None;
     }
+    active_toolchain().or_else(|| {
+        // Not installed yet, maybe: its proxies install it, `show` does not.
+        let rustc = Command::new("rustc")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .status();
+        rustc.ok().filter(|s| s.success())?;
+        active_toolchain()
+    })
+}
+
+/// Whether `rustc` on PATH is rustup, told as cargo tells it (`get_tool`):
+/// its proxies are links to, or copies of, one program.
+fn rustc_is_a_proxy() -> bool {
+    let len = |tool: &str| {
+        let path = paths::resolve_executable(Path::new(tool)).ok()?;
+        Some(path.metadata().ok()?.len())
+    };
+    len("rustc").is_some_and(|rustc| len("rustup") == Some(rustc))
+}
+
+fn active_toolchain() -> Option<String> {
     let out = Command::new("rustup")
         .args(["show", "active-toolchain"])
         .stderr(Stdio::null())
@@ -419,7 +448,10 @@ fn as_proxy(args: &[OsString], under_rustup: bool) -> Option<String> {
         .ok()
         .filter(|o| o.status.success())?;
     let out = String::from_utf8(out.stdout).ok()?;
-    out.split_whitespace().next().map(str::to_owned)
+    // `<name> (<why>)`; a toolchain named by its path may hold spaces.
+    let line = out.lines().next()?;
+    let name = line.split_once(" (").map_or(line, |(name, _)| name).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Windows' system variables an action keeps. Without them rustc cannot find
@@ -463,9 +495,7 @@ fn with_toolchain(toolchain: &str, args: impl Iterator<Item = OsString>) -> Carg
     if let Some(code) = run.as_ref().err().and_then(exit_code) {
         return Ok(code);
     }
-    run.with_context(|| {
-        format!("`+{toolchain}` needs rustup, which runs bargo with that toolchain")
-    })?;
+    run.with_context(|| format!("toolchain `{toolchain}` needs rustup, which runs bargo with it"))?;
     Ok(0)
 }
 
