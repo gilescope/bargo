@@ -7465,3 +7465,53 @@ fn a_variable_a_crate_needs_is_given_to_it() {
     let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json"));
     assert!(!units.unwrap().contains(secret));
 }
+
+/// `force` in `[env]` wins over the shell for a build script too.
+#[cargo_test]
+fn a_forced_variable_wins_over_the_shell_for_a_script() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            ".cargo/config.toml",
+            "[env]\n\
+             BARGO_TEST_FORCED = { value = \"config\", force = true }\n\
+             BARGO_TEST_PLAIN = \"config\"\n",
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                fn main() {{ // {}
+                    for name in ["BARGO_TEST_FORCED", "BARGO_TEST_PLAIN"] {{
+                        println!("cargo::rerun-if-env-changed={{name}}");
+                        println!("cargo::rustc-env=SAW_{{name}}={{}}", std::env::var(name).unwrap());
+                    }}
+                }}
+                "#,
+                nonce()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"
+                fn main() {
+                    println!("{} {}", env!("SAW_BARGO_TEST_FORCED"), env!("SAW_BARGO_TEST_PLAIN"));
+                }
+            "#,
+        )
+        .build();
+    let mut build = buck(&p, "build");
+    build.env("BARGO_TEST_FORCED", "shell-value");
+    build.env("BARGO_TEST_PLAIN", "shell-value").run();
+    p.process(p.bin("app"))
+        .with_stdout_data("config shell-value\n")
+        .run();
+    // Neither is public: the shell's is not written into the script's command.
+    let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
+    let mut units = units["units"].as_array().unwrap().iter();
+    let script = units.find(|unit| !unit["sealed_env"]["BARGO_TEST_PLAIN"].is_null());
+    let script = script.expect("the script's variable is not sealed");
+    assert!(!script.to_string().contains("shell-value"), "{script}");
+}

@@ -2059,19 +2059,17 @@ fn export(
             };
             env.insert(key.clone(), value);
         }
+        // What cargo sets itself, as `[env]`'s `force` has it do, wins.
+        sealed_env.retain(|key, _| !env.contains_key(key));
         // An action inherits nothing, and its key must not depend on which way
         // an `[env]` value came: a program calling `cargo run` passes it on.
         for key in &env_table {
             if !env.contains_key(key)
+                && !sealed_env.contains_key(key)
                 && let Ok(value) = gctx.get_env(key)
             {
                 env.insert(key.clone(), paths.rewrite(value));
             }
-        }
-
-        if !script {
-            // One cargo sets for this crate is cargo's to say.
-            sealed_env.retain(|key, _| !env.contains_key(key));
         }
 
         if doc {
