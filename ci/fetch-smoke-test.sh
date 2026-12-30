@@ -23,5 +23,5 @@ fi
 
 cargo build --features "$FEATURES"
 export CARGO_HOME=$RUNNER_TEMP/chome
-target/debug/cargo fetch
+target/debug/bargo fetch
 rm -rf $CARGO_HOME

@@ -195,6 +195,8 @@ fn compile_ws<'a>(
         }
     }
 
+    // Started before cargo resolves, which it does not wait on.
+    let listed = crate::compiler::buck::early_listing(ws);
     let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
 
     if options.build_config.unit_graph {
@@ -205,6 +207,8 @@ fn compile_ws<'a>(
     let build_runner = BuildRunner::new(&bcx)?;
     if options.build_config.dry_run {
         build_runner.dry_run()
+    } else if crate::compiler::buck::enabled(&bcx)? {
+        crate::compiler::buck::compile(build_runner, listed)
     } else {
         build_runner.compile(exec)
     }

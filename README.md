@@ -1,4 +1,143 @@
-# Cargo
+# bargo
+
+A drop-in `cargo` that builds with [buck2] and a shared, content-addressed
+cache: same subcommands, same flags, same output.
+
+It aims for a trifecta over vanilla `cargo`:
+
+* **Performance:** what was built once, anywhere, is not built again.
+* **Disk efficiency:** checkouts share one copy of each output, not a
+  `target/` each.
+* **Security:** build scripts and proc macros run confined, more than
+  under `cargo`, where they run as you with no limits at all. Not yet
+  fully: see [What is confined](#what-is-confined) before relying on it.
+
+## What is confined
+
+A build script or proc macro from a repository you build runs as you.
+bargo narrows what it can do; it is not yet a sandbox you can trust with
+a hostile repository.
+
+| It can...                              | macOS | Linux  | Windows | WSL2   |
+| -------------------------------------- | ----- | ------ | ------- | ------ |
+| read your files (`~/.ssh`, tokens)     | yes   | yes    | yes     | yes    |
+| read variables other scripts named [4] | no    | yes    | yes     | yes    |
+| make TCP connections                   | no    | no [1] | yes     | no [1] |
+| send UDP, use Unix sockets             | no    | yes    | yes     | yes    |
+| write outside the build                | no    | no [2] | no [3]  | no [2] |
+| overwrite other crates' build outputs  | yes   | yes    | yes     | yes    |
+| start programs outside its confinement | maybe | yes    | maybe   | yes    |
+| run unconfined from the repo's config  | yes   | yes    | yes     | yes    |
+
+[1] Linux 6.7 or later; bargo warns where the kernel cannot.
+[2] Not itself; but through a Unix socket it can ask a service to, such as
+`systemd --user` or Docker, which also start programs for it.
+[3] Except a file both labelled Low integrity and granting Everyone or
+your logon session, which few are.
+[4] A variable a script names that is not build configuration (a token,
+say) is kept, for that script, in `target/bargo/sealed-env` while a build
+runs: owner-only on Unix, the target directory's permissions on Windows. A
+build that is killed leaves it there until the next.
+
+The last row: a repository's `.cargo/config.toml` can name a program, such
+as `build.rustc-wrapper`, that bargo itself runs before any confinement, as
+cargo does.
+
+So today a script can still read a secret and, on Linux and Windows, send
+it out. Each `yes` above is planned work; this table changes as it lands.
+
+### Letting a package out
+
+A build script or proc macro that fails when confined says so, and prints
+the lines that let its package out. For one build, name packages as `-p`
+does:
+
+```sh
+BARGO_UNCONFINED=v8,foo@1.2 bargo build
+```
+
+For every build on this machine, list them in `~/.cargo/config.toml`:
+
+```toml
+[bargo]
+unconfined = ["v8", "path+file:///home/me/zed/crates/gpui#gpui"]
+```
+
+* A bare name there is the crate on crates.io, and no other: any repository
+  can call a package of its own `v8`. Name your own packages by path.
+* It is read from your own configuration alone. In a repository's
+  `.cargo/config.toml` it is ignored, with a warning.
+* Where a repository changes where crates come from (`[source]`, as
+  vendoring does), a crate you listed stays confined, with a warning.
+* Git packages cannot be listed: the repository picks the commit.
+
+`BARGO_CONFINE=off` turns confinement off for all. Both variables are read
+from the environment alone, never from a repository's `[env]`. A package let
+out is trusted as cargo trusts every package: while it runs it can write
+anywhere you can, the shared cache included.
+
+## Checking the cache
+
+`BARGO_VERIFY=on bargo build` builds everything, builds it all again without
+the cache, and compares what each crate and build script made. It fails if a
+cached result is not what a fresh build makes, and warns of a crate that no two
+builds make alike. It costs a full build, so it is for CI and for finding bugs.
+Compiler messages and `.pdb` files are not compared. On Windows link with
+`/Brepro`: a program otherwise holds the time it was linked, and gets the warning.
+
+## What an edit rebuilds
+
+The crates you edit are built incrementally, as `cargo` does, and what you
+build stays yours:
+
+* The shared cache is asked first. Undoing an edit, or going back to a
+  branch, builds nothing.
+* A crate built from nothing is shared. Once it is built on the state an
+  earlier build left, it and all that is built from it stay in the checkout:
+  a bug in `rustc`'s incremental state cannot reach another.
+* Release builds are incremental too, unlike `cargo`'s, for the crates of
+  your workspace and its path dependencies. They keep a release build's 16
+  codegen units, so the program is about as fast. Not with fat LTO.
+* `incremental` in a profile, `build.incremental` and `CARGO_INCREMENTAL`
+  mean what they do to `cargo`. In CI (`CI` set), nothing is incremental.
+* On macOS a program kept in its checkout has no `.dSYM`: a debugger reads
+  its objects in `target/bargo`, as it does with `cargo`.
+
+## Why
+
+bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after
+rewrite of the compiler and its backends, each chasing a faster `rustc`.
+That is the wrong target: most of the time a build takes is spent
+recompiling code that has already been compiled, in another checkout, on
+another branch, by another agent or on another machine. The fastest compile
+is the one that never runs.
+
+So bargo leaves `rustc` alone and fixes the build instead:
+
+* Every action is keyed on the content of its inputs, not on mtimes or
+  paths, so five agents in five checkouts of one project share one cache.
+* An action does not get your shell's PATH, which would put every
+  directory on it in the key. It gets the system's directories and links
+  to the tools it uses, keyed by what they are: rustc, its linker, and what
+  a build script was learned to run. A build script bargo cannot watch
+  still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
+  tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
+  your PATH, keyed, as before. Windows actions always get your PATH.
+  Your HOME is given but not keyed; what a script reads there is.
+* Results are reused across checkouts, branches and machines through a
+  remote cache (bazel-remote, or any REAPI server).
+* Nothing is written into the workspace: what build scripts were learned
+  to read is kept in the target directory, and shared between checkouts
+  on this machine by each package's source.
+* A file a build script only checks for (`stat`, as `cargo metadata` does
+  for every member's targets) is keyed by whether it is there, not by what
+  it holds: editing one crate does not rerun another's build script.
+
+[buck2]: https://buck2.build/
+
+---
+
+## Cargo, upstream
 
 Cargo downloads your Rust project’s dependencies and compiles your project.
 
@@ -15,7 +154,6 @@ Cargo downloads your Rust project’s dependencies and compiles your project.
 > by the Cargo team, primarily for use by Cargo and not intended for external
 > use (except as a transitive dependency). This crate may make major changes to
 > its APIs.
-
 
 ## Compiling from Source
 
@@ -123,4 +261,3 @@ which can be obtained from the [upstream repository][1].
 See [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY) for details.
 
 [1]: https://github.com/libgit2/libgit2
-

@@ -44,10 +44,12 @@ clap_complete = { version = "4.6.0", features = ["unstable-dynamic"] }
 color-print = "0.3.7"
 core-foundation = { version = "0.10.1", features = ["mac_os_10_7_support"] }
 crates-io = { version = "0.41.3", path = "crates/crates-io" }
+crc32fast = "1.5.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 curl = "0.4.49"
 curl-sys = "0.4.88"
 filetime = "0.2.27"
+find-msvc-tools = "0.1.11"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 futures = { version = "0.3.32", default-features = false, features = ["std", "executor", "async-await"]}
 futures-timer = "3.0.3"
@@ -70,6 +72,7 @@ indexmap = "2.13.0"
 itertools = "0.15.0"
 jiff = { version = "0.2.23", default-features = false, features = [ "std" ] }
 jobserver = "0.1.34"
+landlock = "0.4.8"
 libc = "0.2.184"
 libgit2-sys = "0.18.5"
 libloading = "0.9.0"
@@ -88,6 +91,7 @@ pulldown-cmark = { version = "0.13.3", default-features = false, features = ["ht
 rand = "0.10.1"
 regex = "1.12.3"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
+rustix = { version = "1.1.4", default-features = false, features = ["process", "std"] }
 rustc-hash = "2.1.2"
 rustc-stable-hash = "0.1.2"
 rustfix = { version = "0.9.8", path = "crates/rustfix" }
@@ -177,6 +181,7 @@ clap = { workspace = true, features = ["wrap_help"] }
 clap_complete.workspace = true
 color-print.workspace = true
 crates-io.workspace = true
+crc32fast.workspace = true
 curl = { workspace = true, features = ["http2"] }
 curl-sys.workspace = true
 filetime.workspace = true
@@ -239,9 +244,11 @@ winnow.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cargo-credential-libsecret.workspace = true
+landlock.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cargo-credential-macos-keychain.workspace = true
@@ -252,16 +259,19 @@ openssl-src = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 cargo-credential-wincred.workspace = true
+find-msvc-tools.workspace = true
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
 features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_Console",
   "Win32_System_JobObjects",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_Threading",
 ]
 
@@ -282,7 +292,8 @@ memfd.workspace = true
 build-rs.workspace = true
 
 [[bin]]
-name = "cargo"
+name = "bargo"
+path = "src/bin/cargo/main.rs"
 test = false
 doc = false
 

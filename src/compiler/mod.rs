@@ -29,6 +29,7 @@
 //! [`ops::cargo_compile::compile`]: crate::ops::compile
 
 pub mod artifact;
+pub mod buck;
 mod build_config;
 pub(crate) mod build_context;
 pub(crate) mod build_runner;

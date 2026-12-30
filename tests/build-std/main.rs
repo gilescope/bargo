@@ -533,5 +533,5 @@ impl CargoProjectExt for Project {
 
 /// Path to the cargo binary
 pub fn cargo_exe() -> PathBuf {
-    snapbox::cmd::cargo_bin!("cargo").to_path_buf()
+    snapbox::cmd::cargo_bin!("bargo").to_path_buf()
 }

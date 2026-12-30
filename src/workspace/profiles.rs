@@ -370,6 +370,19 @@ impl Profiles {
         )
     }
 
+    /// Whether nothing the user wrote, for all crates or for some, says if
+    /// the requested profile's are incremental.
+    pub fn incremental_is_unset(&self) -> bool {
+        let maker = self.get_profile_maker(&self.requested_profile).unwrap();
+        let sets = |toml: &TomlProfile| {
+            let packages = toml.package.iter().flat_map(|all| all.values());
+            let build = toml.build_override.as_deref();
+            let mut all = std::iter::once(toml).chain(packages).chain(build);
+            all.any(|toml| toml.incremental.is_some())
+        };
+        self.incremental.is_none() && !maker.toml.as_ref().is_some_and(sets)
+    }
+
     /// Gets the directory name for a profile, like `debug` or `release`.
     pub fn get_dir_name(&self) -> InternedString {
         *self
