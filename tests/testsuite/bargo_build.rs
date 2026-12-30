@@ -723,6 +723,85 @@ fn names_its_checkout(name: &str, nonce: u32) -> Project {
         .build()
 }
 
+/// `app`, in the checkout `name`, prints what its vendored copy of `dep`,
+/// whose version is `patch`'s, says: `text` from its library and its script.
+fn vendors_a_copy_saying(name: &str, patch: u128, text: &str) -> Project {
+    let dep = format!("1.0.{patch}");
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                dep = "1"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", dep::LIB, dep::SCRIPT); }"#,
+        )
+        .file(
+            ".cargo/config.toml",
+            r#"
+                [source.crates-io]
+                replace-with = "vendored"
+
+                [source.vendored]
+                directory = "vendor"
+            "#,
+        )
+        .file("vendor/dep/Cargo.toml", &basic_manifest("dep", &dep))
+        .file("vendor/dep/.cargo-checksum.json", r#"{"files":{}}"#)
+        .file(
+            "vendor/dep/build.rs",
+            &format!(r#"fn main() {{ println!("cargo::rustc-env=SCRIPT={text}"); }}"#),
+        )
+        .file(
+            "vendor/dep/src/lib.rs",
+            &format!("pub const LIB: &str = {text:?};\npub const SCRIPT: &str = env!(\"SCRIPT\");"),
+        )
+        .build()
+}
+
+/// A vendored crate is what is in its directory, whatever crates.io calls
+/// that version: a checkout never gets another's copy, only an equal one.
+#[cargo_test]
+fn a_vendored_crate_is_its_own_checkout_s() {
+    require_buck!();
+    let patch = nonce();
+    for (name, text) in [("a", "one"), ("b", "two")] {
+        let p = vendors_a_copy_saying(name, patch, text);
+        buck(&p, "build").run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{text} {text}\n"))
+            .run();
+    }
+    let c = vendors_a_copy_saying("c", patch, "one");
+    buck(&c, "build")
+        .with_stderr_contains("[..]Commands: 4 (cached: 4, remote: 0, local: 0)[..]")
+        .run();
+    c.process(c.bin("app")).with_stdout_data("one one\n").run();
+}
+
+/// An edit to a vendored crate is built, as one to the workspace's is.
+#[cargo_test]
+fn an_edited_vendored_crate_is_built_again() {
+    require_buck!();
+    let p = vendors_a_copy_saying("a", nonce(), "one");
+    buck(&p, "build").run();
+    let lib = p.read_file("vendor/dep/src/lib.rs");
+    p.change_file("vendor/dep/src/lib.rs", &lib.replace("one", "edited"));
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data("edited one\n")
+        .run();
+}
+
 /// A crate with the checkout's path built in (`env!("CARGO_MANIFEST_DIR")`)
 /// is this checkout's alone: from the cache, a test would read, and write,
 /// the files of the checkout that built it. What does not name the checkout
@@ -3845,6 +3924,127 @@ fn pipelined_library_whose_generated_code_names_out_dir_links() {
     p.process(p.bin("app")).with_stdout_data("6 true\n").run();
 }
 
+/// Builds a workspace in checkout `a`, where the cache gets the metadata of
+/// `base` but not its library, then in `b`, which makes the library itself:
+/// what the cache holds after evicting one of the two. `include` is the
+/// generated file `base` includes; `files.rs` holds its own path, `code.rs`
+/// does not. Returns what `b`'s build said, and its program prints `said`.
+#[cfg(unix)]
+fn library_made_apart_from_its_metadata(include: &str, base: &str, said: &str) -> String {
+    let nonce = nonce();
+    // At one path for both, as it is in every key: fails `base`, once it is
+    // compiled, for as long as `fail` is there.
+    let fail = paths::root().join("fail");
+    let wrapper = paths::root().join("rustc-wrapper");
+    let script = format!(
+        "#!/bin/sh\n\
+         prev=\nfor arg; do\n\
+           [ \"$prev\" = --crate-name ] && name=$arg\n\
+           prev=$arg\n\
+         done\n\
+         \"$@\" || exit\n\
+         [ \"$name\" = base ] && [ -e '{}' ] && exit 1\n\
+         exit 0\n",
+        fail.display()
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let checkout = |name: &str| {
+        let manifest = |name: &str, deps: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                 edition = \"2024\"\n[dependencies]\n{deps}"
+            )
+        };
+        project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"base\", \"mid\", \"app\"]\n",
+            )
+            .file("base/Cargo.toml", &manifest("base", ""))
+            .file(
+                "base/build.rs",
+                r#"
+                    fn main() {
+                        let out = std::env::var("OUT_DIR").unwrap();
+                        let files = format!("pub const FILES: &[&str] = &[\"{out}/files.rs\"];");
+                        std::fs::write(format!("{out}/files.rs"), files).unwrap();
+                        let code = "pub fn two() -> usize { 2 }";
+                        std::fs::write(format!("{out}/code.rs"), code).unwrap();
+                    }
+                "#,
+            )
+            .file(
+                "base/src/lib.rs",
+                &format!(
+                    "// {nonce}\ninclude!(concat!(env!(\"OUT_DIR\"), \"/{include}\"));\n{base}"
+                ),
+            )
+            .file(
+                "mid/Cargo.toml",
+                &manifest("mid", "base = { path = \"../base\" }"),
+            )
+            .file("mid/src/lib.rs", "pub fn n() -> usize { base::n() * 3 }")
+            .file(
+                "app/Cargo.toml",
+                &manifest(
+                    "app",
+                    "base = { path = \"../base\" }\nmid = { path = \"../mid\" }",
+                ),
+            )
+            .file(
+                "app/src/main.rs",
+                r#"fn main() { println!("{} {}", base::n(), mid::n()); }"#,
+            )
+            .build()
+    };
+    let build = |p: &Project| {
+        let mut e = buck(p, "build -v");
+        e.env("RUSTC_WRAPPER", &wrapper);
+        e
+    };
+    std::fs::write(&fail, "").unwrap();
+    build(&checkout("a"))
+        .with_status(101)
+        .with_stderr_contains("[..]could not compile `base` (lib)[..]")
+        .run();
+    std::fs::remove_file(&fail).unwrap();
+
+    let b = checkout("b");
+    let output = build(&b).run();
+    b.process(b.bin("app")).with_stdout_data(said).run();
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A library is the same whichever checkout makes it, though its script
+/// writes `OUT_DIR` in a file the library does not read, as
+/// cranelift-assembler-x64's does: a library made here must go with the
+/// metadata another checkout put in the cache, and is not this one's alone.
+#[cfg(unix)]
+#[cargo_test]
+fn a_library_goes_with_its_metadata_from_another_checkout() {
+    require_buck!();
+    let said =
+        library_made_apart_from_its_metadata("code.rs", "pub fn n() -> usize { two() }", "2 6\n");
+    assert!(!said.contains("names this checkout"), "{said}");
+}
+
+/// As [`a_library_goes_with_its_metadata_from_another_checkout`], for one
+/// that holds its `OUT_DIR`, so is another in each checkout: the two that do
+/// not match are noticed, and both made here.
+#[cfg(unix)]
+#[cargo_test]
+fn a_library_unlike_its_cached_metadata_is_made_again() {
+    require_buck!();
+    let base = "pub fn n() -> usize { FILES.len() * 2 }";
+    let said = library_made_apart_from_its_metadata("files.rs", base, "2 6\n");
+    assert!(
+        said.contains("Learned `base` (lib) names this checkout"),
+        "{said}"
+    );
+}
+
 #[cargo_test]
 fn pipelined_library_using_const_random_links() {
     require_buck!();
@@ -6409,4 +6609,248 @@ fn action_tool_that_is_not_a_name_is_an_error() {
              [HELP] name a program as a shell finds it on PATH, as `mold`",
         )
         .run();
+}
+
+/// Builds with scripts not watched, so what one reads is not in its key.
+/// Linked files are the same each time: on Windows a program otherwise has the
+/// time it was linked at in it.
+fn unwatched(p: &Project) -> cargo_test_support::Execs {
+    let mut e = buck(p, "build");
+    e.env("BARGO_SEAL", "off");
+    #[cfg(all(windows, target_env = "msvc"))]
+    e.env("RUSTFLAGS", "-Clink-arg=/Brepro");
+    #[cfg(all(windows, not(target_env = "msvc")))]
+    e.env("RUSTFLAGS", "-Clink-arg=-Wl,--no-insert-timestamp");
+    e
+}
+
+/// As [`unwatched`], and checks the cache.
+fn verified(p: &Project) -> cargo_test_support::Execs {
+    let mut e = unwatched(p);
+    e.env("BARGO_VERIFY", "on");
+    e
+}
+
+#[cargo_test]
+fn verify_finds_nothing_in_a_sound_build() {
+    require_buck!();
+    let p = workspace("sound", "42").build();
+    verified(&p)
+        .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same[..]")
+        .with_stderr_does_not_contain("[..]different each time it is built[..]")
+        .run();
+    let dir = p.root().join("target/bargo/buck-out");
+    assert!(dir.join("v2").exists());
+    assert!(!dir.join("bargo-given").exists() && !dir.join("bargo-again").exists());
+}
+
+#[cargo_test]
+fn verify_names_a_result_that_is_out_of_date() {
+    require_buck!();
+    let outside = paths::root().join("outside.txt");
+    std::fs::write(&outside, "one").unwrap();
+    let p = reads_outside(&outside);
+    unwatched(&p).run();
+    std::fs::write(&outside, "two").unwrap();
+    // Nothing says that the script is to run again.
+    unwatched(&p).run();
+    verified(&p)
+        .with_status(101)
+        .with_stderr_contains("[..]built again without the cache, 1 unit differs[..]")
+        .with_stderr_contains("[..]build script[..]`out/[..]`[..]")
+        .run();
+}
+
+#[cargo_test]
+fn verify_tells_a_unit_no_build_makes_twice_from_a_wrong_result() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("clock", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+                    let out = std::env::var("OUT_DIR").unwrap();
+                    std::fs::write(format!("{out}/now"), now.to_string()).unwrap();
+                }
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    verified(&p)
+        .with_stderr_contains("[WARNING] [..]different each time it is built[..]")
+        // The program is all that is made from the script's output.
+        .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same")
+        .run();
+}
+
+#[cargo_test]
+fn verify_setting_that_is_not_one_is_an_error() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("v", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build")
+        .env("BARGO_VERIFY", "sometimes")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] BARGO_VERIFY=sometimes is not a setting")
+        .run();
+}
+
+#[cfg(target_os = "macos")]
+const MACRO: &str = r#"
+    #[proc_macro]
+    pub fn n(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+        "42".parse().unwrap()
+    }
+"#;
+
+/// A downloaded proc macro with a build script: compiled in its own
+/// directory, not in the workspace.
+#[cfg(target_os = "macos")]
+fn publish_macro() {
+    cargo_test_support::registry::Package::new("reg", "1.0.0")
+        .proc_macro(true)
+        .file("build.rs", "fn main() {}")
+        .file("src/lib.rs", MACRO)
+        .publish();
+}
+
+/// The files that a build in a checkout at `name` leaves in `target_dir`,
+/// each with its digest, built without a cache.
+#[cfg(target_os = "macos")]
+fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String, String> {
+    let p = project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["mac"]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                mac = { path = "mac" }
+                reg = "1.0.0"
+                # As for a crate the program uses too.
+                [profile.dev.build-override]
+                debug = true
+            "#,
+        )
+        .file("build.rs", "fn main() {}")
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", mac::n!(), reg::n!()); }"#,
+        )
+        .file(
+            "mac/Cargo.toml",
+            "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\nproc-macro = true\n",
+        )
+        .file("mac/src/lib.rs", MACRO)
+        .build();
+    let target_dir = p.root().join(target_dir);
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .run();
+    p.process(target_dir.join("debug/app"))
+        .with_stdout_data("42 42\n")
+        .run();
+    let made = target_dir.join("bargo/buck-out/v2/art");
+    let mut linked = std::collections::BTreeMap::new();
+    for entry in walkdir::WalkDir::new(&made) {
+        let entry = entry.unwrap();
+        let file = entry.path().strip_prefix(&made).unwrap();
+        let file = file.to_str().unwrap().to_owned();
+        if entry.file_type().is_file() && file.contains("/out/") {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let digest = cargo_util::Sha256::new().update(&bytes).finish_hex();
+            linked.insert(file, digest);
+        }
+    }
+    let count = |end: &str| linked.keys().filter(|file| file.ends_with(end)).count();
+    assert_eq!(count(".dylib"), 2, "{linked:?}");
+    assert_eq!(count("/out/build_script_build"), 2, "{linked:?}");
+    linked
+}
+
+/// Else one made again here changes the key of all that uses it.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_proc_macro_is_the_same_file_in_every_checkout() {
+    require_buck!();
+    publish_macro();
+    assert_eq!(linked_in("a", "target"), linked_in("longer", "target"));
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn linked_files_do_not_name_a_target_directory_outside_the_workspace() {
+    require_buck!();
+    publish_macro();
+    assert_eq!(linked_in("a", "../x"), linked_in("longer", "../longer-x"));
+}
+
+/// Its unit tests are a program, which has no install name.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_proc_macro_s_unit_tests_run() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\nproc-macro = true\n",
+        )
+        .file("src/lib.rs", "#[test]\nfn works() {}")
+        .build();
+    buck(&p, "test --lib")
+        .with_stdout_contains("test works ... ok")
+        .run();
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_program_in_a_target_directory_elsewhere_has_its_debug_symbols() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let elsewhere = paths::root().join("elsewhere");
+    buck(&p, "build")
+        .env("CARGO_TARGET_DIR", &elsewhere)
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+    let dsym = elsewhere.join("debug/app.dSYM");
+    let info = Command::new("dwarfdump").arg(&dsym).output().unwrap();
+    let info = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info.contains("src/main.rs"),
+        "nothing on `main.rs`:\n{info}"
+    );
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn a_machine_s_jobs_are_a_number_or_off() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+    buck(&p, "build -p app")
+        .env("BARGO_MACHINE_JOBS", "many")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] `BARGO_MACHINE_JOBS` is `many`, which is neither a number of jobs nor `off`",
+        )
+        .run();
+    for jobs in ["off", "1"] {
+        buck(&p, "build -p app")
+            .env("BARGO_MACHINE_JOBS", jobs)
+            .run();
+    }
 }

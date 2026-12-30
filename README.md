@@ -51,6 +51,26 @@ read from the environment alone, never from a repository's config. A
 package let out is trusted as cargo trusts every package: while it runs
 it can write anywhere you can, the shared cache included.
 
+## Checking the cache
+
+`BARGO_VERIFY=on bargo build` builds everything, builds it all again without
+the cache, and compares what each crate and build script made. It fails if a
+cached result is not what a fresh build makes, and warns of a crate that no two
+builds make alike. It costs a full build, so it is for CI and for finding bugs.
+Compiler messages and `.pdb` files are not compared. On Windows link with
+`/Brepro`: a program otherwise holds the time it was linked, and gets the warning.
+
+## Several builds at once
+
+A build alone has a job per core, or its `-j`. All your builds that run at
+once have half as many jobs again as there are cores between them: each has an
+equal share, and what one has no use for goes to the others. A build always has
+one job, so none waits for another to end.
+
+`BARGO_MACHINE_JOBS=12` sets how many they have between them, and `off` leaves
+each its own `-j`. The tests that `bargo test` runs do not count. Builds with
+another `CARGO_HOME` do not see each other. Not on Windows yet.
+
 ## Why
 
 bargo is a protest vote. "Rust compiles slowly" has prompted rewrite after

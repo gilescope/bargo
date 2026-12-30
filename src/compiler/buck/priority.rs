@@ -23,6 +23,7 @@ use anyhow::Context as _;
 use serde_json::Value;
 
 use super::META;
+use super::machine::Owed;
 use crate::CargoResult;
 
 /// Holds the path of the broker's socket. The socket itself lives in a
@@ -47,7 +48,11 @@ pub(super) fn priorities(graph: &Value, costs: &BTreeMap<String, u64>) -> BTreeM
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        for dep in deps.iter().filter_map(|d| index.get(d.as_str()?)) {
+        // A library's own metadata twin is no step before it: one rustc
+        // makes both.
+        let twin = |dep: &str| dep.strip_suffix(META) == Some(names[i]);
+        let deps = deps.iter().filter_map(Value::as_str).filter(|d| !twin(d));
+        for dep in deps.filter_map(|d| index.get(d)) {
             dependents[*dep].push(i);
         }
     }
@@ -260,10 +265,11 @@ impl Shared {
 }
 
 impl Broker {
-    /// Starts giving out the tokens of the jobserver `pipe`.
+    /// Starts giving out the tokens of the jobserver `pipe`, but for those `owed`.
     pub(super) fn start(
         project: &Path,
         pipe: &Path,
+        owed: Arc<Owed>,
         priorities: impl FnOnce() -> BTreeMap<String, u64> + Send + 'static,
     ) -> CargoResult<Broker> {
         let dir = tempfile::Builder::new()
@@ -304,7 +310,7 @@ impl Broker {
         let accepting = Arc::clone(&shared);
         std::thread::spawn(move || accept(&listener, &accepting));
         let giving = Arc::clone(&shared);
-        std::thread::spawn(move || give(reader, &giving));
+        std::thread::spawn(move || give(reader, &giving, &owed));
         let record = project.join(BROKER);
         let path = socket
             .to_str()
@@ -369,7 +375,7 @@ fn accept(listener: &UnixListener, shared: &Shared) {
 }
 
 /// Gives each token the pipe yields to the first waiter, while any wait.
-fn give(mut pipe: File, shared: &Shared) {
+fn give(mut pipe: File, shared: &Shared, owed: &Owed) {
     loop {
         let mut queue = shared.queue();
         while queue.is_empty() && !shared.stop.load(Ordering::SeqCst) {
@@ -385,6 +391,9 @@ fn give(mut pipe: File, shared: &Shared) {
         }
         if shared.stop.load(Ordering::SeqCst) {
             return;
+        }
+        if owed.settle() {
+            continue;
         }
         loop {
             let Some((_, (_, mut waiter))) = shared.queue().pop_first() else {
@@ -624,7 +633,7 @@ mod tests {
             ("mid".to_owned(), 5),
         ]);
         let (ready, wait) = std::sync::mpsc::channel::<()>();
-        let broker = Broker::start(dir.path(), &pipe, move || {
+        let broker = Broker::start(dir.path(), &pipe, Arc::default(), move || {
             wait.recv().unwrap();
             priorities
         })
@@ -691,6 +700,22 @@ mod tests {
             order.push(got.recv_timeout(Duration::from_secs(10)).unwrap());
         }
         assert_eq!(order, [("high", b'd'), ("low", b'e')]);
+    }
+
+    #[test]
+    fn a_token_that_is_owed_goes_to_no_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("buck-out")).unwrap();
+        let pipe = dir.path().join("jobserver");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let tokens = File::options().read(true).write(true).open(&pipe);
+        let mut tokens = tokens.unwrap();
+        let owed = Arc::new(Owed::of(1));
+        let _broker = Broker::start(dir.path(), &pipe, owed, BTreeMap::new).unwrap();
+        // Another build is to have the job `a` stands for.
+        tokens.write_all(b"ab").unwrap();
+        assert_eq!(take(dir.path(), "unit").unwrap(), Some(b'b'));
     }
 
     #[test]

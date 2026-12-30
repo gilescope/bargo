@@ -36,6 +36,8 @@ mod durations;
 mod handoff;
 mod learned;
 #[cfg(unix)]
+mod machine;
+#[cfg(unix)]
 mod priority;
 mod report;
 #[cfg(any(windows, test))]
@@ -47,6 +49,7 @@ mod share;
 mod timing;
 mod tree;
 mod upstream;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -98,6 +101,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::Package;
 use crate::workspace::PackageId;
 use crate::workspace::PackageIdSpec;
 use crate::workspace::PackageIdSpecQuery as _;
@@ -232,12 +236,23 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    back in its files. Before, it read the placeholders there.
 /// 12. A crate that names its checkout is keyed by it. Before, another
 ///    checkout was given it, and read this one's files.
-const EPOCH: u32 = 12;
+/// 13. A script's `OUT_DIR` with paths put back is at the same path in every
+///    checkout. Before, a library made in one did not go with the metadata
+///    of it another had cached.
+/// 14. On macOS a proc macro's install name is its crate's. Before, the path
+///    it was linked at, so one made again in another checkout was another file.
+const EPOCH: u32 = 14;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
 /// Unix only.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// How many jobs all the builds on this machine have between them (see
+/// [`machine`]), or `off` for no limit but each one's own. By default half as
+/// many again as there are cores. A build alone has its `-j`. Unix only.
+const MACHINE_JOBS_ENV: &str = "BARGO_MACHINE_JOBS";
+/// In cargo's home: a file for each build that is running.
+const MACHINE_DIR: &str = "bargo-builds";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
 const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
@@ -422,6 +437,130 @@ pub(crate) fn compile<'gctx>(
     runner.finish(false)
 }
 
+/// The names of the graph's metadata-only actions.
+fn metadata_units(graph: &Value) -> impl Iterator<Item = String> {
+    let units = graph["units"].as_array().into_iter().flatten();
+    units
+        .filter_map(|unit| unit["name"].as_str())
+        .filter(|name| name.ends_with(META))
+        .map(str::to_owned)
+}
+
+/// Builds every unit again without the cache, and fails if one is not what
+/// `outputs` holds: see [`verify`].
+fn verify_build(
+    runner: &BuildRunner<'_, '_>,
+    project: &Path,
+    graph: &Arc<Value>,
+    units: &BTreeMap<String, &Unit>,
+    targets: &[&str],
+    outputs: &BTreeMap<String, Outputs>,
+    sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+) -> CargoResult<()> {
+    let gctx = runner.bcx.gctx;
+    let named = |name: &str| {
+        let unit = units.get(name.strip_suffix(META).unwrap_or(name));
+        unit.map_or_else(
+            || name.to_owned(),
+            |unit| match unit.mode.is_run_custom_build() {
+                true => format!("the build script of `{}`", unit.pkg.package_id()),
+                false => format!("{} of `{}`", crate_key(unit), unit.pkg.package_id()),
+            },
+        )
+    };
+    let user = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
+    let build = || -> CargoResult<BTreeMap<String, Outputs>> {
+        let all = |_: &str| true;
+        let round = run_buck2(runner, project, graph, units, targets, all, sizes, false);
+        // Its directory is moved next.
+        kill_daemon(user, project);
+        match round? {
+            Round::Built(outputs) => Ok(outputs),
+            Round::Failed(_) => {
+                let failures = report::failures(project)?;
+                let (name, failure) = failures.first_key_value().context("no unit failed")?;
+                gctx.shell().err().write_all(&failure.stderr)?;
+                let name = named(name);
+                bail!("{name} builds with the cache and fails without it: its output is above")
+            }
+            Round::Denied(denied) => {
+                let (name, paths) = denied.first_key_value().context("nothing was read")?;
+                let paths = paths.iter().take(3);
+                let paths = paths.map(|path| seal::checked(path).unwrap_or(path));
+                bail!(
+                    "{} reads what its result in the cache is not keyed by: `{}`\n\
+                     help: change a file of its package and build, and bargo learns of it",
+                    named(name),
+                    paths.format("`, `")
+                )
+            }
+        }
+    };
+    kill_daemon(user, project);
+    let space = verify::Space::new(project, outputs)?;
+    gctx.shell()
+        .status("Verifying", "the build: again, without the cache")?;
+    let again = build()?;
+    let differing = space.from_given(outputs, &again)?;
+    let same = targets.len() - differing.len();
+    let same = format!("{same} units: built again without the cache, the same");
+    if differing.is_empty() {
+        space.restore()?;
+        return gctx.shell().status("Verified", same);
+    }
+    // One that is different each time is no fault of the cache's.
+    space.next()?;
+    let unsteady = space.from_again(&again, &build()?)?;
+    space.restore()?;
+    let listed = graph["units"].as_array().into_iter().flatten();
+    let listed: BTreeMap<&str, &Value> = listed
+        .filter_map(|unit| Some((unit["name"].as_str()?, &unit["deps"])))
+        .collect();
+    let deps = |name: &str| -> Vec<String> {
+        let deps = listed.get(name).and_then(|deps| deps.as_array());
+        let deps = deps.into_iter().flatten().filter_map(Value::as_str);
+        deps.map(str::to_owned).collect()
+    };
+    let changed = |name: &str| {
+        let file = differing[name].replace('\\', "/");
+        format!("{}: `{file}`", named(name))
+    };
+    let causes = verify::causes(&differing, deps);
+    let (unsteady, wrong): (Vec<&str>, Vec<&str>) = causes
+        .iter()
+        .partition(|name| unsteady.contains_key(**name));
+    for name in unsteady {
+        gctx.shell().warn(format!(
+            "different each time it is built, {}",
+            changed(name)
+        ))?;
+    }
+    let built_from = differing.len() - causes.len();
+    if 0 < built_from {
+        gctx.shell().note(format!(
+            "{built_from} more differ, as what is built from those does: not compared further"
+        ))?;
+    }
+    if wrong.is_empty() {
+        return gctx.shell().status("Verified", same);
+    }
+    let list: String = wrong
+        .iter()
+        .map(|n| format!("\n  {}", changed(n)))
+        .collect();
+    let differ = match wrong.len() {
+        1 => "1 unit differs".to_owned(),
+        count => format!("{count} units differ"),
+    };
+    bail!(
+        "built again without the cache, {differ} from what this build was given:{list}\n\
+         note: something that shapes it is not in its key, which is a bug in bargo unless \
+         {SEAL_ENV}=off\n\
+         help: `{CACHE_ENV}={CACHE_OFF}` and a new target directory build without the \
+         cached result"
+    )
+}
+
 /// Returns each unit's unused dependencies.
 fn build(
     runner: &BuildRunner<'_, '_>,
@@ -442,6 +581,7 @@ fn build(
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
     paths::create_dir_all(project)?;
+    action::settle_out_dirs(&roots)?;
     // Held until no action that reads a sealed value can run.
     let values = secret_env::Values::hold(project)?;
     // Digests of the packages' directories: the workspace is listed once.
@@ -454,7 +594,7 @@ fn build(
     for unit in units.values() {
         let id = unit.pkg.package_id();
         if !sources.contains_key(&id) {
-            sources.insert(id, source(&mut trees, id, unit.pkg.root())?);
+            sources.insert(id, source(gctx, &mut trees, &unit.pkg)?);
         }
     }
     lock.seed(sources);
@@ -518,6 +658,7 @@ fn build(
     let mut rerun = BTreeSet::new();
     // How many times each unit looked at paths not listed for it.
     let mut unsettled: BTreeMap<String, usize> = BTreeMap::new();
+    let verifying = verify::wanted(gctx)?;
     let recorder = timing::Recorder::start(runner, project)?;
     let unconfined = unconfined_packages(runner, units.values().copied())?;
     // Units that were fresh: up to date before this build.
@@ -549,11 +690,20 @@ fn build(
                 .get(name)
                 .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
                 || uplifted.contains(name)
+                || verifying
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
         let sizes = &recorder.sizes;
-        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full, sizes)? {
+        // What dependents compile against is a result of its own in the cache.
+        let metadata: Vec<String> = match verifying {
+            true => metadata_units(&graph).collect(),
+            false => Vec::new(),
+        };
+        let metadata = metadata.iter().map(String::as_str);
+        let targets: Vec<&str> = targets.iter().copied().chain(metadata).collect();
+        let round = run_buck2(runner, project, &graph, &units, &targets, full, sizes, true)?;
+        let outputs = match round {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
@@ -631,6 +781,9 @@ fn build(
         // that is not about the environment fails again, as it would have.
         if again {
             continue;
+        }
+        if verifying && failures.is_empty() {
+            verify_build(runner, project, &graph, &units, &targets, &outputs, sizes)?;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
         // Nothing ran or was fetched, as when the daemon held the last
@@ -928,6 +1081,8 @@ fn run_buck2(
     targets: &[&str],
     full: impl Fn(&str) -> bool,
     sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+    // Without it, every action runs: see `verify`.
+    cached: bool,
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
@@ -946,7 +1101,10 @@ fn run_buck2(
     paths::write(&argfile, wanted.join("\n") + "\n")?;
     let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
     let jobs = runner.bcx.jobs();
-    let jobserver = Jobserver::new(root, jobs)?;
+    let shared = machine_jobs(gctx.get_env(MACHINE_JOBS_ENV).ok())?;
+    let builds = gctx.cargo_home().join(MACHINE_DIR);
+    let shared = shared.map(|budget| (builds.as_path_unlocked(), budget));
+    let jobserver = Jobserver::new(root, jobs, shared)?;
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
@@ -964,7 +1122,13 @@ fn run_buck2(
                     .extend(sized);
                 priority::priorities(&graph, &costs)
             };
-            Some(priority::Broker::start(root, &jobserver.path, priorities)?)
+            let owed = jobserver.owed();
+            Some(priority::Broker::start(
+                root,
+                &jobserver.path,
+                owed,
+                priorities,
+            )?)
         }
         None => None,
     };
@@ -988,6 +1152,7 @@ fn run_buck2(
         .arg("--event-log")
         .arg(report::EVENT_LOG)
         .arg(format!("--num-threads={threads}"))
+        .args((!cached).then_some("--config=bargo.cache=false"))
         .arg("@.bargo/targets.args")
         .current_dir(root);
     // A running daemon learns of the graph bargo just wrote from the file
@@ -1136,11 +1301,21 @@ struct Jobserver {
     path: PathBuf,
     /// Holds the pipe open: a pipe no process has open loses its contents.
     _pipe: std::fs::File,
+    /// Keeps this build to its share of the machine, if it has one.
+    #[cfg(unix)]
+    machine: Option<machine::Machine>,
 }
 
 impl Jobserver {
-    /// A jobserver with `jobs` tokens, or none where named pipes are not to hand.
-    fn new(project: &Path, jobs: u32) -> CargoResult<Option<Jobserver>> {
+    /// A jobserver with `jobs` tokens, or none where named pipes are not to
+    /// hand. With fewer while other builds in `shared`'s directory run, to
+    /// keep to the jobs it says they all have.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn new(
+        project: &Path,
+        jobs: u32,
+        shared: Option<(&Path, u32)>,
+    ) -> CargoResult<Option<Jobserver>> {
         if !cfg!(unix) {
             return Ok(None);
         }
@@ -1156,15 +1331,60 @@ impl Jobserver {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
-        let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1).max(1)];
-        std::io::Write::write_all(&mut pipe, &tokens)?;
-        Ok(Some(Jobserver { path, _pipe: pipe }))
+        let jobs = jobs.max(1);
+        #[cfg(unix)]
+        let machine = shared.and_then(|(dir, budget)| {
+            machine::Machine::join(dir, budget, jobs, &path)
+                // As in a build that an action runs, which may not write there.
+                .inspect_err(|e| tracing::debug!("not sharing the machine's jobs: {e:#}"))
+                .ok()
+        });
+        #[cfg(unix)]
+        let filled = machine.is_some();
+        #[cfg(not(unix))]
+        let filled = false;
+        if !filled {
+            let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1)];
+            std::io::Write::write_all(&mut pipe, &tokens)?;
+        }
+        Ok(Some(Jobserver {
+            path,
+            _pipe: pipe,
+            #[cfg(unix)]
+            machine,
+        }))
+    }
+
+    /// The tokens the broker is to keep rather than give out.
+    #[cfg(unix)]
+    fn owed(&self) -> Arc<machine::Owed> {
+        self.machine
+            .as_ref()
+            .map_or_else(Arc::default, machine::Machine::owed)
     }
 }
 
 impl Drop for Jobserver {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What [`MACHINE_JOBS_ENV`], set to `value`, gives all builds, if it limits them.
+fn machine_jobs(value: Option<&str>) -> CargoResult<Option<u32>> {
+    match value {
+        Some("off") => Ok(None),
+        Some(value) => match value.parse() {
+            Ok(jobs) if jobs > 0 => Ok(Some(jobs)),
+            _ => bail!(
+                "`{MACHINE_JOBS_ENV}` is `{value}`, which is neither a number of jobs nor `off`\n\
+                 help: leave it out for half as many again as there are cores"
+            ),
+        },
+        None => Ok(std::thread::available_parallelism().ok().map(|cores| {
+            let cores = u32::try_from(cores.get()).unwrap_or(u32::MAX);
+            cores.saturating_add(cores / 2)
+        })),
     }
 }
 
@@ -1239,13 +1459,23 @@ fn git_head(root: &Path) -> String {
     .clone()
 }
 
-/// What `id`, whose package is in `dir`, is learned of: a downloaded
-/// package is its version, from its source; the workspace's are whatever is
-/// in their directory.
-fn source(trees: &mut tree::Trees, id: PackageId, dir: &Path) -> CargoResult<String> {
-    match id.source_id().is_path() {
-        true => trees.identity(dir),
-        false => Ok(id.source_id().as_encoded_url().to_string()),
+/// Whether cargo downloaded `pkg` to where it keeps such packages, so that
+/// its version or commit names what is in it. Any other is whatever is in its
+/// directory: the workspace's, and a vendored one, which its id still says is
+/// from crates.io.
+fn downloaded(gctx: &GlobalContext, pkg: &Package) -> bool {
+    let kept = [gctx.registry_source_path(), gctx.git_checkouts_path()];
+    !pkg.package_id().source_id().is_path()
+        && kept
+            .iter()
+            .any(|kept| pkg.root().starts_with(kept.as_path_unlocked()))
+}
+
+/// What `pkg` is learned of: see [`downloaded`].
+fn source(gctx: &GlobalContext, trees: &mut tree::Trees, pkg: &Package) -> CargoResult<String> {
+    match downloaded(gctx, pkg) {
+        true => Ok(pkg.package_id().source_id().as_encoded_url().to_string()),
+        false => trees.identity(pkg.root()),
     }
 }
 
@@ -1790,7 +2020,24 @@ fn export(
         }
         if debug_info != AppleDebugInfo::None {
             // `.` is where the action runs, which `dsymutil` reads from too.
-            args.extend([json!(["-C"]), json!(["link-arg=-Wl,-oso_prefix,."])]);
+            // A downloaded crate's is its own directory, and a target
+            // directory may be anywhere: then both use the project's.
+            let at = cmd.get_cwd().unwrap_or(runner.bcx.ws.root());
+            // `CARGO_TARGET_DIR=../x` is `<cwd>/../x` here, not below it.
+            let project = paths::normalize_path(&project_dir(runner));
+            let prefix = match project.starts_with(at) {
+                true => ".".to_owned(),
+                false => format!("{}/", action::PROJECT),
+            };
+            let prefix = format!("link-arg=-Wl,-oso_prefix,{prefix}");
+            args.extend([json!(["-C"]), json!([prefix])]);
+            if unit.target.proc_macro() && !unit.mode.is_any_test() {
+                // Else its own path, which names this checkout and changes
+                // the key of all that uses it. rustc loads it by path.
+                let name = format!("{}.dylib", unit.target.crate_name());
+                let name = format!("link-arg=-Wl,-install_name,@rpath/{name}");
+                args.extend([json!(["-C"]), json!([name])]);
+            }
         }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.
@@ -1834,8 +2081,8 @@ fn export(
         let can = !WITNESS.is_empty() || seal == "strict";
         let sealed = script && can && seal != "off";
         let mut reads = Vec::new();
-        if unit.pkg.package_id().source_id().is_path() {
-            // Anything else is downloaded, named by its version or commit.
+        let downloaded = downloaded(gctx, &unit.pkg);
+        if !downloaded {
             let dir = unit.pkg.root();
             let at = trees.identity(dir)?;
             let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
@@ -1923,11 +2170,10 @@ fn export(
             };
             reads.push(format!("{mark}{path}={at}"));
         }
-        // A crate of the workspace: what it reads outside its package.
+        // A crate in the workspace: what it reads outside its package.
         let ws_root = runner.bcx.ws.root();
         let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
-        let package_dir =
-            package_dir.filter(|_| !script && !doc && unit.pkg.package_id().source_id().is_path());
+        let package_dir = package_dir.filter(|_| !script && !doc && !downloaded);
         if package_dir.is_some() {
             for path in lock.compile_reads(unit.pkg.package_id()) {
                 let at = identity(&ws_root.join(path))?;
@@ -1978,6 +2224,12 @@ fn export(
         if let Some(meta) = metas.get(name) {
             full["handoff"] = json!(name);
             exported.push(metadata_only(&full, meta));
+            // An input, so that a library is never taken from the cache
+            // with metadata it does not go with, and one made here is
+            // checked against it.
+            let deps = full["deps"].as_array_mut().expect("a list of units");
+            deps.push(json!(meta));
+            full["made_for"] = json!([deps.len() - 1]);
         }
         exported.push(full);
     }
