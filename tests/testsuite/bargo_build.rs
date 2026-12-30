@@ -7290,9 +7290,13 @@ fn a_program_in_a_target_directory_elsewhere_has_its_debug_symbols() {
 #[cargo_test]
 fn an_edited_program_in_a_target_directory_elsewhere_names_its_objects() {
     require_buck!();
+    // Built from nothing, it leaves the state an edit is built on: one from
+    // the cache leaves none.
+    let says = |n: u128| format!("fn main() {{ println!(\"{n}\") }}");
+    let n = nonce();
     let p = project()
         .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
-        .file("src/main.rs", "fn main() {}")
+        .file("src/main.rs", &says(n))
         .build();
     let elsewhere = paths::root().join("elsewhere");
     let build = || {
@@ -7301,7 +7305,7 @@ fn an_edited_program_in_a_target_directory_elsewhere_names_its_objects() {
             .run();
     };
     build();
-    p.change_file("src/main.rs", "fn main() { println!(\"edited\") }");
+    p.change_file("src/main.rs", &says(n + 1));
     build();
     assert!(!elsewhere.join("debug/app.dSYM").exists());
     let symbols = Command::new("nm")
