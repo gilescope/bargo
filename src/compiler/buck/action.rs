@@ -1444,12 +1444,9 @@ fn sandbox_exec() -> bool {
 
 /// Added to what a confined build script or compile (a proc macro) that
 /// failed printed, when it shows a denial: neither says why it wanted what
-/// was denied.
-const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to write only to \
-                             the build's own directories\n\
-                             help: if it needs more, and you trust it, name its package in \
-                             BARGO_UNCONFINED, as `-p` does: what it builds then is kept \
-                             apart from confined builds'\n";
+/// was denied. bargo adds what lets it out: see `unconfined::explain`.
+pub(super) const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to \
+                                        write only to the build's own directories\n";
 
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when

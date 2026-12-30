@@ -24,6 +24,7 @@ use cargo_test_support::basic_manifest;
 use cargo_test_support::git;
 use cargo_test_support::paths;
 use cargo_test_support::project;
+use cargo_test_support::registry::Package;
 #[cfg(unix)]
 use cargo_util::Sha256;
 #[cfg(target_os = "linux")]
@@ -2124,6 +2125,217 @@ fn unconfined_naming_no_package_is_an_error() {
         .run();
 }
 
+/// Adds `text` to the user's own cargo configuration.
+fn configure_machine(text: &str) {
+    let config = paths::home().join(".cargo/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let old = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(&config, format!("{old}\n{text}\n")).unwrap();
+}
+
+/// `escape`, published, has a build script that writes `escape.txt` outside
+/// the build, and says whether it could; `app` depends on it. Its version is
+/// new in each run: a downloaded crate is cached by its version alone.
+fn app_using_published_escape() -> Project {
+    let target = paths::root().join("escape.txt");
+    let script = format!(
+        "fn main() {{ if std::fs::write({target:?}, \"\").is_err() {{ \
+         eprintln!(\"could not write\"); std::process::exit(1) }} }}"
+    );
+    Package::new("escape", &format!("1.0.{}", nonce()))
+        .file("build.rs", &script)
+        .file("src/lib.rs", "")
+        .publish();
+    project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                escape = "1"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build()
+}
+
+/// The user's own configuration names crates trusted in every build on the
+/// machine; one that a build does not use is no mistake there.
+#[cargo_test]
+fn machine_config_lets_out_the_crates_it_names() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = app_using_published_escape();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]could not write[..]")
+        .run();
+    configure_machine("[bargo]\nunconfined = [\"escape\", \"unused\"]");
+    buck(&p, "build")
+        .with_stderr_contains("[..]Unconfined escape v1.0.[..] ([ROOT]/home/.cargo/config.toml)")
+        .run();
+    assert!(paths::root().join("escape.txt").exists());
+}
+
+/// A repository cannot trust itself, or anything else: its configuration's
+/// list is ignored, and bargo says so.
+#[cargo_test]
+fn a_repository_s_list_of_unconfined_crates_is_ignored() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = app_using_published_escape();
+    p.change_file(".cargo/config.toml", "[bargo]\nunconfined = [\"escape\"]\n");
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[WARNING] `bargo.unconfined` in [ROOT]/foo/.cargo/config.toml is ignored: \
+             only your own configuration can let packages out",
+        )
+        .with_stderr_contains("[HELP] move it to [ROOT]/home/.cargo/config.toml")
+        .with_stderr_does_not_contain("[..]Unconfined[..]")
+        .run();
+    assert!(!paths::root().join("escape.txt").exists());
+}
+
+/// A bare name in the user's list is the crate on crates.io: a repository's
+/// own package of that name stays confined, unless named by where it is.
+#[cargo_test]
+fn machine_config_does_not_trust_a_repository_s_crate_by_its_name() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = two_scripts_get_out();
+    configure_machine("[bargo]\nunconfined = [\"escape\"]");
+    buck(&p, "build")
+        .with_stderr_does_not_contain("[..]Unconfined[..]")
+        .run();
+    assert!(!paths::root().join("escape.txt").exists());
+
+    let at = p.root().join("escape").to_url();
+    std::fs::write(
+        paths::home().join(".cargo/config.toml"),
+        format!("[bargo]\nunconfined = [\"path+{at}\"]\n"),
+    )
+    .unwrap();
+    buck(&p, "build")
+        .with_stderr_contains("[..]Unconfined escape v0.1.0 ([..])[..]")
+        .run();
+    assert!(paths::root().join("escape.txt").exists());
+    assert!(!paths::root().join("app.txt").exists());
+}
+
+/// A repository can have crates.io's crates come from elsewhere, itself
+/// included: what it then calls `escape` is not the crate the user trusts.
+#[cargo_test]
+fn machine_config_does_not_trust_crates_a_repository_replaces() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = app_using_published_escape();
+    configure_machine("[bargo]\nunconfined = [\"escape\"]");
+    p.cargo("vendor --respect-source-config").run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = \"vendored\"\n\
+         [source.vendored]\ndirectory = \"vendor\"\n",
+    );
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[WARNING] `escape` stays confined: [ROOT]/foo/.cargo/config.toml changes where \
+             crates come from",
+        )
+        .with_stderr_does_not_contain("[..]Unconfined[..]")
+        .run();
+    assert!(!paths::root().join("escape.txt").exists());
+}
+
+/// A list that cannot mean what it says is an error naming the file: a git
+/// repository's name does not say which commit is trusted.
+#[cargo_test]
+fn machine_config_naming_a_git_package_is_an_error() {
+    require_buck!();
+    let p = two_scripts_get_out();
+    configure_machine("[bargo]\nunconfined = [\"git+https://example.com/escape\"]");
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] `bargo.unconfined` in [ROOT]/home/.cargo/config.toml names \
+             `git+https://example.com/escape`, a git package",
+        )
+        .with_stderr_contains("[HELP] name it in BARGO_UNCONFINED for the builds that need it")
+        .run();
+}
+
+/// A confined script that fails says which package to let out, for a build
+/// and for the machine, in lines that can be pasted.
+#[cargo_test]
+fn confined_script_failing_says_what_lets_it_out() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = app_using_published_escape();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..][HELP] if `escape` needs more, and you trust it, let it out of confinement: \
+             for one build, with BARGO_UNCONFINED=escape@1.0.[..]",
+        )
+        .with_stderr_contains(
+            "[..]for every build on this machine, in [ROOT]/home/.cargo/config.toml:",
+        )
+        .with_stderr_contains("[..][bargo]")
+        .with_stderr_contains("[..]unconfined = [\"escape\"]")
+        .run();
+}
+
+/// A package of the repository's is named by where it is: its name alone
+/// would let out nothing.
+#[cargo_test]
+fn confined_script_of_a_path_package_failing_names_its_path() {
+    if let Some(reason) = confine_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let outside = paths::root().join("outside.txt");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("fails", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "fn main() {{ // {}\n std::fs::write({outside:?}, \"\").unwrap() }}",
+                nonce()
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let failed = buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]for every build on this machine, in [..]config.toml:")
+        .run();
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    let line = stderr
+        .lines()
+        .find(|line| line.trim_start().starts_with("unconfined = "))
+        .unwrap_or_else(|| panic!("no line to paste in:\n{stderr}"));
+    configure_machine(&format!("[bargo]\n{line}"));
+    buck(&p, "build")
+        .with_stderr_contains("[..]Unconfined fails v0.1.0 ([..])[..]")
+        .run();
+    assert!(outside.exists());
+}
+
 /// Where nothing confines actions (no Landlock, no `sandbox-exec`)
 /// the build still runs, but says so, unless `BARGO_CONFINE=off` asked for it.
 /// Where confinement works it says nothing.
@@ -2200,9 +2412,8 @@ fn confined_script_failing_says_so() {
             "[NOTE] bargo ran it without the network, and able to write only to the build[..]",
         )
         .with_stderr_contains(
-            "[HELP] if it needs more, and you trust it, name its package in \
-             BARGO_UNCONFINED, as `-p` does: what it builds then is kept apart from \
-             confined builds'",
+            "[..][HELP] if `fails` needs more, and you trust it, let it out of confinement: \
+             for one build, with BARGO_UNCONFINED=fails@0.1.0",
         )
         .run();
 }
@@ -5677,7 +5888,10 @@ fn buck_reports_a_failed_build_script_as_the_job_queue_does() {
 fn without_confined_note(transcript: &str) -> String {
     const NOTE: &[&str] = &[
         "note: bargo ran it without the network",
-        "help: if it needs more, and you trust it",
+        "help: if `foo` needs more, and you trust it",
+        "or, for every build on this machine, in ",
+        "[bargo]",
+        "unconfined = [",
     ];
     let mut out: Vec<&str> = Vec::new();
     for line in transcript.lines() {
