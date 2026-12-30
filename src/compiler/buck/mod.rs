@@ -1581,6 +1581,34 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
     found
 }
 
+/// Whether a unit is compiled for the CPU of the machine it is compiled on,
+/// by rustc or by the C compiler its script runs.
+fn asks_native(unit: &str) -> bool {
+    [
+        "target-cpu=native",
+        "-mcpu=native",
+        "-march=native",
+        "-mtune=native",
+    ]
+    .iter()
+    .any(|flag| unit.contains(flag))
+}
+
+/// What `native` is here: the CPU's name and what it can do, which a virtual
+/// machine may have less of than others of that name.
+fn native_cpu(runner: &BuildRunner<'_, '_>) -> CargoResult<String> {
+    let mut rustc = runner.bcx.rustc().process_no_wrapper();
+    rustc.args(&["--print=target-cpus", "--print=cfg", "-Ctarget-cpu=native"]);
+    let printed = String::from_utf8_lossy(&rustc.exec_with_output()?.stdout).into_owned();
+    let mut hash = Sha256::new();
+    for line in printed.lines().map(str::trim) {
+        if line.starts_with("native ") || line.starts_with("target_feature") {
+            hash.update(line.as_bytes()).update(b"\n");
+        }
+    }
+    Ok(hash.finish_hex())
+}
+
 /// The variables `id`'s build script is given, and keyed by: every one set
 /// that says how native code is built (`given_unnamed`), whether or not it
 /// names it, and any other it names. A script may read one before it names
@@ -2293,6 +2321,10 @@ fn export(
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
     incremental::settle(&project, &mut exported)?;
+    let rustc_identity = match exported.iter().any(|unit| asks_native(&unit.to_string())) {
+        true => format!("{rustc_identity}-{}", native_cpu(runner)?),
+        false => rustc_identity,
+    };
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),

@@ -7540,3 +7540,43 @@ fn debug_info_beside_a_program_is_a_link_as_cargo_s_is() {
     buck(&p, "build").run();
     assert!(dsym.is_symlink() && whole(&dsym));
 }
+
+/// `target-cpu=native` is another program on another CPU: a cache two
+/// machines share must not give one what was built for the other.
+#[cfg(unix)]
+#[cargo_test]
+fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        // A rustc on whatever CPU it is told.
+        .file(
+            "rustc.sh",
+            "#!/bin/sh\n\
+             rustc \"$@\" | sed \"s/(currently .*)/(currently $BARGO_TEST_CPU)/\"\n",
+        )
+        .build();
+    let rustc = p.root().join("rustc.sh");
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = |cpu: &str, flags: (&str, &str)| {
+        buck(&p, "check")
+            .env("RUSTC", &rustc)
+            .env("BARGO_TEST_CPU", cpu)
+            .env(flags.0, flags.1)
+            .run();
+        let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+        let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
+        units["rustc"].as_str().unwrap().to_owned()
+    };
+    for native in [
+        ("RUSTFLAGS", "-C target-cpu=native"),
+        ("RUSTFLAGS", "-Ctarget-cpu=native"),
+    ] {
+        assert_eq!(key("znver3", native), key("znver3", native));
+        assert_ne!(key("znver3", native), key("znver4", native));
+    }
+    // Any other is the same on every machine.
+    let named = ("RUSTFLAGS", "-C debuginfo=0");
+    assert_eq!(key("znver3", named), key("znver4", named));
+}
