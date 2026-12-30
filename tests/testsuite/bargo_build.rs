@@ -7392,3 +7392,76 @@ fn two_builds_in_one_target_directory_take_turns() {
         assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
     }
 }
+
+/// cargo gives rustc the whole environment, so `option_env!` sees what the
+/// caller set. An action has only what is in its key: a crate is built again
+/// with a variable it was found to read.
+#[cargo_test]
+fn a_variable_a_crate_reads_is_given_to_it() {
+    require_buck!();
+    let n = nonce();
+    // A library and a program, as the first is compiled by two actions.
+    let read = "option_env!(\"BARGO_TEST_TAG\")";
+    let make = |name: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+            .file(
+                "src/lib.rs",
+                &format!("pub fn tag() -> Option<&'static str> {{ {read} }} // {n}"),
+            )
+            .file(
+                "src/main.rs",
+                &format!("fn main() {{ println!(\"{{:?}} {{:?}}\", app::tag(), {read}) }}"),
+            )
+            .build()
+    };
+    let says = |p: &Project, tag: Option<&str>| {
+        let mut build = buck(p, "build");
+        match tag {
+            Some(tag) => build.env("BARGO_TEST_TAG", tag),
+            None => build.env_remove("BARGO_TEST_TAG"),
+        };
+        build.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{tag:?} {tag:?}\n"))
+            .run();
+    };
+    let a = make("a");
+    says(&a, None);
+    says(&a, Some("one"));
+    says(&a, Some("two"));
+    says(&a, None);
+    // Its crates come from the cache, where they were built without it.
+    says(&make("b"), Some("three"));
+}
+
+/// `env!` of a variable not given fails rather than build something else.
+#[cargo_test]
+fn a_variable_a_crate_needs_is_given_to_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            "src/main.rs",
+            &format!(
+                "fn main() {{ println!(\"{{}} {{}}\", env!(\"BARGO_TEST_NEEDED\"), {}u128) }}",
+                nonce()
+            ),
+        )
+        .build();
+    buck(&p, "build")
+        .env_remove("BARGO_TEST_NEEDED")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]environment variable `BARGO_TEST_NEEDED` not defined at compile time[..]",
+        )
+        .run();
+    let secret = "needed-and-secret";
+    buck(&p, "build").env("BARGO_TEST_NEEDED", secret).run();
+    let said = p.process(p.bin("app")).exec_with_output().unwrap().stdout;
+    assert!(String::from_utf8_lossy(&said).starts_with(secret));
+    // It is not public, so not written into the command.
+    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json"));
+    assert!(!units.unwrap().contains(secret));
+}

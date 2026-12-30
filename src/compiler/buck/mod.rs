@@ -239,7 +239,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    of it another had cached.
 /// 14. On macOS a proc macro's install name is its crate's. Before, the path
 ///    it was linked at, so one made again in another checkout was another file.
-const EPOCH: u32 = 14;
+/// 15. The variables a crate read and was not given are saved with its
+///    diagnostics. Before, `option_env!` of one that was set gave `None`.
+const EPOCH: u32 = 15;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -787,6 +789,28 @@ fn build(
                 again = true;
             }
             scripts.push((name, unit, project.join(out), parsed));
+        }
+        // A crate that read a variable without being given it: see `EPOCH` 15.
+        for name in all.iter().copied() {
+            let unit = units[name];
+            if unit.mode.is_run_custom_build() || unit.mode.is_doc() {
+                continue;
+            }
+            let read = match (failures.get(name), outputs.get(name)) {
+                (Some(failure), _) => report::env_read(&failure.stderr),
+                (
+                    None,
+                    Some(Outputs {
+                        stderr: Some(saved),
+                        ..
+                    }),
+                ) => report::env_read(&paths::read_bytes(&project.join(saved))?),
+                _ => continue,
+            };
+            let learned = lock.learn_compile_env(unit.pkg.package_id(), read);
+            again |= learned
+                .iter()
+                .any(|var| gctx.get_env(var).is_ok() && !FORWARDED_ENV.contains(&var.as_str()));
         }
         // A failed script given a variable it lacked is run again; a failure
         // that is not about the environment fails again, as it would have.
@@ -1837,11 +1861,12 @@ fn export(
     // from a private file.
     let sealed = |k: &str| !secret_env::is_public(k) && !FORWARDED_ENV.contains(&k);
     let seals = |unit: &Unit| {
-        if !unit.mode.is_run_custom_build() {
-            return false;
+        let id = unit.pkg.package_id();
+        let seal = |k: &str| gctx.get_env(k).is_ok() && sealed(k);
+        match unit.mode.is_run_custom_build() {
+            true => lock.env(id).any(seal),
+            false => lock.compile_env(id).any(seal),
         }
-        let mut names = lock.env(unit.pkg.package_id());
-        names.any(|k| gctx.get_env(k).is_ok() && sealed(k))
     };
     let mut private = match units.values().any(|unit| seals(unit)) {
         true => private_units(runner, units.values().copied(), seals),
@@ -1965,7 +1990,8 @@ fn export(
         let names = if script {
             script_env(&given_unnamed, lock, unit.pkg.package_id())
         } else {
-            BTreeSet::new()
+            let read = lock.compile_env(unit.pkg.package_id());
+            read.map(str::to_owned).collect()
         };
         for key in &names {
             let key = key.as_str();
@@ -2041,6 +2067,11 @@ fn export(
             {
                 env.insert(key.clone(), paths.rewrite(value));
             }
+        }
+
+        if !script {
+            // One cargo sets for this crate is cargo's to say.
+            sealed_env.retain(|key, _| !env.contains_key(key));
         }
 
         if doc {

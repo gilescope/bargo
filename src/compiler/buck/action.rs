@@ -225,6 +225,9 @@ pub(super) const STDERR: &str = "stderr";
 pub(super) const STATUS: &str = "status";
 /// Key of a line of rustc's stdout saved among its diagnostics: see [`with_stdout`].
 pub(super) const STDOUT_LINE: &str = "$bargo_stdout";
+/// Key of the first line saved with a crate's diagnostics, if it read
+/// variables (`env!`, `option_env!`) that it was not given: their names.
+pub(super) const ENV_LINE: &str = "$bargo_env";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
 pub(super) fn now() -> f64 {
@@ -1360,7 +1363,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         if show {
             show_diagnostics(&output.stderr)?;
         }
-        write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
+        let mut saved = Vec::new();
+        if output.status.success() {
+            saved = env_line(&out, cmd.get_envs().map(|(name, _)| name))?;
+        }
+        saved.extend(with_stdout(&output.stdout, &output.stderr)?);
+        write(&stderr, &saved)?;
     }
     Ok(output.status.code().unwrap_or(1))
 }
@@ -1768,6 +1776,33 @@ pub(super) fn copy_tree(from: &Path, to: &Path) -> CargoResult<()> {
         }
     }
     Ok(())
+}
+
+/// A line for a crate's saved diagnostics, naming the variables it read that
+/// were not among `given`, set or not where bargo runs: see [`ENV_LINE`].
+fn env_line<'a>(
+    out: &Path,
+    given: impl Iterator<Item = &'a std::ffi::OsStr>,
+) -> CargoResult<Vec<u8>> {
+    let given: BTreeSet<&std::ffi::OsStr> = given.collect();
+    let mut read = BTreeSet::new();
+    for entry in std::fs::read_dir(out)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") || !path.is_file() {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        let names = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# env-dep:"))
+            .map(|var| var.split_once('=').map_or(var, |(name, _)| name))
+            .filter(|name| !given.contains(std::ffi::OsStr::new(name)));
+        read.extend(names.map(str::to_owned));
+    }
+    if read.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(format!("{}\n", serde_json::json!({ ENV_LINE: read })).into_bytes())
 }
 
 /// rustc's `stderr` with its `stdout` before it, each line of that marked
