@@ -53,6 +53,8 @@ jobs:
       env:
         # As cargo's own: else `-Z` flags work with a stable compiler.
         CFG_RELEASE_CHANNEL: stable
+        # Else the runner's zlib is linked, where it has the headers.
+        LIBZ_SYS_STATIC: 1
     - name: Check the version
       if: github.ref_type == 'tag'
       run: |
