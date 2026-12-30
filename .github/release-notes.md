@@ -11,6 +11,7 @@ To install, see [the README]. You need buck2 `2026-12-01` and a cache server too
 - It does not work on NixOS.
 - Some crates' build scripts need more than confinement allows. bargo names the package that failed, and prints the setting that lets it out.
 - A proc macro does not see your shell's variables through `std::env::var`. If one needs `DATABASE_URL`, say, add `[env] DATABASE_URL = ""` to `.cargo/config.toml`.
+- A proc macro that runs a program finds only the system's. Name any other: `BARGO_ACTION_TOOLS=rustup`, say.
 - There is no `bargo +nightly`: use `rustup run nightly bargo`. As with a stable cargo, `-Z` flags are refused.
 - CI tests Linux and Windows. On macOS it only builds bargo and tries it on a small project.
 - The limit on jobs shared by all your builds is not on Windows yet.

@@ -27,6 +27,8 @@ concurrency:
 
 env:
   MDBOOK_VERSION: 0.5.1
+  # bargo: `#[cargo_test]` runs it as it expands, to see which tests can run.
+  BARGO_ACTION_TOOLS: rustup
 
 jobs:
   conclusion:

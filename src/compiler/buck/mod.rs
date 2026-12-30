@@ -158,7 +158,8 @@ const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// environment only. Always `inherit` on Windows.
 const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
 /// Tools, separated by commas, given to every unit that links, besides its
-/// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
+/// linker, or that uses a proc macro: what a linker finds on PATH unseen, as
+/// `-fuse-ld=mold`'s, or a proc macro runs.
 const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
 
 /// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
@@ -2188,10 +2189,13 @@ fn export(
                 && !doc
                 && !unit.mode.is_check()
                 && unit.target.kind().requires_upstream_objects();
-            let linking = links.then(|| linker.iter().chain(&extra_tools)).into_iter();
+            let linker = linker.iter().filter(|_| links);
+            let deps = runner.unit_deps(unit);
+            let extra = links || deps.iter().any(|dep| dep.unit.target.proc_macro());
+            let extra = extra_tools.iter().filter(|_| extra);
             // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
             let rustc = std::iter::once("rustc");
-            for name in linking.flatten().map(String::as_str).chain(rustc) {
+            for name in linker.chain(extra).map(String::as_str).chain(rustc) {
                 let at = tool_identity(gctx, &mut tools_found, name)?;
                 reads.push(format!("{}/{name}={at}", action::TOOL));
             }
