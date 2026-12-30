@@ -6583,3 +6583,140 @@ fn action_tool_that_is_not_a_name_is_an_error() {
         )
         .run();
 }
+
+#[cfg(target_os = "macos")]
+const MACRO: &str = r#"
+    #[proc_macro]
+    pub fn n(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+        "42".parse().unwrap()
+    }
+"#;
+
+/// A downloaded proc macro with a build script: compiled in its own
+/// directory, not in the workspace.
+#[cfg(target_os = "macos")]
+fn publish_macro() {
+    cargo_test_support::registry::Package::new("reg", "1.0.0")
+        .proc_macro(true)
+        .file("build.rs", "fn main() {}")
+        .file("src/lib.rs", MACRO)
+        .publish();
+}
+
+/// The files that a build in a checkout at `name` leaves in `target_dir`,
+/// each with its digest, built without a cache.
+#[cfg(target_os = "macos")]
+fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String, String> {
+    let p = project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = ["mac"]
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                mac = { path = "mac" }
+                reg = "1.0.0"
+                # As for a crate the program uses too.
+                [profile.dev.build-override]
+                debug = true
+            "#,
+        )
+        .file("build.rs", "fn main() {}")
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", mac::n!(), reg::n!()); }"#,
+        )
+        .file(
+            "mac/Cargo.toml",
+            "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\nproc-macro = true\n",
+        )
+        .file("mac/src/lib.rs", MACRO)
+        .build();
+    let target_dir = p.root().join(target_dir);
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .run();
+    p.process(target_dir.join("debug/app"))
+        .with_stdout_data("42 42\n")
+        .run();
+    let made = target_dir.join("bargo/buck-out/v2/art");
+    let mut linked = std::collections::BTreeMap::new();
+    for entry in walkdir::WalkDir::new(&made) {
+        let entry = entry.unwrap();
+        let file = entry.path().strip_prefix(&made).unwrap();
+        let file = file.to_str().unwrap().to_owned();
+        if entry.file_type().is_file() && file.contains("/out/") {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let digest = cargo_util::Sha256::new().update(&bytes).finish_hex();
+            linked.insert(file, digest);
+        }
+    }
+    let count = |end: &str| linked.keys().filter(|file| file.ends_with(end)).count();
+    assert_eq!(count(".dylib"), 2, "{linked:?}");
+    assert_eq!(count("/out/build_script_build"), 2, "{linked:?}");
+    linked
+}
+
+/// Else one made again here changes the key of all that uses it.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_proc_macro_is_the_same_file_in_every_checkout() {
+    require_buck!();
+    publish_macro();
+    assert_eq!(linked_in("a", "target"), linked_in("longer", "target"));
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn linked_files_do_not_name_a_target_directory_outside_the_workspace() {
+    require_buck!();
+    publish_macro();
+    assert_eq!(linked_in("a", "../x"), linked_in("longer", "../longer-x"));
+}
+
+/// Its unit tests are a program, which has no install name.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_proc_macro_s_unit_tests_run() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\nproc-macro = true\n",
+        )
+        .file("src/lib.rs", "#[test]\nfn works() {}")
+        .build();
+    buck(&p, "test --lib")
+        .with_stdout_contains("test works ... ok")
+        .run();
+}
+
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_program_in_a_target_directory_elsewhere_has_its_debug_symbols() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    let elsewhere = paths::root().join("elsewhere");
+    buck(&p, "build")
+        .env("CARGO_TARGET_DIR", &elsewhere)
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+    let dsym = elsewhere.join("debug/app.dSYM");
+    let info = Command::new("dwarfdump").arg(&dsym).output().unwrap();
+    let info = String::from_utf8_lossy(&info.stdout);
+    assert!(
+        info.contains("src/main.rs"),
+        "nothing on `main.rs`:\n{info}"
+    );
+}
