@@ -7388,7 +7388,7 @@ fn two_builds_in_one_target_directory_take_turns() {
     for profile in ["debug", "release"] {
         let program = p.root().join("target").join(profile).join("app");
         let program = program.with_extension(std::env::consts::EXE_EXTENSION);
-        let said = Command::new(program).output().unwrap().stdout;
+        let said = std::process::Command::new(program).output().unwrap().stdout;
         assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
     }
 }
