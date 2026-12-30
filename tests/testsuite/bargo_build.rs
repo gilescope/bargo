@@ -7343,3 +7343,52 @@ fn a_machine_s_jobs_are_a_number_or_off() {
             .run();
     }
 }
+
+/// cargo lets a dev and a release build run at once in one target directory,
+/// as each has a directory of its own there. bargo has one buck2 project for
+/// both, so the second waits: it used to replace the first's build graph, and
+/// empty the directory its compilers hand their results over in.
+#[cargo_test]
+fn two_builds_in_one_target_directory_take_turns() {
+    require_buck!();
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "fn main() {{ // {n}\n\
+                 std::thread::sleep(std::time::Duration::from_secs(4)); }}"
+            ),
+        )
+        .file("src/main.rs", &format!("fn main() {{ println!(\"{n}\") }}"))
+        .build();
+    let start = |args: &str| {
+        let mut command = buck(&p, args).build_command();
+        command.stderr(std::process::Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let dev = start("build");
+    // Its script sleeps by the time the project is written.
+    let project = p.root().join("target/bargo/.bargo/units.json");
+    while !project.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let release = start("build --release");
+    for (name, build) in [("dev", dev), ("release", release)] {
+        let output = build.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}:\n{stderr}");
+        assert_eq!(
+            stderr.contains("Blocking waiting for file lock on build directory"),
+            name == "release",
+            "{name}:\n{stderr}"
+        );
+    }
+    for profile in ["debug", "release"] {
+        let program = p.root().join("target").join(profile).join("app");
+        let program = program.with_extension(std::env::consts::EXE_EXTENSION);
+        let said = Command::new(program).output().unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
+    }
+}

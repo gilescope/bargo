@@ -123,6 +123,8 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
+/// In the buck2 project: held by the one build that may use it.
+const PROJECT_LOCK: &str = ".bargo-lock";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
 /// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
@@ -404,6 +406,14 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
+    // cargo's own lock is a profile's: a dev and a release build run at once.
+    // They have one buck2 project between them, so here they take turns.
+    let _project = runner
+        .bcx
+        .ws
+        .target_dir()
+        .join("bargo")
+        .open_rw_exclusive_create(PROJECT_LOCK, gctx, "build directory")?;
     let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
