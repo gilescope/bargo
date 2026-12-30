@@ -68,6 +68,8 @@ def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
         args += ["--handoff", ctx.attrs.handoff]
     if ctx.attrs.handoff_meta:
         args.append("--handoff-meta")
+    if ctx.attrs.made_for != None:
+        args += ["--made-for", _resolve(ctx.attrs.made_for, deps)]
     if ctx.attrs.incremental != None:
         args += ["--incremental", ctx.attrs.incremental]
     for port in ctx.attrs.fix_ports:
@@ -164,6 +166,9 @@ bargo_unit = rule(
         # the library's unit. The metadata action ends at its `.rmeta`.
         "handoff": attrs.option(attrs.string(), default = None),
         "handoff_meta": attrs.bool(default = False),
+        # For the full action, the output directory of the metadata one: what
+        # dependents were compiled against, which its own must equal.
+        "made_for": attrs.option(attrs.list(_PART), default = None),
         # The package's directory, for a crate of the workspace: what it
         # reads outside it is reported.
         "package": attrs.option(attrs.string(), default = None),
@@ -213,6 +218,7 @@ def bargo_units(graph):
             fix_ports = unit.get("fix_ports", []),
             handoff = unit.get("handoff"),
             handoff_meta = unit.get("handoff_meta", False),
+            made_for = unit.get("made_for"),
             package = unit.get("package"),
             visibility = ["PUBLIC"],
         )

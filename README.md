@@ -45,11 +45,45 @@ cargo does.
 
 So today a script can still read a secret and, on Linux and Windows, send
 it out. Each `yes` above is planned work; this table changes as it lands.
-`BARGO_UNCONFINED=v8,foo@1.2` lets the packages it names, as `-p` does,
-out of confinement, and `BARGO_CONFINE=off` turns it off for all. Both are
-read from the environment alone, never from a repository's config. A
-package let out is trusted as cargo trusts every package: while it runs
-it can write anywhere you can, the shared cache included.
+
+### Letting a package out
+
+A build script or proc macro that fails when confined says so, and prints
+the lines that let its package out. For one build, name packages as `-p`
+does:
+
+```sh
+BARGO_UNCONFINED=v8,foo@1.2 bargo build
+```
+
+For every build on this machine, list them in `~/.cargo/config.toml`:
+
+```toml
+[bargo]
+unconfined = ["v8", "path+file:///home/me/zed/crates/gpui#gpui"]
+```
+
+* A bare name there is the crate on crates.io, and no other: any repository
+  can call a package of its own `v8`. Name your own packages by path.
+* It is read from your own configuration alone. In a repository's
+  `.cargo/config.toml` it is ignored, with a warning.
+* Where a repository changes where crates come from (`[source]`, as
+  vendoring does), a crate you listed stays confined, with a warning.
+* Git packages cannot be listed: the repository picks the commit.
+
+`BARGO_CONFINE=off` turns confinement off for all. Both variables are read
+from the environment alone, never from a repository's `[env]`. A package let
+out is trusted as cargo trusts every package: while it runs it can write
+anywhere you can, the shared cache included.
+
+## Checking the cache
+
+`BARGO_VERIFY=on bargo build` builds everything, builds it all again without
+the cache, and compares what each crate and build script made. It fails if a
+cached result is not what a fresh build makes, and warns of a crate that no two
+builds make alike. It costs a full build, so it is for CI and for finding bugs.
+Compiler messages and `.pdb` files are not compared. On Windows link with
+`/Brepro`: a program otherwise holds the time it was linked, and gets the warning.
 
 ## What an edit rebuilds
 

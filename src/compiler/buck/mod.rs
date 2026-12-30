@@ -47,7 +47,9 @@ mod secret_env;
 mod share;
 mod timing;
 mod tree;
+mod unconfined;
 mod upstream;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -101,8 +103,6 @@ use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use crate::workspace::Package;
 use crate::workspace::PackageId;
-use crate::workspace::PackageIdSpec;
-use crate::workspace::PackageIdSpecQuery as _;
 use crate::workspace::TargetKind;
 use crate::workspace::Workspace;
 use upstream::ArtifactInfo;
@@ -196,10 +196,6 @@ fn tool_identity(
     Ok(at)
 }
 
-/// Packages whose actions run unconfined, as `-p` names them, separated by
-/// commas: trusted as cargo trusts every package. From the process's
-/// environment only, as [`CONFINE_ENV`] is.
-const UNCONFINED_ENV: &str = "BARGO_UNCONFINED";
 /// The library that watches what a build script looks at; empty where there
 /// is none. Built by `build.rs` from `witness.c`, or `witness_linux.c`.
 const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witness"));
@@ -234,7 +230,12 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    back in its files. Before, it read the placeholders there.
 /// 12. A crate that names its checkout is keyed by it. Before, another
 ///    checkout was given it, and read this one's files.
-const EPOCH: u32 = 12;
+/// 13. A script's `OUT_DIR` with paths put back is at the same path in every
+///    checkout. Before, a library made in one did not go with the metadata
+///    of it another had cached.
+/// 14. On macOS a proc macro's install name is its crate's. Before, the path
+///    it was linked at, so one made again in another checkout was another file.
+const EPOCH: u32 = 14;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -424,6 +425,130 @@ pub(crate) fn compile<'gctx>(
     runner.finish(false)
 }
 
+/// The names of the graph's metadata-only actions.
+fn metadata_units(graph: &Value) -> impl Iterator<Item = String> {
+    let units = graph["units"].as_array().into_iter().flatten();
+    units
+        .filter_map(|unit| unit["name"].as_str())
+        .filter(|name| name.ends_with(META))
+        .map(str::to_owned)
+}
+
+/// Builds every unit again without the cache, and fails if one is not what
+/// `outputs` holds: see [`verify`].
+fn verify_build(
+    runner: &BuildRunner<'_, '_>,
+    project: &Path,
+    graph: &Arc<Value>,
+    units: &BTreeMap<String, &Unit>,
+    targets: &[&str],
+    outputs: &BTreeMap<String, Outputs>,
+    sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+) -> CargoResult<()> {
+    let gctx = runner.bcx.gctx;
+    let named = |name: &str| {
+        let unit = units.get(name.strip_suffix(META).unwrap_or(name));
+        unit.map_or_else(
+            || name.to_owned(),
+            |unit| match unit.mode.is_run_custom_build() {
+                true => format!("the build script of `{}`", unit.pkg.package_id()),
+                false => format!("{} of `{}`", crate_key(unit), unit.pkg.package_id()),
+            },
+        )
+    };
+    let user = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
+    let build = || -> CargoResult<BTreeMap<String, Outputs>> {
+        let all = |_: &str| true;
+        let round = run_buck2(runner, project, graph, units, targets, all, sizes, false);
+        // Its directory is moved next.
+        kill_daemon(user, project);
+        match round? {
+            Round::Built(outputs) => Ok(outputs),
+            Round::Failed(_) => {
+                let failures = report::failures(project)?;
+                let (name, failure) = failures.first_key_value().context("no unit failed")?;
+                gctx.shell().err().write_all(&failure.stderr)?;
+                let name = named(name);
+                bail!("{name} builds with the cache and fails without it: its output is above")
+            }
+            Round::Denied(denied) => {
+                let (name, paths) = denied.first_key_value().context("nothing was read")?;
+                let paths = paths.iter().take(3);
+                let paths = paths.map(|path| seal::checked(path).unwrap_or(path));
+                bail!(
+                    "{} reads what its result in the cache is not keyed by: `{}`\n\
+                     help: change a file of its package and build, and bargo learns of it",
+                    named(name),
+                    paths.format("`, `")
+                )
+            }
+        }
+    };
+    kill_daemon(user, project);
+    let space = verify::Space::new(project, outputs)?;
+    gctx.shell()
+        .status("Verifying", "the build: again, without the cache")?;
+    let again = build()?;
+    let differing = space.from_given(outputs, &again)?;
+    let same = targets.len() - differing.len();
+    let same = format!("{same} units: built again without the cache, the same");
+    if differing.is_empty() {
+        space.restore()?;
+        return gctx.shell().status("Verified", same);
+    }
+    // One that is different each time is no fault of the cache's.
+    space.next()?;
+    let unsteady = space.from_again(&again, &build()?)?;
+    space.restore()?;
+    let listed = graph["units"].as_array().into_iter().flatten();
+    let listed: BTreeMap<&str, &Value> = listed
+        .filter_map(|unit| Some((unit["name"].as_str()?, &unit["deps"])))
+        .collect();
+    let deps = |name: &str| -> Vec<String> {
+        let deps = listed.get(name).and_then(|deps| deps.as_array());
+        let deps = deps.into_iter().flatten().filter_map(Value::as_str);
+        deps.map(str::to_owned).collect()
+    };
+    let changed = |name: &str| {
+        let file = differing[name].replace('\\', "/");
+        format!("{}: `{file}`", named(name))
+    };
+    let causes = verify::causes(&differing, deps);
+    let (unsteady, wrong): (Vec<&str>, Vec<&str>) = causes
+        .iter()
+        .partition(|name| unsteady.contains_key(**name));
+    for name in unsteady {
+        gctx.shell().warn(format!(
+            "different each time it is built, {}",
+            changed(name)
+        ))?;
+    }
+    let built_from = differing.len() - causes.len();
+    if 0 < built_from {
+        gctx.shell().note(format!(
+            "{built_from} more differ, as what is built from those does: not compared further"
+        ))?;
+    }
+    if wrong.is_empty() {
+        return gctx.shell().status("Verified", same);
+    }
+    let list: String = wrong
+        .iter()
+        .map(|n| format!("\n  {}", changed(n)))
+        .collect();
+    let differ = match wrong.len() {
+        1 => "1 unit differs".to_owned(),
+        count => format!("{count} units differ"),
+    };
+    bail!(
+        "built again without the cache, {differ} from what this build was given:{list}\n\
+         note: something that shapes it is not in its key, which is a bug in bargo unless \
+         {SEAL_ENV}=off\n\
+         help: `{CACHE_ENV}={CACHE_OFF}` and a new target directory build without the \
+         cached result"
+    )
+}
+
 /// Returns each unit's unused dependencies.
 fn build(
     runner: &BuildRunner<'_, '_>,
@@ -444,6 +569,7 @@ fn build(
     let sharing = sharing(gctx, cache.as_ref())?;
     refuse_links(project)?;
     paths::create_dir_all(project)?;
+    action::settle_out_dirs(&roots)?;
     // Held until no action that reads a sealed value can run.
     let values = secret_env::Values::hold(project)?;
     // Digests of the packages' directories: the workspace is listed once.
@@ -520,8 +646,9 @@ fn build(
     let mut rerun = BTreeSet::new();
     // How many times each unit looked at paths not listed for it.
     let mut unsettled: BTreeMap<String, usize> = BTreeMap::new();
+    let verifying = verify::wanted(gctx)?;
     let recorder = timing::Recorder::start(runner, project)?;
-    let unconfined = unconfined_packages(runner, units.values().copied())?;
+    let unconfined = unconfined::packages(gctx, units.values().map(|u| u.pkg.package_id()))?;
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
@@ -551,14 +678,28 @@ fn build(
                 .get(name)
                 .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
                 || uplifted.contains(name)
+                || verifying
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
         let sizes = &recorder.sizes;
-        let outputs = match run_buck2(runner, project, &graph, &units, &targets, full, sizes)? {
+        // What dependents compile against is a result of its own in the cache.
+        let metadata: Vec<String> = match verifying {
+            true => metadata_units(&graph).collect(),
+            false => Vec::new(),
+        };
+        let metadata = metadata.iter().map(String::as_str);
+        let targets: Vec<&str> = targets.iter().copied().chain(metadata).collect();
+        let round = run_buck2(runner, project, &graph, &units, &targets, full, sizes, true)?;
+        let outputs = match round {
             Round::Built(outputs) => outputs,
             Round::Failed(outputs) => {
                 failures = report::failures(project)?;
+                for (name, failure) in &mut failures {
+                    if let Some(unit) = units.get(name.as_str()) {
+                        unconfined::explain(gctx, unit.pkg.package_id(), failure);
+                    }
+                }
                 outputs
             }
             Round::Denied(denied) => {
@@ -633,6 +774,9 @@ fn build(
         // that is not about the environment fails again, as it would have.
         if again {
             continue;
+        }
+        if verifying && failures.is_empty() {
+            verify_build(runner, project, &graph, &units, &targets, &outputs, sizes)?;
         }
         // Before anything is copied out of buck-out, so that the copies share too.
         // Nothing ran or was fetched, as when the daemon held the last
@@ -930,6 +1074,8 @@ fn run_buck2(
     targets: &[&str],
     full: impl Fn(&str) -> bool,
     sizes: &Arc<Mutex<BTreeMap<String, u64>>>,
+    // Without it, every action runs: see `verify`.
+    cached: bool,
 ) -> CargoResult<Round> {
     let gctx = runner.bcx.gctx;
     let report = root.join(".bargo/report.json");
@@ -990,6 +1136,7 @@ fn run_buck2(
         .arg("--event-log")
         .arg(report::EVENT_LOG)
         .arg(format!("--num-threads={threads}"))
+        .args((!cached).then_some("--config=bargo.cache=false"))
         .arg("@.bargo/targets.args")
         .current_dir(root);
     // A running daemon learns of the graph bargo just wrote from the file
@@ -1819,7 +1966,24 @@ fn export(
         }
         if debug_info != AppleDebugInfo::None {
             // `.` is where the action runs, which `dsymutil` reads from too.
-            args.extend([json!(["-C"]), json!([RELATIVE_OBJECTS])]);
+            // A downloaded crate's is its own directory, and a target
+            // directory may be anywhere: then both use the project's.
+            let at = cmd.get_cwd().unwrap_or(runner.bcx.ws.root());
+            // `CARGO_TARGET_DIR=../x` is `<cwd>/../x` here, not below it.
+            let project = paths::normalize_path(&project_dir(runner));
+            let prefix = match project.starts_with(at) {
+                true => ".".to_owned(),
+                false => format!("{}/", action::PROJECT),
+            };
+            let prefix = format!("{OBJECT_PREFIX}{prefix}");
+            args.extend([json!(["-C"]), json!([prefix])]);
+            if unit.target.proc_macro() && !unit.mode.is_any_test() {
+                // Else its own path, which names this checkout and changes
+                // the key of all that uses it. rustc loads it by path.
+                let name = format!("{}.dylib", unit.target.crate_name());
+                let name = format!("link-arg=-Wl,-install_name,@rpath/{name}");
+                args.extend([json!(["-C"]), json!([name])]);
+            }
         }
         // cargo's `trim-paths` remaps its `OUT_DIR`; the one the action
         // reads is in `buck-out`, so it is mapped to the same place.
@@ -2007,6 +2171,12 @@ fn export(
         if let Some(meta) = metas.get(name) {
             full["handoff"] = json!(name);
             exported.push(metadata_only(&full, meta));
+            // An input, so that a library is never taken from the cache
+            // with metadata it does not go with, and one made here is
+            // checked against it.
+            let deps = full["deps"].as_array_mut().expect("a list of units");
+            deps.push(json!(meta));
+            full["made_for"] = json!([deps.len() - 1]);
         }
         exported.push(full);
     }
@@ -2029,43 +2199,6 @@ fn export(
         .finish_hex();
     graph["generation"] = json!(generation[..16]);
     Ok(graph)
-}
-
-/// The packages of `units` that [`UNCONFINED_ENV`] names, said once a build.
-/// A name that matches none is an error, as a misspelt one would otherwise
-/// leave its package confined without a word.
-fn unconfined_packages<'a>(
-    runner: &BuildRunner<'_, '_>,
-    units: impl Iterator<Item = &'a Unit>,
-) -> CargoResult<BTreeSet<PackageId>> {
-    let gctx = runner.bcx.gctx;
-    let Ok(names) = gctx.get_env(UNCONFINED_ENV) else {
-        return Ok(BTreeSet::new());
-    };
-    let specs = names
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| Ok((name, PackageIdSpec::parse(name)?)))
-        .collect::<CargoResult<Vec<_>>>()
-        .with_context(|| format!("{UNCONFINED_ENV}={names} is not a list of packages"))?;
-    let ids: BTreeSet<PackageId> = units.map(|unit| unit.pkg.package_id()).collect();
-    let mut unconfined = BTreeSet::new();
-    for (name, spec) in &specs {
-        let matched: Vec<_> = ids.iter().filter(|id| spec.matches(**id)).collect();
-        if matched.is_empty() {
-            bail!(
-                "{UNCONFINED_ENV} names `{name}`, which is not in this build\n\
-                 help: name packages as `-p` does: `name` or `name@version`"
-            );
-        }
-        unconfined.extend(matched);
-    }
-    for id in &unconfined {
-        gctx.shell()
-            .status("Unconfined", format!("{id} ({UNCONFINED_ENV})"))?;
-    }
-    Ok(unconfined)
 }
 
 /// What cargo's `--remap-path-prefix` arguments in `cmd` make of `path`, if
@@ -2932,9 +3065,14 @@ fn write_project(
         project.join(action::HOME_FILE),
         action::path_file_bytes(home),
     )?;
-    // A bare name, as cargo runs it, is what the shell's PATH finds.
+    // The compiler itself: `RUSTC` may name a program that runs `rustc`, which
+    // must not find itself. Failing that, a bare name, as cargo runs it, is
+    // what the shell's PATH finds.
+    let sysroot = &runner.bcx.target_data.info(CompileKind::Host).sysroot;
+    let compiler = sysroot.join("bin").join("rustc");
     let rustc = &runner.bcx.rustc().path;
     let rustc = match rustc.parent() {
+        _ if action::is_executable(&compiler) => compiler,
         Some(dir) if dir.as_os_str().is_empty() => rustc
             .to_str()
             .and_then(|name| action::find_tool(name, &shell))
@@ -3033,9 +3171,9 @@ fn read_report(report: &Path) -> CargoResult<BTreeMap<String, Outputs>> {
     Ok(outputs)
 }
 
-/// The `-C` value that has a linked output name its objects from where it was
-/// linked. The action takes it, and the `-C` before it, out for one kept here.
-const RELATIVE_OBJECTS: &str = "link-arg=-Wl,-oso_prefix,.";
+/// The `-C` value that has a linked output name its objects from the directory
+/// after it. The action takes it, and the `-C` before it, out for one kept here.
+const OBJECT_PREFIX: &str = "link-arg=-Wl,-oso_prefix,";
 
 /// How a unit's debug info is kept on an Apple target, where by default
 /// (`-C split-debuginfo=unpacked`) it stays in the object files a linked
