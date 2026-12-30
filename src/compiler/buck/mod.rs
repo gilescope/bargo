@@ -101,6 +101,7 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
+use crate::workspace::Package;
 use crate::workspace::PackageId;
 use crate::workspace::PackageIdSpec;
 use crate::workspace::PackageIdSpecQuery as _;
@@ -593,7 +594,7 @@ fn build(
     for unit in units.values() {
         let id = unit.pkg.package_id();
         if !sources.contains_key(&id) {
-            sources.insert(id, source(&mut trees, id, unit.pkg.root())?);
+            sources.insert(id, source(gctx, &mut trees, &unit.pkg)?);
         }
     }
     lock.seed(sources);
@@ -1458,13 +1459,23 @@ fn git_head(root: &Path) -> String {
     .clone()
 }
 
-/// What `id`, whose package is in `dir`, is learned of: a downloaded
-/// package is its version, from its source; the workspace's are whatever is
-/// in their directory.
-fn source(trees: &mut tree::Trees, id: PackageId, dir: &Path) -> CargoResult<String> {
-    match id.source_id().is_path() {
-        true => trees.identity(dir),
-        false => Ok(id.source_id().as_encoded_url().to_string()),
+/// Whether cargo downloaded `pkg` to where it keeps such packages, so that
+/// its version or commit names what is in it. Any other is whatever is in its
+/// directory: the workspace's, and a vendored one, which its id still says is
+/// from crates.io.
+fn downloaded(gctx: &GlobalContext, pkg: &Package) -> bool {
+    let kept = [gctx.registry_source_path(), gctx.git_checkouts_path()];
+    !pkg.package_id().source_id().is_path()
+        && kept
+            .iter()
+            .any(|kept| pkg.root().starts_with(kept.as_path_unlocked()))
+}
+
+/// What `pkg` is learned of: see [`downloaded`].
+fn source(gctx: &GlobalContext, trees: &mut tree::Trees, pkg: &Package) -> CargoResult<String> {
+    match downloaded(gctx, pkg) {
+        true => Ok(pkg.package_id().source_id().as_encoded_url().to_string()),
+        false => trees.identity(pkg.root()),
     }
 }
 
@@ -2070,8 +2081,8 @@ fn export(
         let can = !WITNESS.is_empty() || seal == "strict";
         let sealed = script && can && seal != "off";
         let mut reads = Vec::new();
-        if unit.pkg.package_id().source_id().is_path() {
-            // Anything else is downloaded, named by its version or commit.
+        let downloaded = downloaded(gctx, &unit.pkg);
+        if !downloaded {
             let dir = unit.pkg.root();
             let at = trees.identity(dir)?;
             let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
@@ -2159,11 +2170,10 @@ fn export(
             };
             reads.push(format!("{mark}{path}={at}"));
         }
-        // A crate of the workspace: what it reads outside its package.
+        // A crate in the workspace: what it reads outside its package.
         let ws_root = runner.bcx.ws.root();
         let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
-        let package_dir =
-            package_dir.filter(|_| !script && !doc && unit.pkg.package_id().source_id().is_path());
+        let package_dir = package_dir.filter(|_| !script && !doc && !downloaded);
         if package_dir.is_some() {
             for path in lock.compile_reads(unit.pkg.package_id()) {
                 let at = identity(&ws_root.join(path))?;

@@ -696,6 +696,85 @@ fn names_its_checkout(name: &str, nonce: u32) -> Project {
         .build()
 }
 
+/// `app`, in the checkout `name`, prints what its vendored copy of `dep`,
+/// whose version is `patch`'s, says: `text` from its library and its script.
+fn vendors_a_copy_saying(name: &str, patch: u128, text: &str) -> Project {
+    let dep = format!("1.0.{patch}");
+    project()
+        .at(name)
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                dep = "1"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{} {}", dep::LIB, dep::SCRIPT); }"#,
+        )
+        .file(
+            ".cargo/config.toml",
+            r#"
+                [source.crates-io]
+                replace-with = "vendored"
+
+                [source.vendored]
+                directory = "vendor"
+            "#,
+        )
+        .file("vendor/dep/Cargo.toml", &basic_manifest("dep", &dep))
+        .file("vendor/dep/.cargo-checksum.json", r#"{"files":{}}"#)
+        .file(
+            "vendor/dep/build.rs",
+            &format!(r#"fn main() {{ println!("cargo::rustc-env=SCRIPT={text}"); }}"#),
+        )
+        .file(
+            "vendor/dep/src/lib.rs",
+            &format!("pub const LIB: &str = {text:?};\npub const SCRIPT: &str = env!(\"SCRIPT\");"),
+        )
+        .build()
+}
+
+/// A vendored crate is what is in its directory, whatever crates.io calls
+/// that version: a checkout never gets another's copy, only an equal one.
+#[cargo_test]
+fn a_vendored_crate_is_its_own_checkout_s() {
+    require_buck!();
+    let patch = nonce();
+    for (name, text) in [("a", "one"), ("b", "two")] {
+        let p = vendors_a_copy_saying(name, patch, text);
+        buck(&p, "build").run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{text} {text}\n"))
+            .run();
+    }
+    let c = vendors_a_copy_saying("c", patch, "one");
+    buck(&c, "build")
+        .with_stderr_contains("[..]Commands: 4 (cached: 4, remote: 0, local: 0)[..]")
+        .run();
+    c.process(c.bin("app")).with_stdout_data("one one\n").run();
+}
+
+/// An edit to a vendored crate is built, as one to the workspace's is.
+#[cargo_test]
+fn an_edited_vendored_crate_is_built_again() {
+    require_buck!();
+    let p = vendors_a_copy_saying("a", nonce(), "one");
+    buck(&p, "build").run();
+    let lib = p.read_file("vendor/dep/src/lib.rs");
+    p.change_file("vendor/dep/src/lib.rs", &lib.replace("one", "edited"));
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data("edited one\n")
+        .run();
+}
+
 /// A crate with the checkout's path built in (`env!("CARGO_MANIFEST_DIR")`)
 /// is this checkout's alone: from the cache, a test would read, and write,
 /// the files of the checkout that built it. What does not name the checkout
