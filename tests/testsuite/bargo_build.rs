@@ -7580,3 +7580,27 @@ fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
     let named = ("RUSTFLAGS", "-C debuginfo=0");
     assert_eq!(key("znver3", named), key("znver4", named));
 }
+
+/// A confined action cannot write `xcrun`'s cache, so bargo has the answers
+/// put in it first: else each link looks for the SDK again, and warns.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_link_finds_the_sdk_in_xcrun_s_cache() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{}} // {}", nonce()))
+        .build();
+    let selected = Command::new("xcode-select").arg("-p").output().unwrap();
+    let selected = String::from_utf8(selected.stdout).unwrap();
+    // By a name `xcrun` has not met, so nothing is in its cache.
+    let named = p.root().join(format!("developer-{}", nonce()));
+    std::os::unix::fs::symlink(selected.trim(), &named).unwrap();
+    let output = buck(&p, "build")
+        .env("DEVELOPER_DIR", &named)
+        .exec_with_output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("create cache file"), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+}

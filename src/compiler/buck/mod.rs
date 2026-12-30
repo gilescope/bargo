@@ -52,6 +52,8 @@ mod tree;
 mod unconfined;
 mod upstream;
 mod verify;
+#[cfg(target_os = "macos")]
+mod xcrun;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -3224,6 +3226,8 @@ fn write_project(
     };
     let rustc = action::path_file_bytes(rustc.as_os_str());
     paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
+    #[cfg(target_os = "macos")]
+    xcrun::fill_cache(runner.bcx.gctx, project)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {
