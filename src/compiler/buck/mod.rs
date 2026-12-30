@@ -3380,11 +3380,20 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             // `foo.dSYM` beside `foo`, as cargo puts it.
             let dsym = dsym_of(&built);
             let beside = dsym_of(dst);
-            if dsym.is_dir() {
-                copy_dir(&dsym, &beside)?;
+            // Of the program that was here before.
+            if beside.is_symlink() {
+                paths::remove_file(&beside)?;
             } else if beside.is_dir() {
-                // Of the program that was here before.
                 paths::remove_dir_all(&beside)?;
+            }
+            if !dsym.is_dir() {
+                continue;
+            }
+            if dst == &output.path {
+                copy_dir(&dsym, &beside)?;
+            } else {
+                // A link, as cargo makes: 1.101 cannot replace a directory.
+                paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
     }

@@ -7515,3 +7515,28 @@ fn a_forced_variable_wins_over_the_shell_for_a_script() {
     let script = script.expect("the script's variable is not sealed");
     assert!(!script.to_string().contains("shell-value"), "{script}");
 }
+
+/// cargo makes `target/debug/app.dSYM` a link to the one in the build
+/// directory. A directory there stops cargo 1.101, which cannot replace one.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn debug_info_beside_a_program_is_a_link_as_cargo_s_is() {
+    require_buck!();
+    let n = nonce();
+    let says = |n: u128| format!("fn main() {{ println!(\"{n}\") }}");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &says(n))
+        .build();
+    let dsym = p.root().join("target/debug/app.dSYM");
+    let whole = |dsym: &Path| dsym.join("Contents/Resources/DWARF").is_dir();
+    // Of an older bargo, or left by another program.
+    std::fs::create_dir_all(dsym.join("old")).unwrap();
+    buck(&p, "build").run();
+    assert!(dsym.is_symlink(), "`app.dSYM` is not a link");
+    assert!(whole(&dsym) && !dsym.join("old").exists());
+    // Built again, over its own link.
+    std::fs::remove_file(p.root().join("target/debug/app")).unwrap();
+    buck(&p, "build").run();
+    assert!(dsym.is_symlink() && whole(&dsym));
+}
