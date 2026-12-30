@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   crates-io:
+    if: github.repository == 'rust-lang/cargo' # bargo: cargo's own, not ours
     name: Publish on crates.io
     runs-on: ubuntu-latest
     permissions:

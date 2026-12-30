@@ -37,6 +37,8 @@ mod handoff;
 mod incremental;
 mod learned;
 #[cfg(unix)]
+mod machine;
+#[cfg(unix)]
 mod priority;
 mod report;
 #[cfg(any(windows, test))]
@@ -50,6 +52,8 @@ mod tree;
 mod unconfined;
 mod upstream;
 mod verify;
+#[cfg(target_os = "macos")]
+mod xcrun;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -121,6 +125,8 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
+/// In the buck2 project: held by the one build that may use it.
+const PROJECT_LOCK: &str = ".bargo-lock";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
 /// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
@@ -235,12 +241,20 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    of it another had cached.
 /// 14. On macOS a proc macro's install name is its crate's. Before, the path
 ///    it was linked at, so one made again in another checkout was another file.
-const EPOCH: u32 = 14;
+/// 15. The variables a crate read and was not given are saved with its
+///    diagnostics. Before, `option_env!` of one that was set gave `None`.
+const EPOCH: u32 = 15;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
 /// Unix only.
 const PIPELINE_ENV: &str = "BARGO_PIPELINE";
+/// How many jobs all the builds on this machine have between them (see
+/// [`machine`]), or `off` for no limit but each one's own. By default half as
+/// many again as there are cores. A build alone has its `-j`. Unix only.
+const MACHINE_JOBS_ENV: &str = "BARGO_MACHINE_JOBS";
+/// In cargo's home: a file for each build that is running.
+const MACHINE_DIR: &str = "bargo-builds";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
 const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
@@ -396,6 +410,14 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
+    // cargo's own lock is a profile's: a dev and a release build run at once.
+    // They have one buck2 project between them, so here they take turns.
+    let _project = runner
+        .bcx
+        .ws
+        .target_dir()
+        .join("bargo")
+        .open_rw_exclusive_create(PROJECT_LOCK, gctx, "build directory")?;
     let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
@@ -770,6 +792,28 @@ fn build(
             }
             scripts.push((name, unit, project.join(out), parsed));
         }
+        // A crate that read a variable without being given it: see `EPOCH` 15.
+        for name in all.iter().copied() {
+            let unit = units[name];
+            if unit.mode.is_run_custom_build() || unit.mode.is_doc() {
+                continue;
+            }
+            let read = match (failures.get(name), outputs.get(name)) {
+                (Some(failure), _) => report::env_read(&failure.stderr),
+                (
+                    None,
+                    Some(Outputs {
+                        stderr: Some(saved),
+                        ..
+                    }),
+                ) => report::env_read(&paths::read_bytes(&project.join(saved))?),
+                _ => continue,
+            };
+            let learned = lock.learn_compile_env(unit.pkg.package_id(), read);
+            again |= learned
+                .iter()
+                .any(|var| gctx.get_env(var).is_ok() && !FORWARDED_ENV.contains(&var.as_str()));
+        }
         // A failed script given a variable it lacked is run again; a failure
         // that is not about the environment fails again, as it would have.
         if again {
@@ -1094,7 +1138,10 @@ fn run_buck2(
     paths::write(&argfile, wanted.join("\n") + "\n")?;
     let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
     let jobs = runner.bcx.jobs();
-    let jobserver = Jobserver::new(root, jobs)?;
+    let shared = machine_jobs(gctx.get_env(MACHINE_JOBS_ENV).ok())?;
+    let builds = gctx.home().join(MACHINE_DIR);
+    let shared = shared.map(|budget| (builds.as_path_unlocked(), budget));
+    let jobserver = Jobserver::new(root, jobs, shared)?;
     #[cfg(unix)]
     let _broker = match &jobserver {
         Some(jobserver) => {
@@ -1112,7 +1159,13 @@ fn run_buck2(
                     .extend(sized);
                 priority::priorities(&graph, &costs)
             };
-            Some(priority::Broker::start(root, &jobserver.path, priorities)?)
+            let owed = jobserver.owed();
+            Some(priority::Broker::start(
+                root,
+                &jobserver.path,
+                owed,
+                priorities,
+            )?)
         }
         None => None,
     };
@@ -1285,11 +1338,21 @@ struct Jobserver {
     path: PathBuf,
     /// Holds the pipe open: a pipe no process has open loses its contents.
     _pipe: std::fs::File,
+    /// Keeps this build to its share of the machine, if it has one.
+    #[cfg(unix)]
+    machine: Option<machine::Machine>,
 }
 
 impl Jobserver {
-    /// A jobserver with `jobs` tokens, or none where named pipes are not to hand.
-    fn new(project: &Path, jobs: u32) -> CargoResult<Option<Jobserver>> {
+    /// A jobserver with `jobs` tokens, or none where named pipes are not to
+    /// hand. With fewer while other builds in `shared`'s directory run, to
+    /// keep to the jobs it says they all have.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn new(
+        project: &Path,
+        jobs: u32,
+        shared: Option<(&Path, u32)>,
+    ) -> CargoResult<Option<Jobserver>> {
         if !cfg!(unix) {
             return Ok(None);
         }
@@ -1305,15 +1368,60 @@ impl Jobserver {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
-        let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1).max(1)];
-        std::io::Write::write_all(&mut pipe, &tokens)?;
-        Ok(Some(Jobserver { path, _pipe: pipe }))
+        let jobs = jobs.max(1);
+        #[cfg(unix)]
+        let machine = shared.and_then(|(dir, budget)| {
+            machine::Machine::join(dir, budget, jobs, &path)
+                // As in a build that an action runs, which may not write there.
+                .inspect_err(|e| tracing::debug!("not sharing the machine's jobs: {e:#}"))
+                .ok()
+        });
+        #[cfg(unix)]
+        let filled = machine.is_some();
+        #[cfg(not(unix))]
+        let filled = false;
+        if !filled {
+            let tokens = vec![b'|'; usize::try_from(jobs).unwrap_or(1)];
+            std::io::Write::write_all(&mut pipe, &tokens)?;
+        }
+        Ok(Some(Jobserver {
+            path,
+            _pipe: pipe,
+            #[cfg(unix)]
+            machine,
+        }))
+    }
+
+    /// The tokens the broker is to keep rather than give out.
+    #[cfg(unix)]
+    fn owed(&self) -> Arc<machine::Owed> {
+        self.machine
+            .as_ref()
+            .map_or_else(Arc::default, machine::Machine::owed)
     }
 }
 
 impl Drop for Jobserver {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What [`MACHINE_JOBS_ENV`], set to `value`, gives all builds, if it limits them.
+fn machine_jobs(value: Option<&str>) -> CargoResult<Option<u32>> {
+    match value {
+        Some("off") => Ok(None),
+        Some(value) => match value.parse() {
+            Ok(jobs) if jobs > 0 => Ok(Some(jobs)),
+            _ => bail!(
+                "`{MACHINE_JOBS_ENV}` is `{value}`, which is neither a number of jobs nor `off`\n\
+                 help: leave it out for half as many again as there are cores"
+            ),
+        },
+        None => Ok(std::thread::available_parallelism().ok().map(|cores| {
+            let cores = u32::try_from(cores.get()).unwrap_or(u32::MAX);
+            cores.saturating_add(cores / 2)
+        })),
     }
 }
 
@@ -1473,6 +1581,34 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
         }
     }
     found
+}
+
+/// Whether a unit is compiled for the CPU of the machine it is compiled on,
+/// by rustc or by the C compiler its script runs.
+fn asks_native(unit: &str) -> bool {
+    [
+        "target-cpu=native",
+        "-mcpu=native",
+        "-march=native",
+        "-mtune=native",
+    ]
+    .iter()
+    .any(|flag| unit.contains(flag))
+}
+
+/// What `native` is here: the CPU's name and what it can do, which a virtual
+/// machine may have less of than others of that name.
+fn native_cpu(runner: &BuildRunner<'_, '_>) -> CargoResult<String> {
+    let mut rustc = runner.bcx.rustc().process_no_wrapper();
+    rustc.args(&["--print=target-cpus", "--print=cfg", "-Ctarget-cpu=native"]);
+    let printed = String::from_utf8_lossy(&rustc.exec_with_output()?.stdout).into_owned();
+    let mut hash = Sha256::new();
+    for line in printed.lines().map(str::trim) {
+        if line.starts_with("native ") || line.starts_with("target_feature") {
+            hash.update(line.as_bytes()).update(b"\n");
+        }
+    }
+    Ok(hash.finish_hex())
 }
 
 /// The variables `id`'s build script is given, and keyed by: every one set
@@ -1755,11 +1891,12 @@ fn export(
     // from a private file.
     let sealed = |k: &str| !secret_env::is_public(k) && !FORWARDED_ENV.contains(&k);
     let seals = |unit: &Unit| {
-        if !unit.mode.is_run_custom_build() {
-            return false;
+        let id = unit.pkg.package_id();
+        let seal = |k: &str| gctx.get_env(k).is_ok() && sealed(k);
+        match unit.mode.is_run_custom_build() {
+            true => lock.env(id).any(seal),
+            false => lock.compile_env(id).any(seal),
         }
-        let mut names = lock.env(unit.pkg.package_id());
-        names.any(|k| gctx.get_env(k).is_ok() && sealed(k))
     };
     let mut private = match units.values().any(|unit| seals(unit)) {
         true => private_units(runner, units.values().copied(), seals),
@@ -1883,7 +2020,8 @@ fn export(
         let names = if script {
             script_env(&given_unnamed, lock, unit.pkg.package_id())
         } else {
-            BTreeSet::new()
+            let read = lock.compile_env(unit.pkg.package_id());
+            read.map(str::to_owned).collect()
         };
         for key in &names {
             let key = key.as_str();
@@ -1951,10 +2089,13 @@ fn export(
             };
             env.insert(key.clone(), value);
         }
+        // What cargo sets itself, as `[env]`'s `force` has it do, wins.
+        sealed_env.retain(|key, _| !env.contains_key(key));
         // An action inherits nothing, and its key must not depend on which way
         // an `[env]` value came: a program calling `cargo run` passes it on.
         for key in &env_table {
             if !env.contains_key(key)
+                && !sealed_env.contains_key(key)
                 && let Ok(value) = gctx.get_env(key)
             {
                 env.insert(key.clone(), paths.rewrite(value));
@@ -2182,6 +2323,10 @@ fn export(
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
     incremental::settle(&project, &mut exported)?;
+    let rustc_identity = match exported.iter().any(|unit| asks_native(&unit.to_string())) {
+        true => format!("{rustc_identity}-{}", native_cpu(runner)?),
+        false => rustc_identity,
+    };
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
@@ -3081,6 +3226,8 @@ fn write_project(
     };
     let rustc = action::path_file_bytes(rustc.as_os_str());
     paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
+    #[cfg(target_os = "macos")]
+    xcrun::fill_cache(runner.bcx.gctx, project)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {
@@ -3276,7 +3423,7 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             if dst == &output.path {
                 copy_dir(&dsym, &beside)?;
             } else {
-                // A link, as cargo makes: it cannot replace a directory.
+                // A link, as cargo makes: 1.101 cannot replace a directory.
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }

@@ -87,12 +87,13 @@ pub fn version() -> VersionInfo {
         commit_hash,
         commit_date: option_env_str!("CARGO_COMMIT_DATE").unwrap(),
     });
-    let description = option_env_str!("CFG_VER_DESCRIPTION");
+    // bargo: at the end, as the rest is what tools parse to learn cargo's version.
+    let description = option_env!("CFG_VER_DESCRIPTION").unwrap_or("bargo");
 
     VersionInfo {
         version,
         release_channel,
         commit_info,
-        description,
+        description: Some(description.to_owned()),
     }
 }
