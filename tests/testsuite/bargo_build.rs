@@ -7324,3 +7324,22 @@ fn an_edited_program_in_a_target_directory_elsewhere_names_its_objects() {
         assert!(object.starts_with('/'), "not a whole path: {object}");
     }
 }
+
+#[cfg(unix)]
+#[cargo_test]
+fn a_machine_s_jobs_are_a_number_or_off() {
+    require_buck!();
+    let p = workspace("foo", "42").build();
+    buck(&p, "build -p app")
+        .env("BARGO_MACHINE_JOBS", "many")
+        .with_status(101)
+        .with_stderr_contains(
+            "[ERROR] `BARGO_MACHINE_JOBS` is `many`, which is neither a number of jobs nor `off`",
+        )
+        .run();
+    for jobs in ["off", "1"] {
+        buck(&p, "build -p app")
+            .env("BARGO_MACHINE_JOBS", jobs)
+            .run();
+    }
+}
