@@ -97,9 +97,9 @@ pub(super) struct Msvc {
     pub targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
-/// `DYLD_*` variables given: they are stripped from `sandbox-exec`'s own
-/// environment (see [`strip_dyld_from_sandbox_env`]) because that is an arm64e
-/// binary that would load the arm64 witness into itself with SIP off.
+/// `DYLD_*` variables given: `sandbox-exec` (arm64e) must not receive them in
+/// its environment because dyld would try to inject the witness into it with
+/// SIP off.  They are partitioned out of `env` before `cmd.envs(env)`.
 const EXEC: &str = "__bargo-exec";
 
 /// Where [`ROOT`] and [`PROJECT`] are in this checkout.
@@ -1067,8 +1067,18 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     });
     if let Some(profile) = profile {
         cmd.arg("-p").arg(profile);
-        let dyld = env.iter().filter(|(key, _)| key.starts_with("DYLD_"));
-        let dyld: Vec<_> = dyld.map(|(key, value)| format!("{key}={value}")).collect();
+        // Extract DYLD_* out of env in one step: they must not go to sandbox-exec
+        // (arm64e) even with SIP off, and they must not be in both env and args.
+        // Strict mode: they go nowhere (sandbox denies all); they are still removed
+        // from env so cmd.envs(env) cannot pass them to sandbox-exec.
+        let (dyld_pairs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut env)
+            .into_iter()
+            .partition(|(key, _)| key.starts_with("DYLD_"));
+        env = rest;
+        let dyld: Vec<_> = dyld_pairs
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
         // Strict denies bargo its own libraries, so the program runs without
         // them, and unwatched.
         if !dyld.is_empty() && !strict {
@@ -1077,10 +1087,6 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             cmd.arg(exe).arg(EXEC).args(dyld).arg("--");
         }
         cmd.arg(&program);
-        // `sandbox-exec` is arm64e: with SIP off it would try to inject the
-        // arm64 witness into itself.  The vars reach the program via __bargo-exec.
-        #[cfg(target_os = "macos")]
-        strip_dyld_from_sandbox_env(&mut env);
     }
     #[cfg(unix)]
     let handoff = handoff.map(|unit| {
@@ -2234,17 +2240,6 @@ pub(super) fn settle_out_dirs(roots: &Roots) -> CargoResult<()> {
     paths::write(&made_at, here)
 }
 
-/// Strips `DYLD_*` from the env given to `sandbox-exec`.
-///
-/// With SIP off `sandbox-exec` is an arm64e binary that would otherwise try
-/// to load the arm64 witness into itself and die.  The variables already
-/// reach the wrapped program via [`EXEC`] arguments, so they are not needed
-/// in the process environment here.
-#[cfg(target_os = "macos")]
-fn strip_dyld_from_sandbox_env(env: &mut Vec<(String, String)>) {
-    env.retain(|(key, _)| !key.starts_with("DYLD_"));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2529,21 +2524,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `sandbox-exec` is arm64e: with SIP off it would try to inject the arm64
-    /// witness into itself. `DYLD_*` must be absent from the env it receives.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn sandbox_exec_does_not_receive_dyld_vars() {
-        let mut env = vec![
-            ("DYLD_INSERT_LIBRARIES".to_owned(), "/lib.dylib".to_owned()),
-            ("DYLD_FORCE_FLAT_NAMESPACE".to_owned(), "1".to_owned()),
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
-        ];
-        strip_dyld_from_sandbox_env(&mut env);
-        assert!(
-            env.iter().all(|(k, _)| !k.starts_with("DYLD_")),
-            "sandbox-exec must not receive DYLD_ vars: {env:?}",
-        );
-        assert_eq!(env, vec![("PATH".to_owned(), "/usr/bin".to_owned())]);
-    }
 }
