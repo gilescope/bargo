@@ -8107,3 +8107,452 @@ fn a_link_finds_the_sdk_in_xcrun_s_cache() {
     assert!(!stderr.contains("create cache file"), "{stderr}");
     assert!(!stderr.contains("warning"), "{stderr}");
 }
+
+// ── scripts-rerun-when-needed ─────────────────────────────────────────────────
+//
+// A build script that printed `rerun-if-changed` lines must only rerun when
+// one of the named files (or a file it was witnessed to read) changes.  The
+// whole package is NOT the trigger when declarations are present.
+//
+// A package's listing must exclude directories that are themselves packages
+// (sub-directories with their own Cargo.toml), matching cargo's PathSource
+// rule.  Reads from those directories must be tracked separately.
+
+/// Helper: run the binary and return its stdout (trimmed).
+fn run_bin(p: &Project, name: &str) -> String {
+    let out = p.process(p.bin(name)).exec_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A build script that declares `rerun-if-changed=src/data.txt` must NOT
+/// rerun when a different file in the package (src/other.rs) is edited.
+///
+/// Currently fails: bargo keys the build-script run action by the whole
+/// package digest, so any file change reruns the script.
+#[cargo_test]
+fn declared_file_script_does_not_rerun_on_undeclared_change() {
+    require_buck!();
+    // Script writes its invocation time to OUT_DIR/stamp, which the binary
+    // embeds; a rerun produces a different stamp.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "declared"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("src/data.txt", "v1\n")
+        .file("src/other.rs", "// other\n")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-changed=src/data.txt");
+                    println!("cargo::rerun-if-changed=build.rs");
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros();
+                    println!("cargo::rustc-env=STAMP={now}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        .build();
+
+    // First build - script runs.
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "declared");
+    assert!(!stamp_1.is_empty(), "build script did not set STAMP");
+
+    // Edit declared file → script must rerun.
+    p.change_file("src/data.txt", "v2\n");
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "declared");
+    assert_ne!(
+        stamp_1, stamp_2,
+        "script should have rerun after editing declared file"
+    );
+
+    // Edit undeclared file → script must NOT rerun.
+    p.change_file("src/other.rs", "// other v2\n");
+    buck(&p, "build").run();
+    let stamp_3 = run_bin(&p, "declared");
+    assert_eq!(
+        stamp_2, stamp_3,
+        "script must not rerun when an undeclared file changes"
+    );
+}
+
+/// A build script that declares `rerun-if-changed` on a directory must rerun
+/// when a file inside that directory changes, but not when a file outside it
+/// (but still in the package) changes.
+#[cargo_test]
+fn declared_directory_reruns_on_contents_change_not_on_sibling() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "decldir"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("assets/a.txt", "a\n")
+        .file("sibling.txt", "unrelated\n")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-changed=assets");
+                    println!("cargo::rerun-if-changed=build.rs");
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros();
+                    println!("cargo::rustc-env=STAMP={now}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "decldir");
+
+    // Change a file inside the declared directory → rerun.
+    p.change_file("assets/a.txt", "a2\n");
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "decldir");
+    assert_ne!(
+        stamp_1, stamp_2,
+        "script should rerun when assets/a.txt changes"
+    );
+
+    // Change a file outside the declared directory → no rerun.
+    p.change_file("sibling.txt", "unrelated v2\n");
+    buck(&p, "build").run();
+    let stamp_3 = run_bin(&p, "decldir");
+    assert_eq!(
+        stamp_2, stamp_3,
+        "script must not rerun when sibling.txt changes"
+    );
+}
+
+/// A declared path that does not exist causes cargo to rerun the script on
+/// every build; bargo must do the same.
+#[cargo_test]
+fn declared_missing_path_reruns_every_build() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "missing"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    println!("cargo::rerun-if-changed=does-not-exist.txt");
+                    println!("cargo::rerun-if-changed=build.rs");
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros();
+                    println!("cargo::rustc-env=STAMP={now}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "missing");
+
+    // No changes: script must rerun because declared path is missing.
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "missing");
+    assert_ne!(
+        stamp_1, stamp_2,
+        "script must rerun every build when declared path is missing"
+    );
+}
+
+/// Editing files inside a nested package (a subdirectory with its own
+/// Cargo.toml) must not change the outer package's digest, so the outer
+/// package's build script does not rerun.
+///
+/// Currently fails: bargo includes nested-package files in the outer
+/// package's directory listing.
+#[cargo_test]
+fn nested_package_excluded_from_outer_digest() {
+    require_buck!();
+    // inner is nested inside outer's directory tree but is NOT a workspace
+    // member; it has its own Cargo.toml so cargo (PathSource) excludes it.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "outer"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    // No rerun-if-changed: uses whole package (minus nested).
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros();
+                    println!("cargo::rustc-env=STAMP={now}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        // inner is a nested package inside outer's directory tree.
+        .file(
+            "crates/inner/Cargo.toml",
+            r#"
+                [package]
+                name = "inner"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("crates/inner/src/lib.rs", "// v1\n")
+        .build();
+
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "outer");
+
+    // Edit inner's source → outer's build script must NOT rerun.
+    p.change_file("crates/inner/src/lib.rs", "// v2\n");
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "outer");
+    assert_eq!(
+        stamp_1, stamp_2,
+        "outer build script must not rerun when inner (nested package) changes"
+    );
+}
+
+/// When the outer package reads a file from a nested package via `include_str!`,
+/// that file must be tracked as an external read (compile_read), so an edit
+/// triggers the outer crate to recompile.
+///
+/// Currently fails once nested packages are excluded from outer's digest:
+/// the read is then dropped as "covered", but it won't be after the fix.
+#[cargo_test]
+fn outer_crate_reading_nested_file_rebuilds() {
+    require_buck!();
+    // inner is a nested package inside the workspace, but outer reads one of
+    // its files via include_str!.  After inner is excluded from outer's
+    // digest, the dep-info must track that read so outer still rebuilds.
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "outer"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            // Reads a file from the nested package directory.
+            r#"fn main() { print!("{}", include_str!("../crates/inner/src/data.txt")); }"#,
+        )
+        // inner is a nested package inside outer's directory.
+        .file(
+            "crates/inner/Cargo.toml",
+            r#"
+                [package]
+                name = "inner"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("crates/inner/src/lib.rs", "")
+        .file("crates/inner/src/data.txt", "hello\n")
+        .build();
+
+    buck(&p, "build").run();
+    let out_1 = run_bin(&p, "outer");
+    assert_eq!(out_1, "hello");
+
+    // Edit the nested package's data file → outer must recompile.
+    p.change_file("crates/inner/src/data.txt", "world\n");
+    buck(&p, "build").run();
+    let out_2 = run_bin(&p, "outer");
+    assert_eq!(
+        out_2, "world",
+        "outer must recompile when a file it include_str!'s from a nested package changes"
+    );
+}
+
+/// A file read by the build script without declaring `rerun-if-changed` must
+/// still trigger a rerun when it changes (witnessed read).
+///
+/// This requires witness support (seccomp on Linux, EndpointSecurity on
+/// macOS without SIP); the test skips where the witness is unavailable.
+#[cfg(unix)]
+#[cargo_test]
+fn witnessed_read_without_declaration_reruns_script() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "witness"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("config.txt", "v1\n")
+        .file(
+            "build.rs",
+            // Reads config.txt but does NOT declare rerun-if-changed.
+            r#"
+                fn main() {
+                    let cfg = std::fs::read_to_string("config.txt").unwrap_or_default();
+                    let cfg = cfg.trim().to_string();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_micros();
+                    println!("cargo::rustc-env=STAMP={cfg}:{now}");
+                }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        .build();
+
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "witness");
+    assert!(stamp_1.starts_with("v1:"), "config.txt not read: {stamp_1}");
+
+    // Edit config.txt → witness learns the read, script must rerun.
+    // (On first build bargo has no witness data, so it may or may not rerun:
+    //  we only assert the second edit is seen.)
+    buck(&p, "build").run();
+    let stamp_1b = run_bin(&p, "witness");
+
+    p.change_file("config.txt", "v2\n");
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "witness");
+    assert_ne!(
+        stamp_1b, stamp_2,
+        "script must rerun after config.txt (a witnessed read) changes"
+    );
+    assert!(
+        stamp_2.starts_with("v2:"),
+        "config.txt change not seen: {stamp_2}"
+    );
+}
+
+/// A script's declaration set may change between runs: only the new set
+/// counts; old entries must not linger in the key.
+#[cargo_test]
+fn changed_declarations_replace_old_ones() {
+    require_buck!();
+    let script_v1 = r#"
+        fn main() {
+            println!("cargo::rerun-if-changed=src/a.txt");
+            println!("cargo::rerun-if-changed=build.rs");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            println!("cargo::rustc-env=STAMP={now}");
+        }
+    "#;
+    // v2 no longer declares a.txt; declares b.txt instead.
+    let script_v2 = r#"
+        fn main() {
+            println!("cargo::rerun-if-changed=src/b.txt");
+            println!("cargo::rerun-if-changed=build.rs");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
+            println!("cargo::rustc-env=STAMP={now}");
+        }
+    "#;
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "decls"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("src/a.txt", "a\n")
+        .file("src/b.txt", "b\n")
+        .file("build.rs", script_v1)
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
+        .build();
+
+    // Build with v1 (declares a.txt).
+    buck(&p, "build").run();
+    let stamp_1 = run_bin(&p, "decls");
+
+    // Switch to v2 (declares b.txt, not a.txt).
+    p.change_file("build.rs", script_v2);
+    buck(&p, "build").run();
+    let stamp_2 = run_bin(&p, "decls"); // script ran because build.rs changed
+
+    // Edit src/a.txt (no longer declared) → must NOT rerun.
+    p.change_file("src/a.txt", "a2\n");
+    buck(&p, "build").run();
+    let stamp_3 = run_bin(&p, "decls");
+    assert_eq!(
+        stamp_2, stamp_3,
+        "script must not rerun when former-declared src/a.txt changes (old declaration must not linger)"
+    );
+
+    // Edit src/b.txt (now declared) → must rerun.
+    p.change_file("src/b.txt", "b2\n");
+    buck(&p, "build").run();
+    let stamp_4 = run_bin(&p, "decls");
+    assert_ne!(
+        stamp_3, stamp_4,
+        "script must rerun when currently-declared src/b.txt changes"
+    );
+
+    let _ = stamp_1; // silence unused warning
+}
