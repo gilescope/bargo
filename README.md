@@ -155,6 +155,9 @@ once have half as many jobs again as there are cores between them: each has an
 equal share, and what one has no use for goes to the others. A build always has
 one job, so none waits for another to end.
 
+In one checkout, as with `cargo`, builds of the same profile take turns, and a
+dev and a release build do not.
+
 `BARGO_MACHINE_JOBS=12` sets how many they have between them, and `off` leaves
 each its own `-j`. The tests that `bargo test` runs do not count. Builds with
 another `CARGO_HOME` do not see each other. Not on Windows yet.

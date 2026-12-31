@@ -11,7 +11,7 @@
 //! secret, is keyed by its value ([`is_public`]): a script's result is then
 //! shared with every machine that sets it alike. Any other is keyed by an
 //! HMAC of its value under a key kept in this cargo home, and given to the
-//! script from a file in bargo's project, owner-only on Unix ([`Sealer`]),
+//! script from a file beside bargo's projects, owner-only on Unix ([`Sealer`]),
 //! that no confined program may read (on macOS) and that goes when the build
 //! ends ([`Values`]). The script's action, and
 //! every unit built from what it made, runs here and is never uploaded
@@ -33,12 +33,12 @@ use crate::context::GlobalContext;
 use crate::util::errors::CargoResult;
 use crate::util::flock;
 
-/// Where a sealed value is kept, in bargo's project: read by the action's
+/// Where a sealed value is kept, beside every profile's project: read by the action's
 /// wrapper before the script starts, so outside every directory an action
 /// is given (not `.bargo`), and never part of a command.
 const DIR: &str = "sealed-env";
 
-/// Where `project` keeps its sealed values.
+/// Where `project`, the directory of all of them, keeps its sealed values.
 pub(super) fn dir(project: &Path) -> PathBuf {
     project.join(DIR)
 }

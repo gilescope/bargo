@@ -7462,7 +7462,7 @@ fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String,
     p.process(target_dir.join("debug/app"))
         .with_stdout_data("42 42\n")
         .run();
-    let made = target_dir.join("bargo/buck-out/v2/art");
+    let made = target_dir.join("bargo/debug/buck-out/v2/art");
     let mut linked = std::collections::BTreeMap::new();
     for entry in walkdir::WalkDir::new(&made) {
         let entry = entry.unwrap();
@@ -7630,7 +7630,9 @@ fn a_dev_and_a_release_build_run_side_by_side() {
         let output = build.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name}:\n{stderr}");
-        assert!(!stderr.contains("Blocking"), "{name}:\n{stderr}");
+        // Not of the package cache's lock, which any two builds may meet at.
+        let waited = stderr.contains("Blocking waiting for file lock on build directory");
+        assert!(!waited, "{name}:\n{stderr}");
     }
     for profile in ["debug", "release"] {
         assert!(p.root().join("target/bargo").join(profile).is_dir());
