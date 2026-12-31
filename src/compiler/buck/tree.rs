@@ -215,12 +215,11 @@ fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<S
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
-            let name_skipped = SKIPPED.iter().any(|name| e.file_name() == *name);
-            // Never skip the root itself for CACHEDIR.TAG: `dir` is the package,
-            // and even if it holds a CACHEDIR.TAG it must be listed.
-            let cachedir_tag = e.file_type().is_dir()
-                && e.path() != start.as_path()
-                && e.path().join("CACHEDIR.TAG").exists();
+            // The package itself is listed, whatever its name or tag.
+            let package = e.path() == dir;
+            let name_skipped = !package && SKIPPED.iter().any(|name| e.file_name() == *name);
+            let cachedir_tag =
+                !package && e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
             // A package at `/`, as a container's `WORKDIR` can leave it.
             let system = SYSTEM.iter().any(|dir| e.path() == Path::new(dir));
             // Skip directories named explicitly (e.g. the workspace's target/),
@@ -826,6 +825,16 @@ mod tests {
         .unwrap();
         let files = walk(dir, "", &[]).unwrap();
         assert!(files.contains_key("src.rs"), "root with tag must be listed");
+    }
+
+    /// Nor for its name, which a listing leaves out below its root.
+    #[test]
+    fn a_package_named_as_what_is_skipped_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(SKIPPED[0]);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "code").unwrap();
+        assert!(walk(&dir, "", &[]).unwrap().contains_key("lib.rs"));
     }
 
     /// A named pipe is no source, and reading one blocks until it is written.

@@ -350,26 +350,23 @@ pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     let ws_root = ws.root();
     let target = ws.target_dir().as_path_unlocked().to_owned();
     let build = ws.build_dir().as_path_unlocked().to_owned();
-    // Only exclude a directory by path when it is strictly inside the workspace
-    // root and no member whose own root is OUTSIDE the directory has source
-    // files inside it. Counting only outside-root members prevents a generated
-    // package (root inside target/) from blocking exclusion for everyone.
-    let any_source_in = |dir: &PathBuf| {
-        ws.members().any(|m| {
-            !m.root().starts_with(dir)
-                && m.targets()
-                    .iter()
-                    .any(|t| t.src_path().path().is_some_and(|p| p.starts_with(dir)))
-        })
+    // Not one that holds source of a member rooted outside it, or lies among
+    // that member's source: an edit there must be seen.
+    let holds_source = |dir: &Path| {
+        ws.members()
+            .filter(|m| !m.root().starts_with(dir))
+            .any(|m| {
+                let mut paths = m.targets().iter().filter_map(|t| t.src_path().path());
+                paths.any(|path| {
+                    let among = path.parent().filter(|parent| *parent != m.root());
+                    path.starts_with(dir) || among.is_some_and(|among| dir.starts_with(among))
+                })
+            })
     };
-    let mut excluded = Vec::new();
-    for dir in [&target, &build] {
-        if dir.starts_with(ws_root) && dir != ws_root && !any_source_in(dir) {
-            if !excluded.contains(dir) {
-                excluded.push(dir.clone());
-            }
-        }
-    }
+    // Whatever `target` holds, no source is in what is bargo's own there.
+    let mut excluded = vec![target.join(PROJECTS)];
+    excluded.extend([target, build].into_iter().filter(|dir| !holds_source(dir)));
+    excluded.retain(|dir| dir.starts_with(ws_root) && dir != ws_root);
     Some(tree::Trees::listing(ws.root(), excluded))
 }
 

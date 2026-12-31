@@ -7993,6 +7993,31 @@ fn edit_to_source_with_custom_build_dir_triggers_rebuild() {
         .run();
 }
 
+/// A build directory among a package's source hides no module there.
+#[cfg(not(windows))]
+#[cargo_test]
+fn edits_to_a_module_in_the_build_directory_are_built() {
+    require_buck!();
+    let n = nonce();
+    let module = |edit| format!("pub const SAID: &str = \"{edit} {n}\";");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(".cargo/config.toml", "[build]\nbuild-dir = \"src/made\"\n")
+        .file(
+            "src/main.rs",
+            "mod made { pub mod said; } fn main() { println!(\"{}\", made::said::SAID) }",
+        )
+        .file("src/made/said.rs", &module(1))
+        .build();
+    for edit in 1..=3 {
+        p.change_file("src/made/said.rs", &module(edit));
+        buck(&p, "build").run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{edit} {n}\n"))
+            .run();
+    }
+}
+
 /// A link at `target/bargo/<profile>.lock` from a checkout is refused before
 /// the build opens the file: no hang and no error about a file lock.
 #[cfg(unix)]
