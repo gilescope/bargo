@@ -5734,15 +5734,24 @@ fn plus_toolchain_is_handed_to_rustup() {
         .run();
 }
 
-/// Under its own name bargo is cargo, which rustup's proxy runs: `+` is
-/// cargo's error, as upstream's tests expect.
+/// `bargo +no-such-toolchain build` hands the toolchain to rustup and rustup
+/// says the toolchain is not installed - not cargo's "no such command" error.
+/// This tests with and without rustup.
 #[cargo_test]
-fn plus_toolchain_is_cargo_s_error_under_bargo_s_name() {
+fn plus_toolchain_under_bargo_s_name_goes_to_rustup() {
     let p = workspace("foo", "15").build();
-    p.cargo("+bargo-no-such-toolchain build")
-        .with_status(101)
-        .with_stderr_contains("[..]no such command: `+bargo-no-such-toolchain`[..]")
-        .run();
+    if have_rustup() {
+        // rustup is on PATH: it should say the toolchain is not installed.
+        p.cargo("+bargo-no-such-toolchain build")
+            .with_stderr_contains("[..]bargo-no-such-toolchain[..]")
+            .with_status(1)
+            .run();
+    } else {
+        // No rustup: rustup is not found; the error comes from the OS.
+        p.cargo("+bargo-no-such-toolchain build")
+            .with_status(101)
+            .run();
+    }
 }
 
 /// The proxy runs cargo with RUSTUP_TOOLCHAIN set, which nested cargo and

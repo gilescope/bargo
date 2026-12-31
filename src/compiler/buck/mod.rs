@@ -57,6 +57,7 @@ mod xcrun;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs as _;
@@ -89,6 +90,7 @@ use super::Unit;
 use super::build_runner::BuildRunner;
 use super::build_runner::UnitHash;
 use super::custom_build;
+use super::fingerprint;
 use super::trim_paths;
 use crate::compiler::Compilation;
 use crate::compiler::FileFlavor;
@@ -3437,7 +3439,60 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
+        // Dep-info beside the uplifted binary (target/<profile>/<name>.d),
+        // as cargo writes it, so external build systems can detect staleness.
+        // Only the hardlink location gets one: that is what cargo writes.
+        if let Some(hardlink) = &output.hardlink {
+            let dep_built = built.with_extension("d");
+            if dep_built.is_file() {
+                let ws_root = runner.bcx.ws.root();
+                uplift_dep_info(&dep_built, hardlink, ws_root)?;
+            }
+        }
     }
+    Ok(())
+}
+
+/// Writes `<binary>.d` beside the uplifted binary using the rustc dep-info
+/// written by the action. The rustc file uses relative deps (relative to the
+/// workspace root); we join them with `ws_root` to produce absolute paths,
+/// matching what cargo writes.
+fn uplift_dep_info(dep_built: &Path, hardlink: &Path, ws_root: &Path) -> CargoResult<()> {
+    let rustc_dep = match fingerprint::parse_rustc_dep_info(dep_built) {
+        Ok(d) => d,
+        Err(_) => return Ok(()), // non-fatal: skip if the file is malformed
+    };
+    let target = hardlink
+        .to_str()
+        .ok_or_else(|| anyhow::format_err!("dep-info binary path is not UTF-8"))?;
+    let mut content = format!("{}:", target);
+    for (file, _) in &rustc_dep.files {
+        let abs = if file.is_absolute() {
+            file.clone()
+        } else {
+            ws_root.join(file)
+        };
+        let rendered = abs
+            .to_str()
+            .ok_or_else(|| anyhow::format_err!("dep-info source path is not UTF-8"))?
+            .replace(' ', "\\ ");
+        write!(content, " {rendered}")?;
+    }
+    writeln!(content)?;
+    let dst = hardlink.with_extension("d");
+    if let Some(parent) = dst.parent() {
+        paths::create_dir_all(parent)?;
+    }
+    // Skip the write if the content is unchanged to preserve mtime,
+    // allowing build systems to detect staleness correctly.
+    if dst.is_file() {
+        if let Ok(existing) = paths::read_bytes(&dst) {
+            if existing == content.as_bytes() {
+                return Ok(());
+            }
+        }
+    }
+    paths::write_atomic(dst, content.as_bytes())?;
     Ok(())
 }
 
