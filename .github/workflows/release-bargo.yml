@@ -2,7 +2,8 @@
 # checksums on a draft GitHub release, which a person then publishes.
 #
 # To release, on the branch `rust-1.N.0`: write `.github/release-notes.md`, set
-# RUST_VERSION, then push the tag `v1.N.0`. `gh workflow run release-bargo.yml
+# RUST_VERSION, then push the tag `v1.N.0-rc.1`, a pre-release to try on real
+# projects, and `v1.N.0` once one holds up. `gh workflow run release-bargo.yml
 # --ref <branch>` does all but the release.
 
 name: Release bargo
@@ -61,7 +62,9 @@ jobs:
         set -euo pipefail
         version=$("target/release/bargo$EXE" --version)
         echo "$version"
-        [[ "$version" == "cargo ${GITHUB_REF_NAME#v} "* ]] || {
+        # A candidate `v1.N.0-rc.1` is cargo 1.N.0 as well.
+        tag=${GITHUB_REF_NAME#v}
+        [[ "$version" == "cargo ${tag%-rc.*} "* ]] || {
           echo "::error::the tag $GITHUB_REF_NAME is on sources of another version"
           exit 1
         }
@@ -186,8 +189,16 @@ jobs:
       with:
         subject-path: release/bargo-*
     # A draft: nobody sees it until a person publishes it.
+    # A re-run deletes a draft and starts over; a published release stops it.
     - run: |
-        gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+        if gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null \
+            | grep -q true; then
+          gh release delete "$GITHUB_REF_NAME" --yes
+        fi
+        # Never shown as the latest release.
+        candidate=()
+        [[ "$GITHUB_REF_NAME" != *-* ]] || candidate=(--prerelease)
+        gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${candidate[@]}" \
           --title "bargo $GITHUB_REF_NAME" --notes-file .github/release-notes.md release/*
       env:
         GH_TOKEN: ${{ github.token }}
