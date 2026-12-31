@@ -367,13 +367,41 @@ fn rustc_fingerprint(
             debug!("adding rustup info to rustc fingerprint");
             rustup_toolchain.hash(&mut hasher);
             rustup_home.hash(&mut hasher);
-            let real_rustc = Path::new(&rustup_home)
-                .join("toolchains")
-                .join(rustup_toolchain)
-                .join("bin")
-                .join("rustc")
-                .with_extension(env::consts::EXE_EXTENSION);
-            paths::mtime(&real_rustc)?.hash(&mut hasher);
+            let tc_dir = Path::new(&rustup_home).join("toolchains");
+            // If RUSTUP_TOOLCHAIN is a short name (e.g. "1.101.0" or "stable") without
+            // a target triple, the exact path won't exist.  Expand to the first
+            // alphabetically-sorted match under toolchains/ so the fingerprint stays
+            // stable across bargo invocations on the same toolchain.
+            let rustc_bin = {
+                let exact = tc_dir.join(&rustup_toolchain).join("bin").join("rustc");
+                let exact = exact.with_extension(env::consts::EXE_EXTENSION);
+                if exact.exists() {
+                    exact
+                } else {
+                    let prefix = format!("{}-", rustup_toolchain);
+                    let mut matches: Vec<_> = std::fs::read_dir(&tc_dir)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_str()
+                                .map_or(false, |n| n.starts_with(&prefix))
+                        })
+                        .map(|e| {
+                            e.path()
+                                .join("bin")
+                                .join("rustc")
+                                .with_extension(env::consts::EXE_EXTENSION)
+                        })
+                        .collect();
+                    matches.sort();
+                    // Fall back to the exact (non-existent) path so mtime propagates
+                    // the original error rather than silently skipping the hash.
+                    matches.into_iter().next().unwrap_or(exact)
+                }
+            };
+            paths::mtime(&rustc_bin)?.hash(&mut hasher);
         }
         (true, _, _) => anyhow::bail!("probably rustup rustc, but without rustup's env vars"),
         _ => (),
