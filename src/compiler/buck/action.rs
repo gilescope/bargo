@@ -426,7 +426,7 @@ fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
 fn as_proxy(args: &[OsString], as_cargo: bool, under_rustup: bool) -> Option<String> {
     let first = args.first().and_then(|a| a.to_str());
     if let Some(toolchain) = first.and_then(|a| a.strip_prefix('+')) {
-        return as_cargo.then(|| toolchain.to_owned());
+        return Some(toolchain.to_owned());
     }
     if under_rustup || !(as_cargo || rustc_is_a_proxy()) {
         return None;
