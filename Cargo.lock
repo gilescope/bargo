@@ -404,6 +404,7 @@ dependencies = [
  "memchr",
  "memfd",
  "mimalloc",
+ "nix",
  "opener",
  "openssl",
  "openssl-src",

@@ -239,20 +239,29 @@ mod tests {
     /// with Prepare+Local stages but no CacheQuery.  Names must appear in ran
     /// with empty digests.
     const FIXTURE_NO_CACHE: &str = concat!(
-        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#, "\n",
-        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
-        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Prepare": {}}}}}}}}"#, "\n",
-        r#"{"Event": {"span_id": 102, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#, "\n",
-        r#"{"Event": {"span_id": 200, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "bar-bar-bbbb"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
-        r#"{"Event": {"span_id": 201, "parent_id": 200, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#, "\n",
+        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#,
+        "\n",
+        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#,
+        "\n",
+        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Prepare": {}}}}}}}}"#,
+        "\n",
+        r#"{"Event": {"span_id": 102, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#,
+        "\n",
+        r#"{"Event": {"span_id": 200, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "bar-bar-bbbb"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#,
+        "\n",
+        r#"{"Event": {"span_id": 201, "parent_id": 200, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#,
+        "\n",
     );
 
     /// Log from a build where every action was served from the REAPI cache
     /// (CacheQuery hit, no Local stage).
     const FIXTURE_ALL_HITS: &str = concat!(
-        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#, "\n",
-        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
-        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"CacheQuery": {"action_digest": "abcdef:100", "cache_type": 0}}}}}}}}"#, "\n",
+        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#,
+        "\n",
+        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#,
+        "\n",
+        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"CacheQuery": {"action_digest": "abcdef:100", "cache_type": 0}}}}}}}}"#,
+        "\n",
     );
 
     /// Log where buck2 emits Event lines but no ActionExecution spans: an

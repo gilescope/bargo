@@ -112,7 +112,14 @@ pub(super) fn share(
 mod tests {
     use super::*;
 
-    fn setup_art_cache_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Vec<u8>, String) {
+    fn setup_art_cache_project() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Vec<u8>,
+        String,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let art = tmp.path().join("art");
         let cache = tmp.path().join("cache");
