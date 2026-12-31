@@ -2835,7 +2835,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
     write_learned(
         &p,
         &format!(
-            "version = 4\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            "version = 3\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             outside.canonicalize().unwrap()
         ),
     );
@@ -3462,8 +3462,8 @@ fn learned_file_of_another_version_is_learned_again() {
         .with_stderr_contains("[..]Learned 1 path read by `nosy`")
         .run();
     let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
-    assert!(learned.contains("version = 4"), "{learned}");
-    write_learned(&p, &learned.replace("version = 4", "version = 2"));
+    assert!(learned.contains("version = 3"), "{learned}");
+    write_learned(&p, &learned.replace("version = 3", "version = 2"));
     // Nor from the record, which the first build shared to.
     let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
     buck(&p, "build")
