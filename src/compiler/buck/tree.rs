@@ -48,17 +48,25 @@ pub(crate) struct Trees {
     digests: BTreeMap<PathBuf, String>,
     /// A listing still being made, on a thread of its own.
     listing: Option<(PathBuf, JoinHandle<CargoResult<BTreeMap<String, Entry>>>)>,
+    /// Directories excluded from every listing, skipped by absolute path
+    /// regardless of whether they hold a CACHEDIR.TAG. Typically the
+    /// workspace's target directory, which may hold lock files opened
+    /// exclusively by the main thread (a Windows mandatory-lock error).
+    excluded: Vec<PathBuf>,
 }
 
 impl Trees {
     /// Starts listing `dir` now, on a thread of its own, as `git status`
     /// walks every directory of a checkout: while cargo resolves, not after.
-    pub(crate) fn listing(dir: &Path) -> Trees {
+    /// `excluded` names directories to skip by absolute path in addition to
+    /// those identified by CACHEDIR.TAG (e.g. the workspace target directory).
+    pub(crate) fn listing(dir: &Path, excluded: Vec<PathBuf>) -> Trees {
         let at = dir.to_owned();
-        let listing = std::thread::spawn(move || list(&at));
-        let listing = Some((dir.to_owned(), listing));
+        let excl = excluded.clone();
+        let listing = std::thread::spawn(move || list(&at, &excl));
         Trees {
-            listing,
+            listing: Some((dir.to_owned(), listing)),
+            excluded,
             ..Trees::default()
         }
     }
@@ -78,7 +86,8 @@ impl Trees {
         let rel = rel.to_string_lossy().replace('\\', "/");
         files.remove(&rel);
         self.digests.clear();
-        if std::fs::symlink_metadata(path).is_ok() && !skipped(top, &rel) {
+        let path_excluded = self.excluded.iter().any(|ex| path.starts_with(ex));
+        if std::fs::symlink_metadata(path).is_ok() && !skipped(top, &rel) && !path_excluded {
             files.extend(read(path)?.map(|read| (rel, read)));
         }
         Ok(())
@@ -105,7 +114,8 @@ impl Trees {
         let top = match top {
             Some(top) => top,
             None => {
-                self.listed.insert(dir.to_owned(), list(dir)?);
+                self.listed
+                    .insert(dir.to_owned(), list(dir, &self.excluded)?);
                 dir.to_owned()
             }
         };
@@ -129,10 +139,10 @@ impl Trees {
 }
 
 /// Every file under `dir`, by git where it can.
-fn list(dir: &Path) -> CargoResult<BTreeMap<String, Entry>> {
-    match from_git(dir)? {
+fn list(dir: &Path, excluded: &[PathBuf]) -> CargoResult<BTreeMap<String, Entry>> {
+    match from_git(dir, excluded)? {
         Some(files) => Ok(files),
-        None => walk(dir, ""),
+        None => walk(dir, "", excluded),
     }
 }
 
@@ -152,7 +162,9 @@ fn skipped(dir: &Path, path: &str) -> bool {
 }
 
 /// Every file under `dir.join(under)`, read: keys are relative to `dir`.
-fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
+/// `excluded` lists directories to skip by absolute path, in addition to
+/// those identified by CACHEDIR.TAG.
+fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<String, Entry>> {
     let start = dir.join(under);
     let mut files = BTreeMap::new();
     let entries = walkdir::WalkDir::new(&start)
@@ -160,10 +172,15 @@ fn walk(dir: &Path, under: &str) -> CargoResult<BTreeMap<String, Entry>> {
         .into_iter()
         .filter_entry(|e| {
             let name_skipped = SKIPPED.iter().any(|name| e.file_name() == *name);
-            let target = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
+            let cachedir_tag = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
             // A package at `/`, as a container's `WORKDIR` can leave it.
             let system = SYSTEM.iter().any(|dir| e.path() == Path::new(dir));
-            !name_skipped && !target && !system
+            // Skip directories named explicitly (e.g. the workspace's target/)
+            // regardless of whether they hold CACHEDIR.TAG. Guard: only exclude
+            // an exact path match so a dir at or above `start` is never skipped.
+            let path_excluded =
+                e.file_type().is_dir() && excluded.iter().any(|ex| e.path() == ex.as_path());
+            !name_skipped && !cachedir_tag && !system && !path_excluded
         });
     for entry in entries {
         // Gone since it was named, as a directory made under one name and
@@ -259,7 +276,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// The files under `dir` with git's ids where git vouches for them, or
 /// `None` where git cannot help: not a repository, or not SHA-1 ids.
-fn from_git(dir: &Path) -> CargoResult<Option<BTreeMap<String, Entry>>> {
+fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<String, Entry>>> {
     let Some(about) = git(dir, &["rev-parse", "--show-prefix", "--show-object-format"]) else {
         return Ok(None);
     };
@@ -295,20 +312,26 @@ fn from_git(dir: &Path) -> CargoResult<Option<BTreeMap<String, Entry>>> {
             // Untracked or ignored as a whole; empty for the package itself.
             Some(under) => {
                 if under.is_empty() || !skipped(dir, under) {
-                    files.extend(walk(dir, under)?);
+                    files.extend(walk(dir, under, excluded)?);
                 }
             }
             None => {
                 files.remove(&changed);
                 let path = dir.join(&changed);
-                if std::fs::symlink_metadata(&path).is_ok() && !skipped(dir, &changed) {
+                let path_excluded = excluded.iter().any(|ex| path.starts_with(ex));
+                if std::fs::symlink_metadata(&path).is_ok()
+                    && !skipped(dir, &changed)
+                    && !path_excluded
+                {
                     files.extend(read(&path)?.map(|read| (changed, read)));
                 }
             }
         }
     }
     // Tracked files under what a build leaves behind are not source either.
-    files.retain(|path, _| !skipped(dir, path));
+    files.retain(|path, _| {
+        !skipped(dir, path) && !excluded.iter().any(|ex| dir.join(path).starts_with(ex))
+    });
     Ok(Some(files))
 }
 
@@ -451,7 +474,7 @@ mod tests {
         std::fs::create_dir_all(top.join("sub/src")).unwrap();
         std::fs::write(top.join("a.rs"), "a").unwrap();
         std::fs::write(top.join("sub/src/lib.rs"), "lib").unwrap();
-        let mut early = Trees::listing(top);
+        let mut early = Trees::listing(top, vec![]);
         let mut late = Trees::default();
         assert_eq!(early.identity(top).unwrap(), late.identity(top).unwrap());
         let sub = top.join("sub");
@@ -465,7 +488,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path();
         std::fs::write(top.join("a.rs"), "a").unwrap();
-        let mut early = Trees::listing(top);
+        let mut early = Trees::listing(top, vec![]);
         let lock = top.join("Cargo.lock");
         std::fs::write(&lock, "written while listing").unwrap();
         early.reread(&lock).unwrap();
@@ -486,7 +509,7 @@ mod tests {
     #[test]
     fn a_directory_gone_before_its_walk_holds_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(walk(tmp.path(), "gone").unwrap().is_empty());
+        assert!(walk(tmp.path(), "gone", &[]).unwrap().is_empty());
     }
 
     /// The walker skips the workspace's target/ by its absolute path, even
@@ -561,7 +584,9 @@ mod tests {
             "baseline: target/ walked when not excluded: {no_excl:?}"
         );
         // With the target dir excluded by path, it is skipped.
-        let excl = from_git(&dir, &[dir.join("target")]).unwrap().expect("git repo");
+        let excl = from_git(&dir, &[dir.join("target")])
+            .unwrap()
+            .expect("git repo");
         assert!(
             !excl.keys().any(|p| p.starts_with("target")),
             "target/ must be skipped by path: {excl:?}"
@@ -575,7 +600,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_package_at_the_root_is_not_the_system() {
-        assert!(walk(Path::new("/"), "dev").unwrap().is_empty());
+        assert!(walk(Path::new("/"), "dev", &[]).unwrap().is_empty());
     }
 
     /// Only the system's own: a package's `dev` is source like any other.
@@ -584,7 +609,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("dev")).unwrap();
         std::fs::write(tmp.path().join("dev/a.rs"), "a").unwrap();
-        let files = walk(tmp.path(), "").unwrap();
+        let files = walk(tmp.path(), "", &[]).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["dev/a.rs"]);
     }
 
@@ -596,7 +621,7 @@ mod tests {
         std::fs::write(tmp.path().join("a.rs"), "a").unwrap();
         let made = Command::new("mkfifo").arg(tmp.path().join("pipe")).status();
         assert!(made.unwrap().success());
-        let files = walk(tmp.path(), "").unwrap();
+        let files = walk(tmp.path(), "", &[]).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["a.rs"]);
     }
 
@@ -640,8 +665,8 @@ mod tests {
         );
         write("target/debug/out", "build output\n");
 
-        let from_git = from_git(&dir).unwrap().expect("a git repository");
-        let read = walk(&dir, "").unwrap();
+        let from_git = from_git(&dir, &[]).unwrap().expect("a git repository");
+        let read = walk(&dir, "", &[]).unwrap();
         assert_eq!(from_git, read);
         assert!(read.contains_key("x.log") && read.contains_key("ign/inside.rs"));
         assert!(!read.keys().any(|p| p.starts_with("target")));

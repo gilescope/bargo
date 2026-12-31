@@ -347,7 +347,16 @@ pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     if action::runner().is_none() || off {
         return None;
     }
-    Some(tree::Trees::listing(ws.root()))
+    let target = ws.target_dir().as_path_unlocked().to_owned();
+    let ws_root = ws.root();
+    // Only exclude target/ by path when it is strictly inside the workspace.
+    // A target at the workspace root or above would exclude everything.
+    let excluded = if target.starts_with(ws_root) && target != ws_root {
+        vec![target]
+    } else {
+        vec![]
+    };
+    Some(tree::Trees::listing(ws.root(), excluded))
 }
 
 /// Whether this invocation builds with buck2.
