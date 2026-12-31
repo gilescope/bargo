@@ -427,9 +427,15 @@ jobs:
     - uses: ./ # bargo: installed as cargo
       with: { as-cargo: "true", artifact: "bargo-${{ runner.os }}-${{ runner.arch }}" }
     - run: cargo build
-    - run: cargo test -p cargo --test build-std
+    # bargo: on buck2, which after a `check` builds `proc_macro` again: `basic`
+    # expects not, and runs on cargo's job queue.
+    - run: cargo test -p cargo --test build-std -- --skip basic
       env:
         CARGO_RUN_BUILD_STD_TESTS: 1
+    - run: cargo test -p cargo --test build-std -- basic
+      env:
+        CARGO_RUN_BUILD_STD_TESTS: 1
+        BARGO_TEST_BACKEND: cargo
   docs:
     runs-on: ubuntu-latest
     needs: bargo # bargo
