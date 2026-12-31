@@ -7139,15 +7139,22 @@ fn linker_on_path_is_used_and_keyed() {
     let p = project()
         .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
         .file("src/main.rs", &format!("fn main() {{ /* {} */ }}", nonce()))
+        .file("src/lib.rs", &format!("// {}", nonce()))
         .build();
-    buck(&p, "build").env("PATH", path_with(&[&linker])).run();
+    // A library's unit tests are a program too.
+    let builds = ["build", "test --lib --no-run"];
+    for build in builds {
+        buck(&p, build).env("PATH", path_with(&[&linker])).run();
+    }
 
     tool_dir("linker", &[("cc", "echo refused >&2; exit 7")]);
-    buck(&p, "build")
-        .env("PATH", path_with(&[&linker]))
-        .with_status(101)
-        .with_stderr_contains("[..]refused[..]")
-        .run();
+    for build in builds {
+        buck(&p, build)
+            .env("PATH", path_with(&[&linker]))
+            .with_status(101)
+            .with_stderr_contains("[..]refused[..]")
+            .run();
+    }
 }
 
 /// A linker named in `RUSTFLAGS`, as rustc takes it in one argument, and a

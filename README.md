@@ -43,7 +43,8 @@ included. For another, `rustup run nightly bargo build`.
 | Windows  | `x86_64`, `aarch64`         | yes                          |
 | macOS    | `aarch64`                   | only that it builds and runs |
 
-On NixOS it does not work yet.
+On NixOS it is tried by hand, not by CI, and needs `programs.nix-ld.enable`, as
+other programs built elsewhere do.
 
 [Releases]: https://github.com/gilescope/bargo/releases
 [buck2's releases]: https://github.com/facebook/buck2/releases/tag/2026-12-01

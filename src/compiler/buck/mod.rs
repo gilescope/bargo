@@ -2188,7 +2188,7 @@ fn export(
             let links = !script
                 && !doc
                 && !unit.mode.is_check()
-                && unit.target.kind().requires_upstream_objects();
+                && (unit.target.kind().requires_upstream_objects() || unit.mode.is_rustc_test());
             let linker = linker.iter().filter(|_| links);
             let deps = runner.unit_deps(unit);
             let extra = links || deps.iter().any(|dep| dep.unit.target.proc_macro());
