@@ -7847,3 +7847,65 @@ fn a_link_finds_the_sdk_in_xcrun_s_cache() {
     assert!(!stderr.contains("create cache file"), "{stderr}");
     assert!(!stderr.contains("warning"), "{stderr}");
 }
+
+/// A build script that spawns an ad-hoc-signed arm64e binary (a copy of
+/// `/usr/bin/env` with its SIP restriction lifted by the ad-hoc signature)
+/// must succeed: the witness must load into it.
+///
+/// With an arm64-only witness, `DYLD_INSERT_LIBRARIES` causes dyld to kill
+/// the child with "have 'arm64', need 'arm64e'".  The fix is a fat
+/// (arm64 + arm64e) witness so the arm64e slice loads into the child.
+///
+/// Reproducible with SIP on: ad-hoc signing bypasses the SIP restriction
+/// that would otherwise strip `DYLD_*` from Apple-signed binaries.
+/// aarch64 only: Apple programs are arm64e only on that architecture.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_build_script_child_arm64e_binary_runs_the_witness() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipping: arm64e Apple programs only exist on aarch64 macOS");
+        return;
+    }
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("arm64e-child", "0.1.0"))
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                    let copy = out.join("env_copy");
+                    std::fs::copy("/usr/bin/env", &copy).expect("copy /usr/bin/env");
+                    // Ad-hoc sign: lifts SIP's DYLD_ protection so DYLD_INSERT_LIBRARIES
+                    // is passed through (even on SIP-on machines), reproducing the runner.
+                    let signed = std::process::Command::new("codesign")
+                        .args(["-f", "-s", "-"])
+                        .arg(&copy)
+                        .output()
+                        .expect("codesign must run");
+                    assert!(signed.status.success(), "codesign stderr: {}",
+                        std::str::from_utf8(&signed.stderr).unwrap_or("?"));
+                    // Run the ad-hoc-signed arm64e binary: with an arm64-only witness
+                    // dyld crashes it ("have 'arm64', need 'arm64e'").
+                    let ran = std::process::Command::new(&copy)
+                        .arg("true")
+                        .output()
+                        .expect("env_copy must start");
+                    if !ran.status.success() {
+                        panic!(
+                            "arm64e child failed with {:?}\nstderr: {}",
+                            ran.status,
+                            std::str::from_utf8(&ran.stderr).unwrap_or("?"),
+                        );
+                    }
+                }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    buck(&p, "build").run();
+}
