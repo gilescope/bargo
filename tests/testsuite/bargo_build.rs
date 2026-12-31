@@ -2836,7 +2836,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
         &p,
         &format!(
             "version = 5\nhome = {:?}\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
-            std::env::var("HOME").unwrap_or_default(),
+            paths::home().to_str().unwrap(),
             outside.canonicalize().unwrap()
         ),
     );

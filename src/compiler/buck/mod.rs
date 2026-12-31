@@ -2251,6 +2251,19 @@ fn export(
         if script && !sealed {
             env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
         }
+        // Proc macros run inside rustc at compile time; no witness covers them.
+        // Without HOME in the action key, two users with the same source but
+        // different HOMEs share a compile-action result even when their
+        // proc-macro reads HOME-dependent files.
+        if !script
+            && !doc
+            && runner
+                .unit_deps(unit)
+                .iter()
+                .any(|dep| dep.unit.target.proc_macro())
+        {
+            env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
+        }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             let (mark, path) = match seal::checked(&path) {
                 Some(bare) => (seal::CHECKED.to_string(), bare.to_owned()),
