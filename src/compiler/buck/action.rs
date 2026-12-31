@@ -97,8 +97,9 @@ pub(super) struct Msvc {
     pub targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
-/// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
-/// System Integrity Protection.
+/// `DYLD_*` variables given: they are stripped from `sandbox-exec`'s own
+/// environment (see [`strip_dyld_from_sandbox_env`]) because that is an arm64e
+/// binary that would load the arm64 witness into itself with SIP off.
 const EXEC: &str = "__bargo-exec";
 
 /// Where [`ROOT`] and [`PROJECT`] are in this checkout.
@@ -1076,6 +1077,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
             cmd.arg(exe).arg(EXEC).args(dyld).arg("--");
         }
         cmd.arg(&program);
+        // `sandbox-exec` is arm64e: with SIP off it would try to inject the
+        // arm64 witness into itself.  The vars reach the program via __bargo-exec.
+        #[cfg(target_os = "macos")]
+        strip_dyld_from_sandbox_env(&mut env);
     }
     #[cfg(unix)]
     let handoff = handoff.map(|unit| {
@@ -2236,8 +2241,8 @@ pub(super) fn settle_out_dirs(roots: &Roots) -> CargoResult<()> {
 /// reach the wrapped program via [`EXEC`] arguments, so they are not needed
 /// in the process environment here.
 #[cfg(target_os = "macos")]
-fn strip_dyld_from_sandbox_env(_env: &mut Vec<(String, String)>) {
-    // TODO: not yet implemented - this no-op is the bug
+fn strip_dyld_from_sandbox_env(env: &mut Vec<(String, String)>) {
+    env.retain(|(key, _)| !key.starts_with("DYLD_"));
 }
 
 #[cfg(test)]
