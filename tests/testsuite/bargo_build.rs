@@ -8214,3 +8214,57 @@ fn a_build_script_child_arm64e_binary_is_observed_by_the_witness() {
         .with_stdout_data("fourth\n")
         .run();
 }
+
+/// A binary artifact dependency must compile when using the buck backend.
+/// Before the fix, bargo used `out_dir(unit)` for artifact units in the
+/// Rewriter's out_dirs list. The rustc command's `--out-dir` was set to
+/// `artifact/bin/` (from `output_dir(unit)`), which the Rewriter did not
+/// replace. Inside the confined action, rustc tried to write its dep-info to
+/// `artifact/bin/<name>.d`, but that directory did not exist in the sandbox
+/// (macOS: "No such file or directory"; Linux with Landlock: "Permission
+/// denied"). Fix: map `output_dir(unit)` for artifact units so the Rewriter
+/// redirects `--out-dir artifact/bin/` to the action's output directory.
+#[cargo_test]
+fn artifact_bin_dep_compiles() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "bar", artifact = "bin" }
+            "#,
+        )
+        .file(
+            "src/main.rs",
+            // CARGO_BIN_FILE_<DEP> is the simplified form set when dep name == binary name.
+            // The all-uppercase CARGO_BIN_FILE_BAR_BAR is never set; only
+            // CARGO_BIN_FILE_BAR_<target> (lowercase target) or CARGO_BIN_FILE_BAR.
+            r#"fn main() { let _ = env!("CARGO_BIN_FILE_BAR"); }"#,
+        )
+        .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
+        .file("bar/src/main.rs", r#"fn main() {}"#)
+        .build();
+
+    buck(&p, "build -Z bindeps")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+
+    // The artifact binary must be present where cargo places it.
+    let artifact_dir = p
+        .root()
+        .join("target/debug/build/bar")
+        .read_dir()
+        .expect("build dir for bar must exist")
+        .filter_map(|e| e.ok())
+        .find(|e| e.path().join("artifact/bin/bar").is_file())
+        .map(|e| e.path().join("artifact/bin/bar"))
+        .expect("bar binary must be at artifact/bin/bar");
+    assert!(artifact_dir.is_file());
+}
