@@ -655,6 +655,84 @@ fn dep_info_d_file_is_uplifted_beside_the_binary() {
     );
 }
 
+/// cargo's `output_depinfo` walks path deps and build script `rerun-if-changed`
+/// entries. Without it, `make` can miss an edit in a library or a generated
+/// header. bargo must include them too: lib sources and rerun-if-changed paths.
+#[cargo_test]
+fn dep_info_includes_path_dep_sources_and_build_script_rerun_if_changed() {
+    require_buck!();
+    let p = project()
+        .at("dep-info-full")
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["app", "mylib"]
+            "#,
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                mylib = { path = "../mylib" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mylib::greeting()); }"#,
+        )
+        .file(
+            "mylib/Cargo.toml",
+            r#"
+                [package]
+                name = "mylib"
+                version = "0.1.0"
+                edition = "2024"
+                build = "build.rs"
+            "#,
+        )
+        .file(
+            "mylib/src/lib.rs",
+            r#"pub fn greeting() -> &'static str { "hello" }"#,
+        )
+        .file(
+            "mylib/build.rs",
+            r#"fn main() { println!("cargo:rerun-if-changed=src/greeting.h"); }"#,
+        )
+        .file("mylib/src/greeting.h", "// placeholder header")
+        .build();
+
+    buck(&p, "build").run();
+
+    let d = p.root().join("target/debug/app.d");
+    assert!(d.exists(), "missing dep-info file: {}", d.display());
+
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+
+    let main_rs = p.root().join("app/src/main.rs").display().to_string();
+    assert!(
+        content.contains(&main_rs),
+        ".d must contain app/src/main.rs\n  content: {content}",
+    );
+    // path dep library sources
+    let lib_rs = p.root().join("mylib/src/lib.rs").display().to_string();
+    assert!(
+        content.contains(&lib_rs),
+        ".d must contain mylib/src/lib.rs (path dep sources)\n  content: {content}",
+    );
+    // build script rerun-if-changed
+    let header = p.root().join("mylib/src/greeting.h").display().to_string();
+    assert!(
+        content.contains(&header),
+        ".d must contain mylib/src/greeting.h (rerun-if-changed)\n  content: {content}",
+    );
+}
+
 /// The object files rustc leaves beside a library on macOS hold nothing
 /// its rlib does not: binaries name the rlib's members, and an executable
 /// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
