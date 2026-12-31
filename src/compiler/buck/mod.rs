@@ -52,6 +52,8 @@ mod tree;
 mod unconfined;
 mod upstream;
 mod verify;
+#[cfg(target_os = "macos")]
+mod xcrun;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -123,6 +125,10 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
+/// In the target directory: held by the one build that may use the buck2
+/// project. Not in the project, where buck2 reads every file: Windows lets no
+/// other program read one that is locked.
+const PROJECT_LOCK: &str = ".bargo-lock";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
 /// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
@@ -152,7 +158,8 @@ const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// environment only. Always `inherit` on Windows.
 const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
 /// Tools, separated by commas, given to every unit that links, besides its
-/// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
+/// linker, or that uses a proc macro: what a linker finds on PATH unseen, as
+/// `-fuse-ld=mold`'s, or a proc macro runs.
 const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
 
 /// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
@@ -237,7 +244,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    of it another had cached.
 /// 14. On macOS a proc macro's install name is its crate's. Before, the path
 ///    it was linked at, so one made again in another checkout was another file.
-const EPOCH: u32 = 14;
+/// 15. The variables a crate read and was not given are saved with its
+///    diagnostics. Before, `option_env!` of one that was set gave `None`.
+const EPOCH: u32 = 15;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -404,6 +413,13 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
+    // cargo's own lock is a profile's: a dev and a release build run at once.
+    // They have one buck2 project between them, so here they take turns.
+    let _project = runner.bcx.ws.target_dir().open_rw_exclusive_create(
+        PROJECT_LOCK,
+        gctx,
+        "build directory",
+    )?;
     let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
@@ -777,6 +793,28 @@ fn build(
                 again = true;
             }
             scripts.push((name, unit, project.join(out), parsed));
+        }
+        // A crate that read a variable without being given it: see `EPOCH` 15.
+        for name in all.iter().copied() {
+            let unit = units[name];
+            if unit.mode.is_run_custom_build() || unit.mode.is_doc() {
+                continue;
+            }
+            let read = match (failures.get(name), outputs.get(name)) {
+                (Some(failure), _) => report::env_read(&failure.stderr),
+                (
+                    None,
+                    Some(Outputs {
+                        stderr: Some(saved),
+                        ..
+                    }),
+                ) => report::env_read(&paths::read_bytes(&project.join(saved))?),
+                _ => continue,
+            };
+            let learned = lock.learn_compile_env(unit.pkg.package_id(), read);
+            again |= learned
+                .iter()
+                .any(|var| gctx.get_env(var).is_ok() && !FORWARDED_ENV.contains(&var.as_str()));
         }
         // A failed script given a variable it lacked is run again; a failure
         // that is not about the environment fails again, as it would have.
@@ -1547,6 +1585,34 @@ fn doctest_libraries<'a>(runner: &'a BuildRunner<'_, '_>) -> Vec<&'a Unit> {
     found
 }
 
+/// Whether a unit is compiled for the CPU of the machine it is compiled on,
+/// by rustc or by the C compiler its script runs.
+fn asks_native(unit: &str) -> bool {
+    [
+        "target-cpu=native",
+        "-mcpu=native",
+        "-march=native",
+        "-mtune=native",
+    ]
+    .iter()
+    .any(|flag| unit.contains(flag))
+}
+
+/// What `native` is here: the CPU's name and what it can do, which a virtual
+/// machine may have less of than others of that name.
+fn native_cpu(runner: &BuildRunner<'_, '_>) -> CargoResult<String> {
+    let mut rustc = runner.bcx.rustc().process_no_wrapper();
+    rustc.args(&["--print=target-cpus", "--print=cfg", "-Ctarget-cpu=native"]);
+    let printed = String::from_utf8_lossy(&rustc.exec_with_output()?.stdout).into_owned();
+    let mut hash = Sha256::new();
+    for line in printed.lines().map(str::trim) {
+        if line.starts_with("native ") || line.starts_with("target_feature") {
+            hash.update(line.as_bytes()).update(b"\n");
+        }
+    }
+    Ok(hash.finish_hex())
+}
+
 /// The variables `id`'s build script is given, and keyed by: every one set
 /// that says how native code is built (`given_unnamed`), whether or not it
 /// names it, and any other it names. A script may read one before it names
@@ -1827,11 +1893,12 @@ fn export(
     // from a private file.
     let sealed = |k: &str| !secret_env::is_public(k) && !FORWARDED_ENV.contains(&k);
     let seals = |unit: &Unit| {
-        if !unit.mode.is_run_custom_build() {
-            return false;
+        let id = unit.pkg.package_id();
+        let seal = |k: &str| gctx.get_env(k).is_ok() && sealed(k);
+        match unit.mode.is_run_custom_build() {
+            true => lock.env(id).any(seal),
+            false => lock.compile_env(id).any(seal),
         }
-        let mut names = lock.env(unit.pkg.package_id());
-        names.any(|k| gctx.get_env(k).is_ok() && sealed(k))
     };
     let mut private = match units.values().any(|unit| seals(unit)) {
         true => private_units(runner, units.values().copied(), seals),
@@ -1955,7 +2022,8 @@ fn export(
         let names = if script {
             script_env(&given_unnamed, lock, unit.pkg.package_id())
         } else {
-            BTreeSet::new()
+            let read = lock.compile_env(unit.pkg.package_id());
+            read.map(str::to_owned).collect()
         };
         for key in &names {
             let key = key.as_str();
@@ -2023,10 +2091,13 @@ fn export(
             };
             env.insert(key.clone(), value);
         }
+        // What cargo sets itself, as `[env]`'s `force` has it do, wins.
+        sealed_env.retain(|key, _| !env.contains_key(key));
         // An action inherits nothing, and its key must not depend on which way
         // an `[env]` value came: a program calling `cargo run` passes it on.
         for key in &env_table {
             if !env.contains_key(key)
+                && !sealed_env.contains_key(key)
                 && let Ok(value) = gctx.get_env(key)
             {
                 env.insert(key.clone(), paths.rewrite(value));
@@ -2118,10 +2189,13 @@ fn export(
                 && !doc
                 && !unit.mode.is_check()
                 && unit.target.kind().requires_upstream_objects();
-            let linking = links.then(|| linker.iter().chain(&extra_tools)).into_iter();
+            let linker = linker.iter().filter(|_| links);
+            let deps = runner.unit_deps(unit);
+            let extra = links || deps.iter().any(|dep| dep.unit.target.proc_macro());
+            let extra = extra_tools.iter().filter(|_| extra);
             // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
             let rustc = std::iter::once("rustc");
-            for name in linking.flatten().map(String::as_str).chain(rustc) {
+            for name in linker.chain(extra).map(String::as_str).chain(rustc) {
                 let at = tool_identity(gctx, &mut tools_found, name)?;
                 reads.push(format!("{}/{name}={at}", action::TOOL));
             }
@@ -2254,6 +2328,10 @@ fn export(
     }
     exported.extend(docs.merge_units(runner, units, &base_env, &private)?);
     incremental::settle(&project, &mut exported)?;
+    let rustc_identity = match exported.iter().any(|unit| asks_native(&unit.to_string())) {
+        true => format!("{rustc_identity}-{}", native_cpu(runner)?),
+        false => rustc_identity,
+    };
     let mut graph = json!({
         "bargo": WRAPPER,
         "epoch": EPOCH.to_string(),
@@ -3153,6 +3231,8 @@ fn write_project(
     };
     let rustc = action::path_file_bytes(rustc.as_os_str());
     paths::write_if_changed(project.join(action::RUSTC_FILE), rustc)?;
+    #[cfg(target_os = "macos")]
+    xcrun::fill_cache(runner.bcx.gctx, project)?;
     match runner.bcx.gctx.get_env(CONFINE_ENV).unwrap_or_default() {
         "off" => {}
         "" | "on" => {
@@ -3341,11 +3421,20 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             // `foo.dSYM` beside `foo`, as cargo puts it.
             let dsym = dsym_of(&built);
             let beside = dsym_of(dst);
-            if dsym.is_dir() {
-                copy_dir(&dsym, &beside)?;
+            // Of the program that was here before.
+            if beside.is_symlink() {
+                paths::remove_file(&beside)?;
             } else if beside.is_dir() {
-                // Of the program that was here before.
                 paths::remove_dir_all(&beside)?;
+            }
+            if !dsym.is_dir() {
+                continue;
+            }
+            if dst == &output.path {
+                copy_dir(&dsym, &beside)?;
+            } else {
+                // A link, as cargo makes: 1.101 cannot replace a directory.
+                paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
     }

@@ -225,6 +225,9 @@ pub(super) const STDERR: &str = "stderr";
 pub(super) const STATUS: &str = "status";
 /// Key of a line of rustc's stdout saved among its diagnostics: see [`with_stdout`].
 pub(super) const STDOUT_LINE: &str = "$bargo_stdout";
+/// Key of the first line saved with a crate's diagnostics, if it read
+/// variables (`env!`, `option_env!`) that it was not given: their names.
+pub(super) const ENV_LINE: &str = "$bargo_env";
 
 /// Seconds since the Unix epoch, for [`TIMINGS`].
 pub(super) fn now() -> f64 {
@@ -314,8 +317,9 @@ pub(super) fn runner() -> Option<&'static Path> {
 
 /// Runs the wrapper and exits if bargo was started as one, as buck2 starts
 /// it for each action: no configuration to load, and the environment is set
-/// by the wrapper, not inherited. Installed as `cargo`, bargo also stands in
-/// for rustup's proxy: see [`as_proxy`]. Otherwise returns.
+/// by the wrapper, not inherited. As rustup's proxy does for cargo, bargo
+/// first runs itself under the active toolchain: see [`as_proxy`]. Otherwise
+/// returns.
 #[expect(
     clippy::disallowed_methods,
     reason = "runs before cargo, without a `GlobalContext` to read the environment through"
@@ -334,11 +338,12 @@ pub fn dispatch() {
         Some(EXEC) => exec(args.into_iter().skip(1)),
         #[cfg(unix)]
         Some(super::handoff::SUBCOMMAND) => super::handoff::supervise(args.into_iter().skip(1)),
-        _ if Path::new(&invoked)
-            .file_stem()
-            .is_some_and(|s| s == "cargo") =>
-        {
-            match as_proxy(&args, std::env::var_os("RUSTUP_TOOLCHAIN").is_some()) {
+        _ => {
+            let as_cargo = Path::new(&invoked)
+                .file_stem()
+                .is_some_and(|s| s == "cargo");
+            let under_rustup = std::env::var_os("RUSTUP_TOOLCHAIN").is_some();
+            match as_proxy(&args, as_cargo, under_rustup) {
                 Some(toolchain) => {
                     let plus = args
                         .first()
@@ -348,7 +353,6 @@ pub fn dispatch() {
                 None => return,
             }
         }
-        _ => return,
     };
     match result {
         Ok(code) => std::process::exit(code),
@@ -400,15 +404,43 @@ fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
 
 /// The toolchain to run bargo under, as rustup's proxy would run cargo:
 /// `+toolchain` if given, else rustup's active one, unless already running
-/// under rustup (`under_rustup`) or rustup is not installed.
-fn as_proxy(args: &[OsString], under_rustup: bool) -> Option<String> {
+/// under rustup (`under_rustup`) or rustup is not installed. Under its own
+/// name bargo takes no `+toolchain`, and runs as is where the `rustc` on PATH
+/// is not rustup's.
+///
+/// Not named, the toolchain would be chosen again wherever `rustc` runs: by a
+/// dependency's own `rust-toolchain.toml` too. And cargo, which keeps what
+/// `rustc` said of itself, would not see it change.
+fn as_proxy(args: &[OsString], as_cargo: bool, under_rustup: bool) -> Option<String> {
     let first = args.first().and_then(|a| a.to_str());
     if let Some(toolchain) = first.and_then(|a| a.strip_prefix('+')) {
-        return Some(toolchain.to_owned());
+        return as_cargo.then(|| toolchain.to_owned());
     }
-    if under_rustup {
+    if under_rustup || !(as_cargo || rustc_is_a_proxy()) {
         return None;
     }
+    active_toolchain().or_else(|| {
+        // Not installed yet, maybe: its proxies install it, `show` does not.
+        let rustc = Command::new("rustc")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .status();
+        rustc.ok().filter(|s| s.success())?;
+        active_toolchain()
+    })
+}
+
+/// Whether `rustc` on PATH is rustup, told as cargo tells it (`get_tool`):
+/// its proxies are links to, or copies of, one program.
+fn rustc_is_a_proxy() -> bool {
+    let len = |tool: &str| {
+        let path = paths::resolve_executable(Path::new(tool)).ok()?;
+        Some(path.metadata().ok()?.len())
+    };
+    len("rustc").is_some_and(|rustc| len("rustup") == Some(rustc))
+}
+
+fn active_toolchain() -> Option<String> {
     let out = Command::new("rustup")
         .args(["show", "active-toolchain"])
         .stderr(Stdio::null())
@@ -416,7 +448,10 @@ fn as_proxy(args: &[OsString], under_rustup: bool) -> Option<String> {
         .ok()
         .filter(|o| o.status.success())?;
     let out = String::from_utf8(out.stdout).ok()?;
-    out.split_whitespace().next().map(str::to_owned)
+    // `<name> (<why>)`; a toolchain named by its path may hold spaces.
+    let line = out.lines().next()?;
+    let name = line.split_once(" (").map_or(line, |(name, _)| name).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Windows' system variables an action keeps. Without them rustc cannot find
@@ -460,9 +495,7 @@ fn with_toolchain(toolchain: &str, args: impl Iterator<Item = OsString>) -> Carg
     if let Some(code) = run.as_ref().err().and_then(exit_code) {
         return Ok(code);
     }
-    run.with_context(|| {
-        format!("`+{toolchain}` needs rustup, which runs bargo with that toolchain")
-    })?;
+    run.with_context(|| format!("toolchain `{toolchain}` needs rustup, which runs bargo with it"))?;
     Ok(0)
 }
 
@@ -1360,7 +1393,12 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         if show {
             show_diagnostics(&output.stderr)?;
         }
-        write(&stderr, &with_stdout(&output.stdout, &output.stderr)?)?;
+        let mut saved = Vec::new();
+        if output.status.success() {
+            saved = env_line(&out, cmd.get_envs().map(|(name, _)| name))?;
+        }
+        saved.extend(with_stdout(&output.stdout, &output.stderr)?);
+        write(&stderr, &saved)?;
     }
     Ok(output.status.code().unwrap_or(1))
 }
@@ -1768,6 +1806,33 @@ pub(super) fn copy_tree(from: &Path, to: &Path) -> CargoResult<()> {
         }
     }
     Ok(())
+}
+
+/// A line for a crate's saved diagnostics, naming the variables it read that
+/// were not among `given`, set or not where bargo runs: see [`ENV_LINE`].
+fn env_line<'a>(
+    out: &Path,
+    given: impl Iterator<Item = &'a std::ffi::OsStr>,
+) -> CargoResult<Vec<u8>> {
+    let given: BTreeSet<&std::ffi::OsStr> = given.collect();
+    let mut read = BTreeSet::new();
+    for entry in std::fs::read_dir(out)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") || !path.is_file() {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        let names = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# env-dep:"))
+            .map(|var| var.split_once('=').map_or(var, |(name, _)| name))
+            .filter(|name| !given.contains(std::ffi::OsStr::new(name)));
+        read.extend(names.map(str::to_owned));
+    }
+    if read.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(format!("{}\n", serde_json::json!({ ENV_LINE: read })).into_bytes())
 }
 
 /// rustc's `stderr` with its `stdout` before it, each line of that marked

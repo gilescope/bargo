@@ -146,6 +146,14 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     names_checkout: BTreeSet<String>,
+    /// Environment variables its crates read (`env!`, `option_env!`) that
+    /// cargo does not set. Apart from `env`, as `compile_read` is from `read`.
+    #[serde(
+        default,
+        rename = "compile-env",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    compile_env: BTreeSet<String>,
 }
 
 impl Learned {
@@ -218,6 +226,7 @@ impl Learned {
                 package.check = learned.check;
                 package.compile_read = learned.compile_read;
                 package.names_checkout = learned.names_checkout;
+                package.compile_env = learned.compile_env;
             }
         }
         self.sources = sources;
@@ -241,6 +250,26 @@ impl Learned {
             .iter()
             .filter(|n| env.insert(n.to_string()))
             .cloned()
+            .collect()
+    }
+
+    /// Variables recorded for `id`'s crates.
+    pub(super) fn compile_env(&self, id: PackageId) -> impl Iterator<Item = &str> {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found
+            .into_iter()
+            .flat_map(|p| p.compile_env.iter().map(String::as_str))
+    }
+
+    /// Records `names` for `id`'s crates and returns the ones that are new.
+    pub(super) fn learn_compile_env(&mut self, id: PackageId, names: Vec<String>) -> Vec<String> {
+        if names.is_empty() {
+            return names;
+        }
+        let known = &mut entry(&mut self.current, &self.sources, id).compile_env;
+        names
+            .into_iter()
+            .filter(|name| known.insert(name.clone()))
             .collect()
     }
 
@@ -545,6 +574,7 @@ impl Package {
             && self.check.is_empty()
             && self.compile_read.is_empty()
             && self.names_checkout.is_empty()
+            && self.compile_env.is_empty()
     }
 
     /// What of it holds for a package of another source: its variables,
@@ -560,6 +590,7 @@ impl Package {
             check: keep(&self.check),
             compile_read: keep(&self.compile_read),
             names_checkout: self.names_checkout.clone(),
+            compile_env: self.compile_env.clone(),
             ..Package::default()
         }
     }

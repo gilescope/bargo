@@ -5737,6 +5737,183 @@ fn as_cargo_runs_under_rustup_like_its_proxy() {
         .run();
 }
 
+/// A stand-in for rustup with the toolchains `one`, its default, and `two`,
+/// which say they are different compilers. Its proxies pick as rustup's do: by
+/// `RUSTUP_TOOLCHAIN`, else the nearest `rust-toolchain.toml` above. Returns
+/// the PATH and the `RUSTUP_HOME` to run with.
+#[cfg(unix)]
+fn two_toolchains() -> (std::ffi::OsString, std::path::PathBuf) {
+    let script = |path: &Path, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let sysroot = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+    let rustc = Path::new(sysroot.trim()).join("bin/rustc");
+    let home = paths::root().join("rustup-home");
+    for (name, hash) in [("one", "1"), ("two", "2")] {
+        script(
+            &home.join("toolchains").join(name).join("bin/rustc"),
+            &format!(
+                "if [ \"$*\" = -vV ]; then\n\
+                 '{0}' -vV | sed 's/^commit-hash: .*/commit-hash: {1}/'\n\
+                 else exec '{0}' \"$@\"; fi\n",
+                rustc.display(),
+                hash.repeat(40),
+            ),
+        );
+    }
+    // The name in the sysroot both print, which actions are given.
+    let real = Path::new(sysroot.trim()).file_name().unwrap();
+    std::os::unix::fs::symlink("one", home.join("toolchains").join(real)).unwrap();
+    let bin = paths::root().join("rustup-bin");
+    script(
+        &bin.join("rustup"),
+        r#"t=$RUSTUP_TOOLCHAIN d=$PWD
+if [ "${0##*/} $1" = "rustup run" ]; then
+    export RUSTUP_TOOLCHAIN="$2"
+    shift 2
+    exec "$@"
+fi
+while [ -z "$t" ] && [ -n "$d" ]; do
+    if [ -f "$d/rust-toolchain.toml" ]; then
+        t=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$d/rust-toolchain.toml")
+    fi
+    d=${d%/*}
+done
+t=${t:-one}
+if [ "${0##*/}" = rustup ]; then echo "$t (because)"; exit; fi
+export RUSTUP_TOOLCHAIN="$t"
+exec "$RUSTUP_HOME/toolchains/$t/bin/${0##*/}" "$@"
+"#,
+    );
+    std::os::unix::fs::symlink("rustup", bin.join("rustc")).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    (path.unwrap(), home)
+}
+
+/// Started by its own name, bargo has no proxy to name the toolchain. A crate
+/// may ship a `rust-toolchain.toml`, for its own developers: it is not to
+/// choose the compiler of who depends on it.
+#[cfg(unix)]
+#[cargo_test]
+fn a_dependency_s_toolchain_file_does_not_choose_the_compiler() {
+    let (path, home) = two_toolchains();
+    Package::new("pins", "1.0.0")
+        .file("rust-toolchain.toml", "[toolchain]\nchannel = \"two\"\n")
+        .file("build.rs", SAYS_ITS_COMPILER)
+        .file("src/lib.rs", r#"pub const BY: &str = env!("BY");"#)
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                pins = "1"
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { println!("{}", pins::BY); }"#)
+        .build();
+    p.cargo("run -q")
+        .env("BARGO_BACKEND", "cargo")
+        .env("PATH", path)
+        .env("RUSTUP_HOME", home)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .with_stdout_data(format!("{}\n", "1".repeat(40)))
+        .run();
+}
+
+/// A build script that passes on, as `BY`, the commit of the `rustc` that its
+/// PATH finds.
+#[cfg(unix)]
+const SAYS_ITS_COMPILER: &str = r#"
+    fn main() {
+        let out = std::process::Command::new("rustc").arg("-vV").output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let hash = out.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap();
+        println!("cargo::rustc-env=BY={hash}");
+    }
+"#;
+
+/// What a compiler said of itself is kept between builds, by rustup's
+/// variables. Without them it was kept when the toolchain changed, so results
+/// were looked up, and shared, as the old compiler's.
+#[cfg(unix)]
+#[cargo_test]
+fn another_toolchain_builds_again() {
+    require_buck!();
+    let (path, home) = two_toolchains();
+    for backend in ["buck", "cargo"] {
+        let p = project()
+            .at(backend)
+            .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+            .file("src/main.rs", &format!("fn main() {{}} // {}", nonce()))
+            .build();
+        let build = || {
+            let mut build = buck(&p, "build");
+            build
+                .env("BARGO_BACKEND", backend)
+                .env("PATH", &path)
+                .env("RUSTUP_HOME", &home)
+                .env_remove("RUSTUP_TOOLCHAIN");
+            build
+        };
+        build().with_stderr_contains("[COMPILING] foo[..]").run();
+        build()
+            .with_stderr_does_not_contain("[COMPILING] foo[..]")
+            .run();
+        // The compiler that buck2's results are keyed by.
+        let key = || {
+            let units = p.root().join("target/bargo/.bargo/units.json");
+            let units = std::fs::read(units).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&units).unwrap()["rustc"].clone()
+        };
+        let one = (backend == "buck").then(key);
+        p.change_file("rust-toolchain.toml", "[toolchain]\nchannel = \"two\"\n");
+        build().with_stderr_contains("[COMPILING] foo[..]").run();
+        if let Some(one) = one {
+            assert_ne!(one, key());
+        }
+    }
+}
+
+/// A `rustc` that is not rustup's, as in a Nix shell, stays the one used,
+/// though rustup is installed too.
+#[cfg(unix)]
+#[cargo_test]
+fn a_rustc_that_is_not_rustup_s_is_left_alone() {
+    let (path, home) = two_toolchains();
+    let own = paths::root().join("own-bin");
+    std::fs::create_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(home.join("toolchains/two/bin/rustc"), own.join("rustc")).unwrap();
+    let path = std::env::join_paths(std::iter::once(own).chain(std::env::split_paths(&path)));
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("build.rs", SAYS_ITS_COMPILER)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("BY")); }"#,
+        )
+        .build();
+    p.cargo("run -q")
+        .env("BARGO_BACKEND", "cargo")
+        .env("PATH", path.unwrap())
+        .env("RUSTUP_HOME", home)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .with_stdout_data(format!("{}\n", "2".repeat(40)))
+        .run();
+}
+
 /// `cargo doc` builds on buck2 by default, as `cargo build` does.
 #[cargo_test]
 fn doc_builds_with_buck2_by_default() {
@@ -7007,6 +7184,65 @@ fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
     build(101).with_stderr_contains("[..]refused[..]").run();
 }
 
+/// A proc macro may run a program, which `BARGO_ACTION_TOOLS` names too:
+/// `check` runs the macro, and links nothing.
+#[cfg(unix)]
+#[cargo_test]
+fn a_tool_a_proc_macro_runs_is_given_and_keyed() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                runs = { path = "runs" }
+            "#,
+        )
+        .file("src/lib.rs", &format!("runs::runs!(); // {}", nonce()))
+        .file(
+            "runs/Cargo.toml",
+            r#"
+                [package]
+                name = "runs"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "runs/src/lib.rs",
+            r#"
+                #[proc_macro]
+                pub fn runs(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    let ran = std::process::Command::new("bargoextra").status();
+                    assert!(ran.expect("bargoextra on PATH").success(), "it refused");
+                    Default::default()
+                }
+            "#,
+        )
+        .build();
+    let check = |script, status| {
+        let tools = tool_dir("macro-tools", &[("bargoextra", script)]);
+        let mut check = buck(&p, "check");
+        check
+            .env("PATH", path_with(&[&tools]))
+            .env("BARGO_ACTION_TOOLS", "bargoextra")
+            .with_status(status);
+        check
+    };
+    check("true", 0).run();
+    check("exit 7", 101)
+        .with_stderr_contains("[..]it refused[..]")
+        .run();
+}
+
 /// cargo builds whatever bytes PATH holds, and so does bargo: the tools on
 /// it are still found.
 #[cfg(unix)]
@@ -7342,4 +7578,265 @@ fn a_machine_s_jobs_are_a_number_or_off() {
             .env("BARGO_MACHINE_JOBS", jobs)
             .run();
     }
+}
+
+/// cargo lets a dev and a release build run at once in one target directory,
+/// as each has a directory of its own there. bargo has one buck2 project for
+/// both, so the second waits: it used to replace the first's build graph, and
+/// empty the directory its compilers hand their results over in.
+#[cargo_test]
+fn two_builds_in_one_target_directory_take_turns() {
+    require_buck!();
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                "fn main() {{ // {n}\n\
+                 std::thread::sleep(std::time::Duration::from_secs(4)); }}"
+            ),
+        )
+        .file("src/main.rs", &format!("fn main() {{ println!(\"{n}\") }}"))
+        .build();
+    let start = |args: &str| {
+        let mut command = buck(&p, args).build_command();
+        command.stderr(std::process::Stdio::piped());
+        command.spawn().unwrap()
+    };
+    let dev = start("build");
+    // Its script sleeps by the time the project is written.
+    let project = p.root().join("target/bargo/.bargo/units.json");
+    while !project.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let release = start("build --release");
+    for (name, build) in [("dev", dev), ("release", release)] {
+        let output = build.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}:\n{stderr}");
+        assert_eq!(
+            stderr.contains("Blocking waiting for file lock on build directory"),
+            name == "release",
+            "{name}:\n{stderr}"
+        );
+    }
+    for profile in ["debug", "release"] {
+        let program = p.root().join("target").join(profile).join("app");
+        let program = program.with_extension(std::env::consts::EXE_EXTENSION);
+        let said = std::process::Command::new(program).output().unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
+    }
+}
+
+/// cargo gives rustc the whole environment, so `option_env!` sees what the
+/// caller set. An action has only what is in its key: a crate is built again
+/// with a variable it was found to read.
+#[cargo_test]
+fn a_variable_a_crate_reads_is_given_to_it() {
+    require_buck!();
+    let n = nonce();
+    // A library and a program, as the first is compiled by two actions.
+    let read = "option_env!(\"BARGO_TEST_TAG\")";
+    let make = |name: &str| {
+        project()
+            .at(name)
+            .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+            .file(
+                "src/lib.rs",
+                &format!("pub fn tag() -> Option<&'static str> {{ {read} }} // {n}"),
+            )
+            .file(
+                "src/main.rs",
+                &format!("fn main() {{ println!(\"{{:?}} {{:?}}\", app::tag(), {read}) }}"),
+            )
+            .build()
+    };
+    let says = |p: &Project, tag: Option<&str>| {
+        let mut build = buck(p, "build");
+        match tag {
+            Some(tag) => build.env("BARGO_TEST_TAG", tag),
+            None => build.env_remove("BARGO_TEST_TAG"),
+        };
+        build.run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{tag:?} {tag:?}\n"))
+            .run();
+    };
+    let a = make("a");
+    says(&a, None);
+    says(&a, Some("one"));
+    says(&a, Some("two"));
+    says(&a, None);
+    // Its crates come from the cache, where they were built without it.
+    says(&make("b"), Some("three"));
+}
+
+/// `env!` of a variable not given fails rather than build something else.
+#[cargo_test]
+fn a_variable_a_crate_needs_is_given_to_it() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            "src/main.rs",
+            &format!(
+                "fn main() {{ println!(\"{{}} {{}}\", env!(\"BARGO_TEST_NEEDED\"), {}u128) }}",
+                nonce()
+            ),
+        )
+        .build();
+    buck(&p, "build")
+        .env_remove("BARGO_TEST_NEEDED")
+        .with_status(101)
+        .with_stderr_contains(
+            "[..]environment variable `BARGO_TEST_NEEDED` not defined at compile time[..]",
+        )
+        .run();
+    let secret = "needed-and-secret";
+    buck(&p, "build").env("BARGO_TEST_NEEDED", secret).run();
+    let said = p.process(p.bin("app")).exec_with_output().unwrap().stdout;
+    assert!(String::from_utf8_lossy(&said).starts_with(secret));
+    // It is not public, so not written into the command.
+    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json"));
+    assert!(!units.unwrap().contains(secret));
+}
+
+/// `force` in `[env]` wins over the shell for a build script too.
+#[cargo_test]
+fn a_forced_variable_wins_over_the_shell_for_a_script() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(
+            ".cargo/config.toml",
+            "[env]\n\
+             BARGO_TEST_FORCED = { value = \"config\", force = true }\n\
+             BARGO_TEST_PLAIN = \"config\"\n",
+        )
+        .file(
+            "build.rs",
+            &format!(
+                r#"
+                fn main() {{ // {}
+                    for name in ["BARGO_TEST_FORCED", "BARGO_TEST_PLAIN"] {{
+                        println!("cargo::rerun-if-env-changed={{name}}");
+                        println!("cargo::rustc-env=SAW_{{name}}={{}}", std::env::var(name).unwrap());
+                    }}
+                }}
+                "#,
+                nonce()
+            ),
+        )
+        .file(
+            "src/main.rs",
+            r#"
+                fn main() {
+                    println!("{} {}", env!("SAW_BARGO_TEST_FORCED"), env!("SAW_BARGO_TEST_PLAIN"));
+                }
+            "#,
+        )
+        .build();
+    let mut build = buck(&p, "build");
+    build.env("BARGO_TEST_FORCED", "shell-value");
+    build.env("BARGO_TEST_PLAIN", "shell-value").run();
+    p.process(p.bin("app"))
+        .with_stdout_data("config shell-value\n")
+        .run();
+    // Neither is public: the shell's is not written into the script's command.
+    let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
+    let mut units = units["units"].as_array().unwrap().iter();
+    let script = units.find(|unit| !unit["sealed_env"]["BARGO_TEST_PLAIN"].is_null());
+    let script = script.expect("the script's variable is not sealed");
+    assert!(!script.to_string().contains("shell-value"), "{script}");
+}
+
+/// cargo makes `target/debug/app.dSYM` a link to the one in the build
+/// directory. A directory there stops cargo 1.101, which cannot replace one.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn debug_info_beside_a_program_is_a_link_as_cargo_s_is() {
+    require_buck!();
+    let n = nonce();
+    let says = |n: u128| format!("fn main() {{ println!(\"{n}\") }}");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &says(n))
+        .build();
+    let dsym = p.root().join("target/debug/app.dSYM");
+    let whole = |dsym: &Path| dsym.join("Contents/Resources/DWARF").is_dir();
+    // Of an older bargo, or left by another program.
+    std::fs::create_dir_all(dsym.join("old")).unwrap();
+    buck(&p, "build").run();
+    assert!(dsym.is_symlink(), "`app.dSYM` is not a link");
+    assert!(whole(&dsym) && !dsym.join("old").exists());
+    // Built again, over its own link.
+    std::fs::remove_file(p.root().join("target/debug/app")).unwrap();
+    buck(&p, "build").run();
+    assert!(dsym.is_symlink() && whole(&dsym));
+}
+
+/// `target-cpu=native` is another program on another CPU: a cache two
+/// machines share must not give one what was built for the other.
+#[cfg(unix)]
+#[cargo_test]
+fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        // A rustc on whatever CPU it is told.
+        .file(
+            "rustc.sh",
+            "#!/bin/sh\n\
+             rustc \"$@\" | sed \"s/(currently .*)/(currently $BARGO_TEST_CPU)/\"\n",
+        )
+        .build();
+    let rustc = p.root().join("rustc.sh");
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key = |cpu: &str, flags: (&str, &str)| {
+        buck(&p, "check")
+            .env("RUSTC", &rustc)
+            .env("BARGO_TEST_CPU", cpu)
+            .env(flags.0, flags.1)
+            .run();
+        let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+        let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
+        units["rustc"].as_str().unwrap().to_owned()
+    };
+    for native in [
+        ("RUSTFLAGS", "-C target-cpu=native"),
+        ("RUSTFLAGS", "-Ctarget-cpu=native"),
+    ] {
+        assert_eq!(key("znver3", native), key("znver3", native));
+        assert_ne!(key("znver3", native), key("znver4", native));
+    }
+    // Any other is the same on every machine.
+    let named = ("RUSTFLAGS", "-C debuginfo=0");
+    assert_eq!(key("znver3", named), key("znver4", named));
+}
+
+/// A confined action cannot write `xcrun`'s cache, so bargo has the answers
+/// put in it first: else each link looks for the SDK again, and warns.
+#[cfg(target_os = "macos")]
+#[cargo_test]
+fn a_link_finds_the_sdk_in_xcrun_s_cache() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &format!("fn main() {{}} // {}", nonce()))
+        .build();
+    let selected = Command::new("xcode-select").arg("-p").output().unwrap();
+    let selected = String::from_utf8(selected.stdout).unwrap();
+    // By a name `xcrun` has not met, so nothing is in its cache.
+    let named = p.root().join(format!("developer-{}", nonce()));
+    std::os::unix::fs::symlink(selected.trim(), &named).unwrap();
+    let output = buck(&p, "build")
+        .env("DEVELOPER_DIR", &named)
+        .exec_with_output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("create cache file"), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
 }

@@ -458,6 +458,27 @@ pub(super) struct Reported {
     pub(super) unused: Vec<(Unit, BTreeSet<InternedString>)>,
 }
 
+/// The variables a crate read and was not given, by its saved rustc output:
+/// first in it if it compiled, else in an error for each `env!`.
+pub(super) fn env_read(stderr: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let first = text.lines().next().unwrap_or_default();
+    if first.contains(action::ENV_LINE)
+        && let Ok(mut line) = serde_json::from_str::<Value>(first)
+    {
+        return serde_json::from_value(line[action::ENV_LINE].take()).unwrap_or_default();
+    }
+    let undefined = |line: &str| {
+        let error: Value = serde_json::from_str(line).ok()?;
+        let name = error["message"]
+            .as_str()?
+            .strip_prefix("environment variable `")?
+            .strip_suffix("` not defined at compile time")?;
+        Some(name.to_owned())
+    };
+    text.lines().filter_map(undefined).collect()
+}
+
 /// Shows a unit's saved rustc output as the job queue shows it live, and
 /// counts it as the job queue does.
 fn replay(
@@ -512,6 +533,9 @@ fn replay(
         if let Some(names) = value.get("unused_extern_names") {
             // Kept to themselves, as the job queue does.
             seen.unused = Some(serde_json::from_value(names.clone())?);
+            continue;
+        }
+        if value.get(action::ENV_LINE).is_some() {
             continue;
         }
         if let Some(stdout) = value[action::STDOUT_LINE].as_str() {

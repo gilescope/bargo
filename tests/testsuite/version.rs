@@ -3,6 +3,7 @@
 use crate::prelude::*;
 use crate::utils::cargo_process;
 use cargo_test_support::project;
+use cargo_test_support::str;
 
 #[cargo_test]
 fn simple() {
@@ -18,6 +19,17 @@ fn simple() {
 
     p.cargo("-V")
         .with_stdout_data(&format!("cargo {}\n", cargo::version()))
+        .run();
+}
+
+/// Scripts parse the start, so that stays as cargo's.
+#[cargo_test]
+fn says_it_is_bargo() {
+    cargo_process("--version")
+        .with_stdout_data(str![[r#"
+cargo 1.[..] (bargo)
+
+"#]])
         .run();
 }
 

@@ -12,6 +12,50 @@ It aims for a trifecta over vanilla `cargo`:
   under `cargo`, where they run as you with no limits at all. Not yet
   fully: see [What is confined](#what-is-confined) before relying on it.
 
+## Install
+
+bargo needs three programs. Without the last two it still works, but builds as
+`cargo` does, and says so.
+
+1. **bargo.** Download the archive for your platform from [Releases], check it,
+   and put `bargo` on your PATH, in `~/.cargo/bin` for one:
+
+   ```sh
+   sha256sum --check --ignore-missing SHA256SUMS # macOS: shasum -a 256
+   gh attestation verify bargo-*.tar.gz -R gilescope/bargo # where it was built
+   ```
+
+2. **buck2,** also on your PATH, from [buck2's releases]. bargo is tested with
+   `2026-12-01`: buck2 promises no compatibility between its releases, so take
+   that one.
+3. **A cache server** on this machine, which all your builds share:
+   [bazbuck-local], left running. `BARGO_CACHE_ADDRESS` names another
+   ([bazel-remote], or any REAPI server), and `off` does without: then builds
+   share nothing.
+
+Then use `bargo` where you would use `cargo`: `bargo build`, `bargo test`. It
+builds with the Rust toolchain that `cargo` would, rustup's `rust-toolchain.toml`
+included. For another, `rustup run nightly bargo build`.
+
+| Platform | Archive                     | Tested by CI                 |
+| -------- | --------------------------- | ---------------------------- |
+| Linux    | `x86_64`, `aarch64` (glibc) | yes                          |
+| Windows  | `x86_64`, `aarch64`         | yes                          |
+| macOS    | `aarch64`                   | only that it builds and runs |
+
+On NixOS it does not work yet.
+
+[Releases]: https://github.com/gilescope/bargo/releases
+[buck2's releases]: https://github.com/facebook/buck2/releases/tag/2026-12-01
+[bazbuck-local]: https://github.com/gilescope/bazbuck-local
+[bazel-remote]: https://github.com/buchgr/bazel-remote
+
+## Versions
+
+bargo 1.N is cargo 1.N, from the same sources, with bargo's changes: the same
+flags, and the same features stable. One is released with each Rust release,
+every six weeks. It builds with older toolchains, as `cargo` does.
+
 ## What is confined
 
 A build script or proc macro from a repository you build runs as you.
@@ -132,7 +176,7 @@ So bargo leaves `rustc` alone and fixes the build instead:
   to the tools it uses, keyed by what they are: rustc, its linker, and what
   a build script was learned to run. A build script bargo cannot watch
   still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
-  tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
+  tools a linker finds unseen, or a proc macro runs; `BARGO_ACTION_PATH=inherit` gives actions
   your PATH, keyed, as before. Windows actions always get your PATH.
   Your HOME is given but not keyed; what a script reads there is.
 * Results are reused across checkouts, branches and machines through a
@@ -210,14 +254,14 @@ It is recommended to use the vendored versions as they are the versions that are
 First, you'll want to check out this repository
 
 ```
-git clone https://github.com/rust-lang/cargo.git
-cd cargo
+git clone https://github.com/gilescope/bargo.git
+cd bargo
 ```
 
 With `cargo` already installed, you can simply run:
 
 ```
-cargo build --release
+cargo build --release --bin bargo
 ```
 
 ## Adding new subcommands to Cargo
@@ -229,7 +273,7 @@ a list of known community-developed subcommands.
 [third-party-subcommands]: https://github.com/rust-lang/cargo/wiki/Third-party-cargo-subcommands
 
 
-## Releases
+## Cargo's releases
 
 Cargo releases coincide with Rust releases.
 High level release notes are available as part of [Rust's release notes][rel].
@@ -242,9 +286,10 @@ Detailed release notes are available in the [changelog].
 
 Found a bug? We'd love to know about it!
 
-Please report all issues on the GitHub [issue tracker][issues].
+Please report it on [bargo's issue tracker][issues], not cargo's, unless `cargo`
+does the same.
 
-[issues]: https://github.com/rust-lang/cargo/issues
+[issues]: https://github.com/gilescope/bargo/issues
 
 ## Contributing
 
