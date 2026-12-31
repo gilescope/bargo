@@ -11,7 +11,7 @@
 //! secret, is keyed by its value ([`is_public`]): a script's result is then
 //! shared with every machine that sets it alike. Any other is keyed by an
 //! HMAC of its value under a key kept in this cargo home, and given to the
-//! script from a file in bargo's project, owner-only on Unix ([`Sealer`]),
+//! script from a file beside bargo's projects, owner-only on Unix ([`Sealer`]),
 //! that no confined program may read (on macOS) and that goes when the build
 //! ends ([`Values`]). The script's action, and
 //! every unit built from what it made, runs here and is never uploaded
@@ -33,12 +33,14 @@ use crate::context::GlobalContext;
 use crate::util::errors::CargoResult;
 use crate::util::flock;
 
-/// Where a sealed value is kept, in bargo's project: read by the action's
+/// Where a sealed value is kept, beside every profile's project: read by the action's
 /// wrapper before the script starts, so outside every directory an action
 /// is given (not `.bargo`), and never part of a command.
-const DIR: &str = "sealed-env";
+/// Leading `.` is mandatory: cargo profile names (letters, digits, `-`, `_`)
+/// can never start with `.`, so this name never clashes with a profile dir.
+const DIR: &str = ".sealed-env";
 
-/// Where `project` keeps its sealed values.
+/// Where `project`, the directory of all of them, keeps its sealed values.
 pub(super) fn dir(project: &Path) -> PathBuf {
     project.join(DIR)
 }
@@ -290,7 +292,8 @@ impl Sealer {
 
 /// Locked, shared, by every build for as long as it may seal a value or run
 /// an action that reads one. Beside [`DIR`], which goes when they do.
-const LOCK: &str = "sealed-env.lock";
+/// Leading `.` is mandatory: same reason as [`DIR`].
+const LOCK: &str = ".sealed-env.lock";
 
 /// The values sealed in a project, for as long as a build may use them. The
 /// last build to end removes them all: `target` may outlive it, as in the
@@ -463,6 +466,21 @@ fn make_private_dir(dir: &Path) -> CargoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DIR` and `LOCK` must start with `.` so they can never equal a cargo
+    /// profile name (letters, digits, `-`, `_` only), preventing a name-clash
+    /// deadlock when a profile is called `sealed-env`.
+    #[test]
+    fn sealed_env_names_cannot_be_profile_names() {
+        assert!(
+            DIR.starts_with('.'),
+            "DIR must start with `.` to avoid profile-name collisions; found {DIR:?}"
+        );
+        assert!(
+            LOCK.starts_with('.'),
+            "LOCK must start with `.` to avoid profile-name collisions; found {LOCK:?}"
+        );
+    }
 
     /// RFC 4231, test case 2.
     #[test]
