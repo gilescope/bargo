@@ -700,12 +700,21 @@ fn build(
         // Only scripts and uplifted units are fetched in full. For the rest
         // the saved stderr is enough, so on a cache hit their libraries stay
         // in the cache unless an action that runs here needs them.
+        // External path deps (not workspace members) are also fetched in full
+        // so their rustc .d files are available for learning cross-package reads
+        // (e.g. `include_str!("../../other-pkg/file.txt")`).
+        let ws_root = runner.bcx.ws.root();
         let full = |name: &str| {
-            units
-                .get(name)
-                .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
+            let unit = units.get(name);
+            unit.is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
                 || uplifted.contains(name)
                 || verifying
+                || unit.is_some_and(|u| {
+                    u.pkg.package_id().source_id().is_path()
+                        && u.pkg.root().strip_prefix(ws_root).is_err()
+                        && !u.mode.is_run_custom_build()
+                        && !u.mode.is_doc()
+                })
         };
         // The units that failed, by name.
         let mut failures = BTreeMap::new();
@@ -900,7 +909,6 @@ fn build(
     }
     values.clear()?;
 
-    lock.save(gctx, &buck2_version())?;
     for (name, out) in &root_outputs {
         uplift(runner, units[*name], out)?;
     }
@@ -918,7 +926,7 @@ fn build(
     }
     recorder.finish(runner, &units)?;
     print_fixes(runner, fixed)?;
-    populate_dep_info_fingerprints(runner, &units, &saved_buck_outputs)?;
+    populate_dep_info_fingerprints(runner, &units, &saved_buck_outputs, lock)?;
     Ok(reported.unused)
 }
 
@@ -2274,14 +2282,27 @@ fn export(
             };
             reads.push(format!("{mark}{path}={at}"));
         }
-        // A crate in the workspace: what it reads outside its package.
+        // A local path dep (workspace member or external): what it reads outside its package.
+        // Workspace-relative (or `../`-relative) paths use ROOT prefix; absolute paths don't.
         let ws_root = runner.bcx.ws.root();
         let package_dir = unit.pkg.root().strip_prefix(ws_root).ok();
         let package_dir = package_dir.filter(|_| !script && !doc && !downloaded);
-        if package_dir.is_some() {
+        if !script && !doc && !downloaded {
             for path in lock.compile_reads(unit.pkg.package_id()) {
-                let at = identity(&ws_root.join(path))?;
-                reads.push(format!("{}/{path}={at}", action::ROOT));
+                let abs = Path::new(path);
+                let joined;
+                let resolved = if abs.is_absolute() {
+                    abs
+                } else {
+                    joined = ws_root.join(path);
+                    &joined
+                };
+                let at = identity(resolved)?;
+                if abs.is_absolute() {
+                    reads.push(format!("{path}={at}"));
+                } else {
+                    reads.push(format!("{}/{path}={at}", action::ROOT));
+                }
             }
         }
         // The checkout itself, for a crate with its path built in.
@@ -3458,6 +3479,9 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
 /// that [`output_depinfo`] can walk path dependencies and collect build-script
 /// `rerun-if-changed` entries rather than listing only the binary's own sources.
 ///
+/// Also learns extra-package reads (e.g. `include_str!` paths outside the package
+/// directory) for path deps compiled this round, so the next build keys on them.
+///
 /// A malformed `.d` file is not silently skipped: a warning is emitted.
 ///
 /// [`output_depinfo`]: crate::compiler::output_depinfo
@@ -3465,47 +3489,133 @@ fn populate_dep_info_fingerprints(
     runner: &BuildRunner<'_, '_>,
     units: &BTreeMap<String, &Unit>,
     buck_outputs: &BTreeMap<String, PathBuf>,
+    mut lock: Learned,
 ) -> CargoResult<()> {
     let ws_root = runner.bcx.ws.root();
     let build_root = runner.bcx.ws.build_dir().into_path_unlocked();
-    let rustc_cmd = ProcessBuilder::new("rustc");
+    let rustc_cmd = runner.bcx.rustc().process_no_wrapper();
     let env_config = runner.bcx.gctx.env_config()?;
+
 
     for (name, unit) in units {
         if unit.mode.is_run_custom_build() {
             continue;
         }
-        if !unit.pkg.package_id().source_id().is_path() {
-            continue;
-        }
-        let Some(out_dir) = buck_outputs.get(name) else {
-            continue;
-        };
-        let Some(d_file) = find_rustc_dep_info(out_dir) else {
-            continue;
-        };
+        let is_path = unit.pkg.package_id().source_id().is_path();
         let cargo_dep_info = runner.files().fingerprint_file_path(unit, "dep-");
         if let Some(parent) = cargo_dep_info.parent() {
             paths::create_dir_all(parent)?;
         }
-        let pkg_root = unit.pkg.root();
-        if let Err(err) = fingerprint::translate_dep_info(
-            &d_file,
-            &cargo_dep_info,
-            ws_root,
-            pkg_root,
-            &build_root,
-            ws_root,
-            &rustc_cmd,
-            true, // allow_package: local path crates include package-relative sources
-            env_config,
-        ) {
-            runner.bcx.gctx.shell().warn(format!(
-                "could not translate dep-info for `{}`: {err:#}",
-                unit.pkg.name()
-            ))?;
+        // Use the rustc-generated .d if available, only from full (materialized)
+        // outputs. For non-full path deps (workspace member libraries) the cell-dir
+        // .d persists across builds and can be stale on a cache hit, so we always
+        // fall through to write_tree_fingerprint for them.
+        let d_file = buck_outputs
+            .get(name)
+            .and_then(|out_dir| find_rustc_dep_info(out_dir));
+        if let Some(ref d_file) = d_file {
+            let pkg_root = unit.pkg.root();
+            if let Err(err) = fingerprint::translate_dep_info(
+                d_file,
+                &cargo_dep_info,
+                ws_root,
+                pkg_root,
+                &build_root,
+                ws_root,
+                &rustc_cmd,
+                is_path, // allow_package only for local path crates
+                env_config,
+            ) {
+                runner.bcx.gctx.shell().warn(format!(
+                    "could not translate dep-info for `{}`: {err:#}",
+                    unit.pkg.name()
+                ))?;
+            }
+            // Learn extra-package reads (e.g. include_str! to a sibling package).
+            // Stored as canonical absolute paths so they work across workspace roots.
+            // Rustc emits paths with .. components (e.g. `src/../../other/file.txt`);
+            // canonicalize before `starts_with` so the prefix check is correct.
+            if is_path {
+                if let Ok(rustc_info) = fingerprint::parse_rustc_dep_info(d_file) {
+                    let pkg_root = crate::util::try_canonicalize(pkg_root)
+                        .unwrap_or_else(|_| pkg_root.to_path_buf());
+                    let extra: std::collections::BTreeSet<String> = rustc_info
+                        .files
+                        .into_keys()
+                        .filter(|p| p.is_absolute())
+                        .filter_map(|p| {
+                            let canon = crate::util::try_canonicalize(&p)
+                                .unwrap_or_else(|_| paths::normalize_path(&p));
+                            if !canon.starts_with(&pkg_root) {
+                                canon.into_os_string().into_string().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !extra.is_empty() {
+                        lock.learn_compile_reads(unit.pkg.package_id(), extra);
+                    }
+                }
+            }
+        } else if is_path {
+            // Cache hit without a materialized output directory (not in `full`).
+            // Use the package-source listing as a conservative fingerprint so
+            // that (a) no stale fingerprint from an earlier local build is read
+            // and (b) a newly added source file is detected.  Skipping rules
+            // match the build inputs: `.git`, `buck-out`, `target/` etc. are
+            // excluded; `include_str!` files and other non-.rs sources are
+            // included.
+            if let Err(err) = write_tree_fingerprint(unit, &cargo_dep_info) {
+                runner.bcx.gctx.shell().warn(format!(
+                    "dep-info fallback for `{}` failed: {err:#}",
+                    unit.pkg.name()
+                ))?;
+            }
+        } else {
+            // Registry or git dep: output not materialized and source is
+            // immutable locally. Write an empty fingerprint so that cargo's
+            // `CheckDepInfo` sees the file and reports no tracked paths — the
+            // correct answer for a dep whose source we cannot change.
+            let info = fingerprint::EncodedDepInfo::default();
+            if let Err(err) = info
+                .serialize()
+                .and_then(|b| paths::write(&cargo_dep_info, &b).map_err(Into::into))
+            {
+                runner.bcx.gctx.shell().warn(format!(
+                    "could not write dep-info for `{}`: {err:#}",
+                    unit.pkg.name()
+                ))?;
+            }
         }
     }
+    lock.save(runner.bcx.gctx, &buck2_version())?;
+    Ok(())
+}
+
+/// Writes `cargo_dep_info` from the full source listing of `unit`'s package.
+/// Used when the rustc `.d` is unavailable (cache hit, output not fetched).
+fn write_tree_fingerprint(unit: &Unit, cargo_dep_info: &Path) -> CargoResult<()> {
+    let pkg_root = unit.pkg.root();
+    let files = tree::source_files(pkg_root)?;
+    let mut info = fingerprint::EncodedDepInfo::default();
+    for abs_path in &files {
+        // Cargo.toml and Cargo.lock are tracked via manifest fingerprinting,
+        // not dep-info. Excluding them matches rustc's own .d output.
+        let name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "Cargo.toml" || name == "Cargo.lock" {
+            continue;
+        }
+        if let Ok(rel) = abs_path.strip_prefix(pkg_root) {
+            info.files.push((
+                fingerprint::DepInfoPathType::PackageRootRelative,
+                rel.to_path_buf(),
+                None,
+            ));
+        }
+    }
+    let bytes = info.serialize()?;
+    paths::write(cargo_dep_info, &bytes)?;
     Ok(())
 }
 

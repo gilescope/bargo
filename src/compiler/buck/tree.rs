@@ -136,6 +136,14 @@ fn list(dir: &Path) -> CargoResult<BTreeMap<String, Entry>> {
     }
 }
 
+/// Absolute paths of every source file under `dir`, using the same skip
+/// rules as build inputs (`.git`, `buck-out`, `target/` via `CACHEDIR.TAG`,
+/// etc.). Conservative fallback for dep-info when the rustc `.d` file is
+/// not available (cache-hit units).
+pub(super) fn source_files(dir: &Path) -> CargoResult<Vec<PathBuf>> {
+    Ok(list(dir)?.into_keys().map(|rel| dir.join(rel)).collect())
+}
+
 /// Whether `path`, relative to the package, is the build's rather than source.
 fn skipped(dir: &Path, path: &str) -> bool {
     let mut at = dir.to_path_buf();
