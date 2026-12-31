@@ -71,7 +71,19 @@ pub(super) const HOME_FILE: &str = ".bargo/home";
 pub(super) const TOOL: &str = "@PATH@";
 /// What an action's PATH holds besides its tools: the system's, which every
 /// action may run without them being learned.
+#[cfg(not(target_os = "linux"))]
 pub(super) const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+/// As elsewhere, and where NixOS keeps its own: it has only `env` and `sh` in
+/// the usual ones. Named on every Linux, so
+/// that an action's PATH is the same on each.
+#[cfg(target_os = "linux")]
+pub(super) const SYSTEM_PATH: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/run/current-system/sw/bin",
+];
 /// MSVC's environment per target, which bargo finds before the build and a
 /// confined action on Windows is given: see `write_msvc`.
 pub(super) const MSVC_FILE: &str = ".bargo/msvc.toml";
@@ -2467,6 +2479,7 @@ mod tests {
 
     /// Red on NixOS when `bash` is in none of the directories: `rustup`'s
     /// linker there is a script that starts so.
+    #[cfg(unix)]
     #[test]
     fn a_script_started_through_env_finds_bash() {
         let path = std::env::join_paths(SYSTEM_PATH).unwrap();
