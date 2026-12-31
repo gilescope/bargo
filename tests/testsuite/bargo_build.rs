@@ -8419,8 +8419,9 @@ fn outer_crate_reading_nested_file_rebuilds() {
 /// A file read by the build script without declaring `rerun-if-changed` must
 /// still trigger a rerun when it changes (witnessed read).
 ///
-/// This requires witness support (seccomp on Linux, EndpointSecurity on
-/// macOS without SIP); the test skips where the witness is unavailable.
+/// The witness is a preloaded dynamic library injected via DYLD_INSERT_LIBRARIES
+/// or LD_PRELOAD; no EndpointSecurity or seccomp kernel interface is needed.
+/// This test passes today because the whole-package digest is the key.
 #[cfg(unix)]
 #[cargo_test]
 fn witnessed_read_without_declaration_reruns_script() {
