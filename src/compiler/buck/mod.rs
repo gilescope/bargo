@@ -344,7 +344,17 @@ const FORWARDED_ENV: &[&str] = &[
 /// buck2 cannot build it; for [`compile`].
 pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     let off = ws.gctx().get_env(BACKEND_ENV).is_ok_and(|v| v == "cargo");
-    (action::runner().is_some() && !off).then(|| tree::Trees::listing(ws.root()))
+    if action::runner().is_none() || off {
+        return None;
+    }
+    // Create CACHEDIR.TAG in the target directory before the listing thread
+    // starts. The walker skips any directory holding it; without this, a
+    // target/ made before this call (e.g. by a test or by a previous build)
+    // without the tag would be walked, and the walker would reach a lock file
+    // inside target/bargo/ that the main thread holds exclusively - an error
+    // on Windows (mandatory locking, OS error 33).
+    let _ = paths::create_dir_all_excluded_from_backups_atomic(ws.target_dir().as_path_unlocked());
+    Some(tree::Trees::listing(ws.root()))
 }
 
 /// Whether this invocation builds with buck2.
