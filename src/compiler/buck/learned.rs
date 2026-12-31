@@ -186,7 +186,10 @@ impl Learned {
             None => read(&path),
         };
         let cargo_home = gctx.cargo_home();
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = gctx
+            .get_env_os("HOME")
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
         // A file written under a different HOME is not ours: treat it as empty.
         let loaded = if !loaded.home.is_empty() && loaded.home != home {
             tracing::debug!(
@@ -720,5 +723,4 @@ mod tests {
         assert_eq!(for_h2.len(), 1);
         assert_eq!(for_h2[0].home, "/h2");
     }
-
 }
