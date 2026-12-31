@@ -79,8 +79,7 @@ fn add_deps_for_unit(
                 .into_iter()
                 .filter_map(|e| e.ok())
                 .filter(|e| {
-                    e.file_type().is_file()
-                        && e.path().extension().is_some_and(|x| x == "rs")
+                    e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "rs")
                 })
             {
                 deps.insert(entry.path().to_path_buf());
