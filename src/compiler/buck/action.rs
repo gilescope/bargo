@@ -74,8 +74,8 @@ pub(super) const TOOL: &str = "@PATH@";
 #[cfg(not(target_os = "linux"))]
 pub(super) const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// As elsewhere, and where NixOS keeps its own: it has only `env` and `sh` in
-/// the usual ones. Named on every Linux, so
-/// that an action's PATH is the same on each.
+/// the usual ones. Named on every Linux, so that an action's PATH is the same
+/// on each.
 #[cfg(target_os = "linux")]
 pub(super) const SYSTEM_PATH: &[&str] = &[
     "/usr/bin",
