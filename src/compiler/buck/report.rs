@@ -325,15 +325,43 @@ mod tests {
     fn what_ran_from_log_noop_returns_empty_not_fallback() {
         // A noop build: daemon held everything, so ActionExecution spans appear
         // but no ExecutorStage children.  ran is empty but Some (not None).
-        let noop = r#"{"command_line_args":["buck2","build"],"expanded_command_line_args":["buck2","build"]}
-{"Event":{"span_id":100,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"foo-foo-aaaa"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
-"#;
+        let noop = concat!(
+            r#"{"command_line_args":["buck2","build"],"expanded_command_line_args":["buck2","build"]}"#,
+            "\n",
+            r#"{"Event":{"span_id":100,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"foo-foo-aaaa"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}"#,
+            "\n",
+        );
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.json-lines");
         std::fs::write(&log, noop).unwrap();
 
         let ran = what_ran_from_log(&log).expect("noop log should not fall back");
         assert!(ran.is_empty(), "noop build: nothing ran");
+    }
+
+    /// A cancelled build whose event log was truncated mid-write (last line is
+    /// not valid JSON) must fall back to the subprocess, not return partial data.
+    #[test]
+    fn what_ran_from_log_truncated_log_falls_back() {
+        // One completed action (Local stage) followed by a truncated line.
+        let truncated = concat!(
+            r#"{"command_line_args":["buck2","build"],"expanded_command_line_args":["buck2","build"]}"#,
+            "\n",
+            r#"{"Event":{"span_id":100,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"foo-foo-aaaa"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}"#,
+            "\n",
+            r#"{"Event":{"span_id":101,"parent_id":100,"data":{"SpanStart":{"data":{"ExecutorStage":{"stage":{"Local":{"command":["rustc"]}}}}}}}}}"#,
+            "\n",
+            // Truncated line from a cancelled build:
+            r#"{"Event":{"span_id":102,"par"#,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, truncated).unwrap();
+
+        assert!(
+            what_ran_from_log(&log).is_none(),
+            "truncated log must fall back to subprocess"
+        );
     }
 }
 
