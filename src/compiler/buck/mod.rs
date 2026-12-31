@@ -686,7 +686,13 @@ fn build(
         let doctest = doctest_deps.contains(&unit);
         // Documentation goes to cargo's paths by `doc::uplift`.
         let doc = unit.mode.is_doc();
-        if !unit.mode.is_run_custom_build() && !doc && (root || copied || loaded || doctest) {
+        // Artifact deps write to artifact/bin/ (or cdylib/, staticlib/), which
+        // the dependent reads via CARGO_BIN_FILE_* env vars; they must be on disk.
+        let artifact = unit.artifact.is_true();
+        if !unit.mode.is_run_custom_build()
+            && !doc
+            && (root || copied || loaded || doctest || artifact)
+        {
             uplifted.insert(name);
         }
     }
@@ -1796,8 +1802,17 @@ fn export(
         }
         // A script's `OUT_DIR` sits inside its unit's output, beside what it printed.
         let script = unit.mode.is_run_custom_build();
+        // Artifact units write to `artifact/KIND/` (`output_dir`), not `out/`
+        // (`out_dir`). The Rewriter must map the path that actually appears in
+        // `--out-dir`; without this, the action's rustc tries to write its
+        // dep-info to `artifact/bin/<name>.d` which does not exist in the sandbox.
+        let path = if unit.artifact.is_true() {
+            utf8(&runner.files().output_dir(unit))?.to_owned()
+        } else {
+            utf8(&runner.files().out_dir(unit))?.to_owned()
+        };
         out_dirs.push(OutDir {
-            path: utf8(&runner.files().out_dir(unit))?.to_owned(),
+            path,
             unit: name,
             inside: script.then_some(action::SCRIPT_OUT_DIR),
         });
