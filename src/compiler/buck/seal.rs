@@ -19,9 +19,10 @@
 //! Watching is not stopping. `strict` mode instead denies a script
 //! everything it was not given, with `sandbox-exec`, and records nothing.
 //!
-//! macOS and glibc Linux. On macOS the witness does not see inside Apple's
-//! own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim (`witness.c`);
-//! on Linux, not inside statically linked programs (`witness_linux.c`).
+//! macOS and glibc Linux. On macOS with SIP on the witness does not see
+//! inside Apple's own binaries, such as `/bin/sh` and the `/usr/bin/cc` shim
+//! (`witness.c`); with SIP off the fat (arm64 + arm64e) witness does.  On
+//! Linux, not inside statically linked programs (`witness_linux.c`).
 //! `strict` is macOS only.
 //!
 //! Apart from watching, every action is [confined](confinement): on macOS
