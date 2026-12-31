@@ -10,6 +10,7 @@
 //! sharing does nothing.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
@@ -58,9 +59,17 @@ impl Seen {
     }
 }
 
-/// Shares every output file under `art` that `cache` holds. Returns the bytes
-/// now shared that were not before.
-pub(super) fn share(project: &Path, art: &Path, cache: &Path, mode: Mode) -> CargoResult<u64> {
+/// Shares every output file under `art` that `cache` holds, skipping output
+/// directories in `skip` (locally compiled path packages whose outputs are
+/// never in the shared REAPI cache). Returns the bytes now shared that were
+/// not before.
+pub(super) fn share(
+    project: &Path,
+    art: &Path,
+    cache: &Path,
+    mode: Mode,
+    skip: &BTreeSet<PathBuf>,
+) -> CargoResult<u64> {
     let state_path = project.join(STATE);
     let mut seen: BTreeMap<PathBuf, Seen> = fs::read(&state_path)
         .ok()
@@ -76,6 +85,9 @@ pub(super) fn share(project: &Path, art: &Path, cache: &Path, mode: Mode) -> Car
             continue;
         }
         let path = entry.path();
+        if skip.iter().any(|d| path.starts_with(d)) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.len() < MIN_SIZE || seen.get(path) == Some(&Seen::of(&meta)) {
             continue;
@@ -94,6 +106,49 @@ pub(super) fn share(project: &Path, art: &Path, cache: &Path, mode: Mode) -> Car
     paths::create_dir_all(state_path.parent().unwrap())?;
     paths::write(&state_path, serde_json::to_vec(&seen)?)?;
     Ok(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file under a skip directory is not hashed or shared.
+    #[test]
+    fn skip_dirs_are_not_shared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let art = tmp.path().join("art");
+        let cache = tmp.path().join("cache");
+        let project = tmp.path().join("project");
+
+        // Build a large-enough output file so it passes MIN_SIZE.
+        let local_dir = art.join("local_unit");
+        fs::create_dir_all(&local_dir).unwrap();
+        let out_file = local_dir.join("lib.rlib");
+        let content = vec![42u8; (MIN_SIZE + 1) as usize];
+        fs::write(&out_file, &content).unwrap();
+
+        // Put a matching blob in the cache so the file would be shared if
+        // it were examined.
+        let hex = Sha256::new().update(&content).finish_hex();
+        let blob_dir = cache.join("cas").join(&hex[..2]);
+        fs::create_dir_all(&blob_dir).unwrap();
+        fs::write(blob_dir.join(&hex), &content).unwrap();
+
+        fs::create_dir_all(project.join(".bargo")).unwrap();
+
+        // With the output dir in `skip`: nothing is shared.
+        let skipped = {
+            let mut s = BTreeSet::new();
+            s.insert(local_dir.clone());
+            s
+        };
+        let shared = share(&project, &art, &cache, Mode::Clone, &skipped).unwrap();
+        assert_eq!(shared, 0, "skipped local unit should not be shared");
+
+        // Without skip: the file is found in the cache and shared.
+        let shared = share(&project, &art, &cache, Mode::Clone, &BTreeSet::new()).unwrap();
+        assert!(shared > 0, "non-skipped file should be shared from cache");
+    }
 }
 
 /// Replaces `path` by `blob`, in one rename, keeping its permissions.

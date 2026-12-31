@@ -860,7 +860,17 @@ fn build(
             .filter(|_| !ran.is_empty() && failures.is_empty())
         {
             let art = project.join("buck-out/v2/art");
-            let shared = share::share(project, &art, dir, *mode)?;
+            // Output directories of path-package (workspace-member) units:
+            // locally compiled fresh code that is never in the shared REAPI
+            // cache, so hashing those files gains nothing.
+            let skip: BTreeSet<PathBuf> = all
+                .iter()
+                .copied()
+                .filter(|name| units.get(*name).is_some_and(|u| u.is_local()))
+                .filter_map(|name| outputs.get(name)?.out.as_deref())
+                .map(|out| project.join(out))
+                .collect();
+            let shared = share::share(project, &art, dir, *mode, &skip)?;
             tracing::debug!("{shared} bytes of outputs now share the cache's");
         }
 
