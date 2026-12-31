@@ -57,7 +57,6 @@ mod xcrun;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::net::ToSocketAddrs as _;
@@ -448,7 +447,7 @@ pub(crate) fn compile<'gctx>(
         writeln!(gctx.shell().out(), "{msg}")?;
     }
     built?;
-    runner.finish(false)
+    runner.finish(true)
 }
 
 /// The names of the graph's metadata-only actions.
@@ -668,6 +667,8 @@ fn build(
     // Output directories of the uplifted units, which with the scripts are
     // all that is fetched in full.
     let mut root_outputs: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    // Buck-out output dirs for every unit, for dep-info fingerprint translation.
+    let mut saved_buck_outputs: BTreeMap<String, PathBuf> = BTreeMap::new();
     // Scripts already run a second time with newly learned variables.
     let mut rerun = BTreeSet::new();
     // How many times each unit looked at paths not listed for it.
@@ -887,6 +888,14 @@ fn build(
                 return Err(err);
             }
         };
+        // Save output dirs for dep-info fingerprint translation after the loop.
+        if failures.is_empty() {
+            for (name, output) in &outputs {
+                if let Some(out) = &output.out {
+                    saved_buck_outputs.insert(name.clone(), project.join(out));
+                }
+            }
+        }
         break;
     }
     values.clear()?;
@@ -909,6 +918,7 @@ fn build(
     }
     recorder.finish(runner, &units)?;
     print_fixes(runner, fixed)?;
+    populate_dep_info_fingerprints(runner, &units, &saved_buck_outputs)?;
     Ok(reported.unused)
 }
 
@@ -3439,61 +3449,73 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
-        // Dep-info beside the uplifted binary (target/<profile>/<name>.d),
-        // as cargo writes it, so external build systems can detect staleness.
-        // Only the hardlink location gets one: that is what cargo writes.
-        if let Some(hardlink) = &output.hardlink {
-            let dep_built = built.with_extension("d");
-            if dep_built.is_file() {
-                let ws_root = runner.bcx.ws.root();
-                uplift_dep_info(&dep_built, hardlink, ws_root)?;
-            }
+    }
+    Ok(())
+}
+
+/// Translates each local unit's rustc-generated dep-info (`.d` in buck-out)
+/// to cargo's binary fingerprint format at [`fingerprint::dep_info_loc`], so
+/// that [`output_depinfo`] can walk path dependencies and collect build-script
+/// `rerun-if-changed` entries rather than listing only the binary's own sources.
+///
+/// A malformed `.d` file is not silently skipped: a warning is emitted.
+///
+/// [`output_depinfo`]: crate::compiler::output_depinfo
+fn populate_dep_info_fingerprints(
+    runner: &BuildRunner<'_, '_>,
+    units: &BTreeMap<String, &Unit>,
+    buck_outputs: &BTreeMap<String, PathBuf>,
+) -> CargoResult<()> {
+    let ws_root = runner.bcx.ws.root();
+    let build_root = runner.bcx.ws.build_dir().into_path_unlocked();
+    let rustc_cmd = ProcessBuilder::new("rustc");
+    let env_config = runner.bcx.gctx.env_config()?;
+
+    for (name, unit) in units {
+        if unit.mode.is_run_custom_build() {
+            continue;
+        }
+        if !unit.pkg.package_id().source_id().is_path() {
+            continue;
+        }
+        let Some(out_dir) = buck_outputs.get(name) else {
+            continue;
+        };
+        let Some(d_file) = find_rustc_dep_info(out_dir) else {
+            continue;
+        };
+        let cargo_dep_info = runner.files().fingerprint_file_path(unit, "dep-");
+        if let Some(parent) = cargo_dep_info.parent() {
+            paths::create_dir_all(parent)?;
+        }
+        let pkg_root = unit.pkg.root();
+        if let Err(err) = fingerprint::translate_dep_info(
+            &d_file,
+            &cargo_dep_info,
+            ws_root,
+            pkg_root,
+            &build_root,
+            ws_root,
+            &rustc_cmd,
+            true, // allow_package: local path crates include package-relative sources
+            env_config,
+        ) {
+            runner.bcx.gctx.shell().warn(format!(
+                "could not translate dep-info for `{}`: {err:#}",
+                unit.pkg.name()
+            ))?;
         }
     }
     Ok(())
 }
 
-/// Writes `<binary>.d` beside the uplifted binary using the rustc dep-info
-/// written by the action. The rustc file uses relative deps (relative to the
-/// workspace root); we join them with `ws_root` to produce absolute paths,
-/// matching what cargo writes.
-fn uplift_dep_info(dep_built: &Path, hardlink: &Path, ws_root: &Path) -> CargoResult<()> {
-    let rustc_dep = match fingerprint::parse_rustc_dep_info(dep_built) {
-        Ok(d) => d,
-        Err(_) => return Ok(()), // non-fatal: skip if the file is malformed
-    };
-    let target = hardlink
-        .to_str()
-        .ok_or_else(|| anyhow::format_err!("dep-info binary path is not UTF-8"))?;
-    let mut content = format!("{}:", target);
-    for (file, _) in &rustc_dep.files {
-        let abs = if file.is_absolute() {
-            file.clone()
-        } else {
-            ws_root.join(file)
-        };
-        let rendered = abs
-            .to_str()
-            .ok_or_else(|| anyhow::format_err!("dep-info source path is not UTF-8"))?
-            .replace(' ', "\\ ");
-        write!(content, " {rendered}")?;
-    }
-    writeln!(content)?;
-    let dst = hardlink.with_extension("d");
-    if let Some(parent) = dst.parent() {
-        paths::create_dir_all(parent)?;
-    }
-    // Skip the write if the content is unchanged to preserve mtime,
-    // allowing build systems to detect staleness correctly.
-    if dst.is_file() {
-        if let Ok(existing) = paths::read_bytes(&dst) {
-            if existing == content.as_bytes() {
-                return Ok(());
-            }
-        }
-    }
-    paths::write_atomic(dst, content.as_bytes())?;
-    Ok(())
+/// Finds the single rustc-generated `.d` file in `out_dir`, if any.
+fn find_rustc_dep_info(out_dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(out_dir).ok()?;
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("d"))
 }
 
 fn dsym_of(file: &Path) -> PathBuf {

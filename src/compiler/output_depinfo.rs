@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::{BuildRunner, FileFlavor, Unit, fingerprint};
 use crate::util::{CargoResult, internal};
 use cargo_util::paths;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Basically just normalizes a given path and converts it to a string.
 fn render_filename<P: AsRef<Path>>(path: P, basedir: Option<&str>) -> CargoResult<String> {
@@ -65,6 +65,25 @@ fn add_deps_for_unit(
         )? {
             for path in paths.files.into_keys() {
                 deps.insert(path);
+            }
+        } else if unit.pkg.package_id().source_id().is_path() {
+            // The buck2 backend may not have fetched this lib dep's output from
+            // cache (non-uplifted), so its rustc dep-info is unavailable. Walk
+            // the package source for `.rs` files as a conservative approximation;
+            // this may cause false rebuilds but never misses a changed source.
+            warn!(
+                "dep-info not found for `{}`, walking source files",
+                unit.pkg.name()
+            );
+            for entry in walkdir::WalkDir::new(unit.pkg.root())
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_type().is_file()
+                        && e.path().extension().is_some_and(|x| x == "rs")
+                })
+            {
+                deps.insert(entry.path().to_path_buf());
             }
         } else {
             debug!(
