@@ -2465,6 +2465,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Red on NixOS when `bash` is in none of the directories: `rustup`'s
+    /// linker there is a script that starts so.
+    #[test]
+    fn a_script_started_through_env_finds_bash() {
+        let path = std::env::join_paths(SYSTEM_PATH).unwrap();
+        let mut env = std::process::Command::new("/usr/bin/env");
+        let ran = env.args(["bash", "-c", "true"]).env("PATH", path).output();
+        let ran = ran.unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
     #[test]
     fn a_later_denied_ancestor_takes_back_an_allowed_path() {
         let got = allowed(&[
