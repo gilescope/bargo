@@ -192,6 +192,49 @@ So bargo leaves `rustc` alone and fixes the build instead:
   for every member's targets) is keyed by whether it is there, not by what
   it holds: editing one crate does not rerun another's build script.
 
+## Alternatives
+
+Other projects speed up Rust builds too, and several are easier to set up:
+bargo needs buck2 and a cache server. All but `cargo` and `sccache` are new, as
+bargo is. This is how we read them in December 2026; corrections are welcome.
+
+| Project | What it is | Consider it if |
+| ------- | ---------- | -------------- |
+| `cargo` | One `target` directory, by default a checkout's own. | One checkout is all you use, or you want no surprises. |
+| [sccache] | A compiler wrapper with a shared cache, for C and C++ too. Programs, and by default incremental crates, are not cached. | You want something established, or a cache in S3, Redis or GitHub Actions. |
+| [mr boxington] | A compiler wrapper with a shared cache. `cargo` still plans the build. | You want to keep your own `cargo`, with no daemon and no server. |
+| [huacnlee/cargo] | A `cargo` fork. Checkouts share one build directory, which stays under a size limit. | You want sharing with nothing to configure. |
+| [pveierland/cargo] | A `cargo` fork with a local cache of compiled crates, and reports on why a crate was built again. | You use Nix on Linux, or want those reports. |
+| [Subrosa] | A build system of its own, which can try a `cargo` workspace as it is. It reuses passing test results too. | Your tests take longer than your builds. |
+| [rustc-brr] | A patched `rustc` and `cargo` for development builds. It skips crates that an edit cannot affect, and generates code with Cranelift. | You can live with research code for one nightly, and want the fastest rebuild after an edit. |
+
+Why bargo, then:
+
+* **A dependency's code is confined.** Build scripts and proc macros may write
+  only to the build, and on macOS and Linux make no TCP connection. In the
+  others we found that only in Subrosa, for what some of them write. It is no
+  sandbox to rely on yet: see [What is confined](#what-is-confined).
+* **The cache is a standard one.** Any REAPI server will do, on this machine or
+  shared by a team, and programs and proc macros are cached as well as
+  libraries.
+* **It is `cargo`.** The same commands, flags and `Cargo.toml`, released with
+  each `cargo`, and tested with `cargo`'s own test suite.
+* **Your compiler is not touched.** What bargo builds, your `rustc` built.
+
+rustc-brr takes the other road: it makes the compiler do less, where bargo runs
+it less often. Its author measured rebuilds after an edit at 3 to 18 times
+`cargo`'s speed, on one Arm Linux machine, with programs that run slower. bargo
+skips less. An edited comment that moves no line, or a file that only has a new
+time, rebuilds none of the crates above; an edit in a function rebuilds them
+all, as with `cargo`.
+
+[sccache]: https://github.com/mozilla/sccache
+[mr boxington]: https://github.com/jdx/mr-boxington
+[huacnlee/cargo]: https://github.com/huacnlee/cargo
+[pveierland/cargo]: https://github.com/pveierland/cargo
+[Subrosa]: https://github.com/rebasedinc/subrosa
+[rustc-brr]: https://github.com/eisbaw/rustc-brr
+
 [buck2]: https://buck2.build/
 
 ---
