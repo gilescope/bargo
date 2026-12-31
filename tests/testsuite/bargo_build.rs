@@ -6992,8 +6992,8 @@ fn one_checkout_two_homes_each_sees_its_own_result() {
 }
 
 /// A new checkout of the same code under the same HOME still takes the
-/// RECORD and does not rerun the script: the RECORD stores HOME-relative
-/// paths, and they expand to the same key as the first checkout's.
+/// RECORD and does not rerun the script: the RECORD is keyed by HOME so
+/// the second checkout's facts match without the script running again.
 #[cfg(unix)]
 #[cargo_test]
 fn new_checkout_same_home_still_uses_record_without_rerun() {
@@ -7001,14 +7001,14 @@ fn new_checkout_same_home_still_uses_record_without_rerun() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }
-    let setting = paths::root().join("setting");
+    let setting = paths::home().join("setting");
     std::fs::write(&setting, "value\n").unwrap();
 
     let nonce = nonce();
     let script = format!(
         r#"fn main() {{ // {nonce}
             let h = std::env::var("HOME").unwrap();
-            let v = std::fs::read_to_string(format!("{{h}}/../setting"))
+            let v = std::fs::read_to_string(format!("{{h}}/setting"))
                 .unwrap_or_default();
             println!("cargo::rustc-env=S={{}}", v.trim());
         }}"#
@@ -7040,8 +7040,8 @@ fn new_checkout_same_home_still_uses_record_without_rerun() {
 }
 
 /// A script that reads a path determined by XDG_CONFIG_HOME: the path falls
-/// under HOME, so it is stored as HOME-relative in the RECORD and translated
-/// when another user seeds from it. The two builds get different values.
+/// under HOME, so a RECORD entry learned by one user is not reused by another.
+/// Each user runs the script fresh under their own HOME and gets their own value.
 #[cfg(unix)]
 #[cargo_test]
 fn xdg_config_home_path_is_keyed_via_home_expansion() {
@@ -7095,6 +7095,140 @@ fn xdg_config_home_path_is_keyed_via_home_expansion() {
     buck(&p2, "build").env("HOME", &h2).run();
     p2.process(p2.bin("xdg"))
         .with_stdout_data("config-two\n")
+        .run();
+}
+
+/// One checkout, four builds alternating between h1 and h2: each must see
+/// its own result. This exercises that the checkout's own `.bargo/learned.toml`
+/// is correctly scoped per HOME, not shared between users.
+#[cfg(unix)]
+#[cargo_test]
+fn one_checkout_h1_h2_h1_h2_each_sees_its_own_result() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "one\n").unwrap();
+    std::fs::write(h2.join("setting"), "two\n").unwrap();
+
+    let nonce = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("toggle", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"fn main() {{ // {nonce}
+                    let h = std::env::var("HOME").unwrap();
+                    let v = std::fs::read_to_string(format!("{{h}}/setting"))
+                        .unwrap_or_default();
+                    println!("cargo::rustc-env=S={{}}", v.trim());
+                }}"#
+            ),
+        )
+        .file(
+            "src/main.rs",
+            &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+        )
+        .build();
+
+    buck(&p, "build").env("HOME", &h1).run();
+    p.process(p.bin("toggle")).with_stdout_data("one\n").run();
+
+    buck(&p, "build").env("HOME", &h2).run();
+    p.process(p.bin("toggle")).with_stdout_data("two\n").run();
+
+    buck(&p, "build").env("HOME", &h1).run();
+    p.process(p.bin("toggle")).with_stdout_data("one\n").run();
+
+    buck(&p, "build").env("HOME", &h2).run();
+    p.process(p.bin("toggle")).with_stdout_data("two\n").run();
+}
+
+/// A proc macro reads `$HOME/setting` at compile time (a compile_read):
+/// two users sharing a CARGO_HOME must each get the value from their own HOME,
+/// not a cached result built from the other's file.
+#[cfg(unix)]
+#[cargo_test]
+fn compile_read_outside_workspace_is_home_specific() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "one\n").unwrap();
+    std::fs::write(h2.join("setting"), "two\n").unwrap();
+
+    let nonce = nonce();
+    // A proc macro that reads $HOME/setting at compile time and embeds the value.
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    r#"[package]
+name = "homeread"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+getter = {{ path = "getter" }}
+"#
+                ),
+            )
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", getter::get!()); }} // {nonce}"#),
+            )
+            .file(
+                "getter/Cargo.toml",
+                r#"[package]
+name = "getter"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+"#,
+            )
+            .file(
+                "getter/src/lib.rs",
+                &format!(
+                    r#"// {nonce}
+#[proc_macro]
+pub fn get(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+    let h = std::env::var("HOME").unwrap();
+    let v = std::fs::read_to_string(format!("{{h}}/setting"))
+        .unwrap_or_else(|_| "missing\n".into());
+    let v = v.trim();
+    format!("{{v:?}}").parse().unwrap()
+}}
+"#
+                ),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    let p2 = package("p2");
+
+    buck(&p1, "build").env("HOME", &h1).run();
+    p1.process(p1.bin("homeread"))
+        .with_stdout_data("one\n")
+        .run();
+
+    // h2: same CARGO_HOME — must get "two", not a cached "one".
+    buck(&p2, "build").env("HOME", &h2).run();
+    p2.process(p2.bin("homeread"))
+        .with_stdout_data("two\n")
         .run();
 }
 
