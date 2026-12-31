@@ -195,7 +195,10 @@ fn list(dir: &Path, excluded: &[PathBuf]) -> CargoResult<BTreeMap<String, Entry>
 /// etc.). Conservative fallback for dep-info when the rustc `.d` file is
 /// not available (cache-hit units).
 pub(super) fn source_files(dir: &Path) -> CargoResult<Vec<PathBuf>> {
-    Ok(list(dir, &[])?.into_keys().map(|rel| dir.join(rel)).collect())
+    Ok(list(dir, &[])?
+        .into_keys()
+        .map(|rel| dir.join(rel))
+        .collect())
 }
 
 /// Whether `path`, relative to the package, is the build's rather than source.
