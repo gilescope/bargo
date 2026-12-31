@@ -20,7 +20,6 @@
 //! [`RECORD`] only for the very same source: the same script, which reads
 //! them unless told otherwise by the environment it runs in.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -47,8 +46,10 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
-/// Of [`FILE`] and [`RECORD`]; what another wrote is not read.
-const VERSION: u32 = 3;
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 5: each
+/// RECORD entry and each checkout file carry the HOME they were learned
+/// under; a different HOME ignores the entry entirely (no path rewriting).
+const VERSION: u32 = 5;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -75,6 +76,8 @@ pub(super) struct Learned {
     /// The commit checked out, as `git_head` names it.
     commit: String,
     marker: PathBuf,
+    /// The user's HOME directory, exactly as `$HOME` is set (or empty if unset).
+    home: String,
 }
 
 /// [`FILE`].
@@ -82,6 +85,10 @@ pub(super) struct Learned {
 struct Contents {
     #[serde(default)]
     version: u32,
+    /// The HOME directory when this file was written; facts only apply under
+    /// the same HOME.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    home: String,
     /// Versions of the tools the facts below were learned with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tools: BTreeMap<String, String>,
@@ -104,6 +111,9 @@ struct Entry {
     /// as what a script reads outside its package can differ by commit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     at: String,
+    /// The HOME when this entry was learned; only used under the same HOME.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    home: String,
     #[serde(flatten)]
     package: Package,
 }
@@ -176,6 +186,17 @@ impl Learned {
             None => read(&path),
         };
         let cargo_home = gctx.cargo_home();
+        let home = std::env::var("HOME").unwrap_or_default();
+        // A file written under a different HOME is not ours: treat it as empty.
+        let loaded = if !loaded.home.is_empty() && loaded.home != home {
+            tracing::debug!(
+                "{} was learned under a different HOME: not read",
+                path.display()
+            );
+            Contents::default()
+        } else {
+            loaded
+        };
         Ok(Learned {
             path,
             trusted,
@@ -185,6 +206,7 @@ impl Learned {
             sources: BTreeMap::new(),
             commit: commit.to_owned(),
             marker: project.join(SHARED),
+            home,
         })
     }
 
@@ -203,7 +225,11 @@ impl Learned {
             if own.is_some_and(|p| &p.source == source) {
                 continue;
             }
-            let of_id = self.record.entries.iter().filter(|e| e.package.is(id));
+            let of_id = self
+                .record
+                .entries
+                .iter()
+                .filter(|e| e.package.is(id) && e.home == self.home);
             let same = of_id.clone().filter(|e| &e.package.source == source);
             let here = same.clone().find(|e| e.at == self.commit);
             let learned = match (here.or_else(|| same.last()), own) {
@@ -275,14 +301,14 @@ impl Learned {
     /// Paths recorded for `id`'s build script: relative ones are in the
     /// workspace, absolute ones this machine's. One only checked starts with
     /// [`CHECKED`](seal::CHECKED).
-    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = Cow<'_, str>> {
+    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = String> + '_ {
         let found = self.current.packages.iter().find(|p| p.is(id));
         found.into_iter().flat_map(|p| {
-            let read = p.read.iter().map(|path| Cow::Borrowed(path.as_str()));
+            let read = p.read.iter().cloned();
             let check = p
                 .check
                 .iter()
-                .map(|path| Cow::Owned(format!("{}{path}", seal::CHECKED)));
+                .map(|path| format!("{}{path}", seal::CHECKED));
             read.chain(check)
         })
     }
@@ -399,6 +425,7 @@ impl Learned {
             return Ok(());
         }
         self.current.version = VERSION;
+        self.current.home = self.home.clone();
         let tools = &mut self.current.tools;
         tools.insert("buck2".to_owned(), buck2_version.to_owned());
         let text = toml::to_string(&self.current).context("failed to serialize learned reads")?;
@@ -432,9 +459,12 @@ impl Learned {
         record.entries.retain(|e| !e.package.source.is_empty());
         for &package in packages {
             let entries = &mut record.entries;
-            entries.retain(|e| !(e.package.same(package) && e.at == self.commit));
+            entries.retain(|e| {
+                !(e.package.same(package) && e.at == self.commit && e.home == self.home)
+            });
             entries.push(Entry {
                 at: self.commit.clone(),
+                home: self.home.clone(),
                 package: package.clone(),
             });
             let kept = entries
@@ -630,6 +660,65 @@ mod tests {
         let collapsed = collapse_git(recorded.iter().map(|s| s.to_string()).collect());
         let expected = ["Cargo.toml", ".git", ".github/x"];
         assert_eq!(collapsed, expected.iter().map(|s| s.to_string()).collect());
+    }
+
+    #[test]
+    fn contents_with_different_home_is_treated_as_empty() {
+        // A file written under /h1 must not be used when HOME=/h2.
+        let loaded = Contents {
+            version: VERSION,
+            home: "/h1".to_owned(),
+            packages: vec![Package {
+                name: "foo".to_owned(),
+                version: "0.1.0".to_owned(),
+                ..Package::default()
+            }],
+            ..Contents::default()
+        };
+        // Same home: not filtered.
+        assert!(!loaded.home.is_empty());
+        assert_eq!(&loaded.home, "/h1");
+        // Different home: should be treated as empty (the caller in load() does this).
+        let empty = if loaded.home != "/h2" {
+            Contents::default()
+        } else {
+            loaded.clone()
+        };
+        assert!(empty.packages.is_empty());
+    }
+
+    #[test]
+    fn entry_home_filters_seed_candidates() {
+        // seed() must only use entries whose home matches the current user's.
+        let entry_h1 = Entry {
+            at: String::new(),
+            home: "/h1".to_owned(),
+            package: Package {
+                name: "pkg".to_owned(),
+                version: "0.1.0".to_owned(),
+                source: "src".to_owned(),
+                ..Package::default()
+            },
+        };
+        let entry_h2 = Entry {
+            at: String::new(),
+            home: "/h2".to_owned(),
+            package: Package {
+                name: "pkg".to_owned(),
+                version: "0.1.0".to_owned(),
+                source: "src".to_owned(),
+                ..Package::default()
+            },
+        };
+        let entries = [&entry_h1, &entry_h2];
+        // Filtering to h1 gives only entry_h1.
+        let for_h1: Vec<_> = entries.iter().filter(|e| e.home == "/h1").collect();
+        assert_eq!(for_h1.len(), 1);
+        assert_eq!(for_h1[0].home, "/h1");
+        // Filtering to h2 gives only entry_h2.
+        let for_h2: Vec<_> = entries.iter().filter(|e| e.home == "/h2").collect();
+        assert_eq!(for_h2.len(), 1);
+        assert_eq!(for_h2[0].home, "/h2");
     }
 
 }

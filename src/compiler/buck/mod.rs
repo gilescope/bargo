@@ -2254,7 +2254,7 @@ fn export(
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
             let (mark, path) = match seal::checked(&path) {
                 Some(bare) => (seal::CHECKED.to_string(), bare.to_owned()),
-                None => (String::new(), path.into_owned()),
+                None => (String::new(), path),
             };
             let path = path.as_str();
             // Only checked: keyed by what kind of thing is there, not what
