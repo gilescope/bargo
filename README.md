@@ -43,7 +43,8 @@ included. For another, `rustup run nightly bargo build`.
 | Windows  | `x86_64`, `aarch64`         | yes                          |
 | macOS    | `aarch64`                   | only that it builds and runs |
 
-On NixOS it does not work yet.
+On NixOS it is tried by hand, not by CI, and needs `programs.nix-ld.enable`, as
+other programs built elsewhere do.
 
 [Releases]: https://github.com/gilescope/bargo/releases
 [buck2's releases]: https://github.com/facebook/buck2/releases/tag/2026-12-01
@@ -153,6 +154,9 @@ A build alone has a job per core, or its `-j`. All your builds that run at
 once have half as many jobs again as there are cores between them: each has an
 equal share, and what one has no use for goes to the others. A build always has
 one job, so none waits for another to end.
+
+In one checkout, as with `cargo`, builds of the same profile take turns, and a
+dev and a release build do not.
 
 `BARGO_MACHINE_JOBS=12` sets how many they have between them, and `off` leaves
 each its own `-j`. The tests that `bargo test` runs do not count. Builds with

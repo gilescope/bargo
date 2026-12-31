@@ -71,7 +71,19 @@ pub(super) const HOME_FILE: &str = ".bargo/home";
 pub(super) const TOOL: &str = "@PATH@";
 /// What an action's PATH holds besides its tools: the system's, which every
 /// action may run without them being learned.
+#[cfg(not(target_os = "linux"))]
 pub(super) const SYSTEM_PATH: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+/// As elsewhere, and where NixOS keeps its own: it has only `env` and `sh` in
+/// the usual ones. Named on every Linux, so that an action's PATH is the same
+/// on each.
+#[cfg(target_os = "linux")]
+pub(super) const SYSTEM_PATH: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/run/current-system/sw/bin",
+];
 /// MSVC's environment per target, which bargo finds before the build and a
 /// confined action on Windows is given: see `write_msvc`.
 pub(super) const MSVC_FILE: &str = ".bargo/msvc.toml";
@@ -833,7 +845,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 let (key, sealed) = pair
                     .split_once('=')
                     .context("--sealed-env needs KEY=SEALED")?;
-                let value = super::secret_env::unseal(Path::new(project), key, sealed)?;
+                let value = super::secret_env::unseal(projects(Path::new(project)), key, sealed)?;
                 env.push((key.to_owned(), value));
             }
             Some("--apply") => {
@@ -1036,7 +1048,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         let real = Path::new(project).canonicalize();
         let real = real.with_context(|| format!("failed to resolve `{project}`"))?;
         for project in [real.as_path(), Path::new(project)] {
-            let sealed = super::secret_env::dir(project);
+            let sealed = super::secret_env::dir(projects(project));
             let sealed = sealed
                 .to_str()
                 .context("bargo's project path is not UTF-8")?;
@@ -1518,9 +1530,14 @@ fn sandbox_exec() -> bool {
 pub(super) const CONFINED_NOTE: &str = "\nnote: bargo ran it without the network, and able to \
                                         write only to the build's own directories\n";
 
+/// The directory of every profile's project, `project` among them.
+pub(super) fn projects(project: &Path) -> &Path {
+    project.parent().unwrap_or(project)
+}
+
 /// Where a confined action may write, for [`seal::confinement`], in order,
 /// later rules winning: the system's temporary directory; the workspace when
-/// `fixing` it, but not its repository; never bargo's project, whose files
+/// `fixing` it, but not its repository; never bargo's projects, whose files
 /// start every action, except buck2's outputs, its scratch and per-action
 /// temporary directories among them.
 fn write_rules(project: &str, fixing: Option<&str>) -> CargoResult<Vec<Write>> {
@@ -1539,7 +1556,7 @@ fn write_rules(project: &str, fixing: Option<&str>) -> CargoResult<Vec<Write>> {
         writes.push(Write::Allow(resolve(workspace)?));
         writes.push(Write::Deny(resolve(&workspace.join(".git"))?));
     }
-    writes.push(Write::Deny(resolve(project)?));
+    writes.push(Write::Deny(resolve(projects(project))?));
     writes.push(Write::Allow(resolve(&project.join("buck-out"))?));
     writes.dedup();
     Ok(writes)
@@ -2437,10 +2454,31 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    /// Another profile's project starts that profile's actions.
+    #[test]
+    fn fixing_the_workspace_writes_no_profile_s_project() {
+        let dir = temp("profiles");
+        for made in [
+            "src",
+            "target/bargo/debug/buck-out",
+            "target/bargo/release/.bargo",
+        ] {
+            std::fs::create_dir_all(dir.join(made)).unwrap();
+        }
+        let project = dir.join("target/bargo/debug");
+        let writes = write_rules(project.to_str().unwrap(), dir.to_str()).unwrap();
+        let got = allowed(&writes);
+        let may = |path: &str| got.iter().any(|ok| dir.join(path).starts_with(ok));
+        assert!(may("src") && may("target/bargo/debug/buck-out"), "{got:?}");
+        assert!(!may("target/bargo/release"), "{got:?}");
+        assert!(!may("target/bargo/debug/.bargo"), "{got:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_project_under_the_temporary_directory_keeps_bargo_s_files_out() {
         let dir = temp("project-in-tmp");
-        let project = dir.join("target/bargo");
+        let project = dir.join("target/bargo/debug");
         std::fs::create_dir_all(project.join(".bargo")).unwrap();
         std::fs::create_dir_all(project.join("buck-out")).unwrap();
         let writes = write_rules(project.to_str().unwrap(), None).unwrap();
@@ -2465,6 +2503,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Red on NixOS when `bash` is in none of the directories: `rustup`'s
+    /// linker there is a script that starts so.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_started_through_env_finds_bash() {
+        let path = std::env::join_paths(SYSTEM_PATH).unwrap();
+        let mut env = std::process::Command::new("/usr/bin/env");
+        let ran = env.args(["bash", "-c", "true"]).env("PATH", path).output();
+        let ran = ran.unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
     #[test]
     fn a_later_denied_ancestor_takes_back_an_allowed_path() {
         let got = allowed(&[
@@ -2478,9 +2532,9 @@ mod tests {
     fn a_missing_path_is_denied_by_its_real_name() {
         let dir = temp("missing");
         let named = std::env::temp_dir().join(dir.file_name().unwrap());
-        let writes = write_rules(named.join("target/bargo").to_str().unwrap(), None).unwrap();
-        let project = dir.join("target/bargo");
-        let denied = Write::Deny(project.to_str().unwrap().to_owned());
+        let writes = write_rules(named.join("target/bargo/debug").to_str().unwrap(), None).unwrap();
+        let projects = dir.join("target/bargo");
+        let denied = Write::Deny(projects.to_str().unwrap().to_owned());
         assert!(writes.contains(&denied), "{writes:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
