@@ -831,7 +831,7 @@ mod tests {
     #[test]
     fn a_package_named_as_what_is_skipped_is_listed() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(SKIPPED[0]);
+        let dir = tmp.path().join(super::SKIPPED[0]);
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("lib.rs"), "code").unwrap();
         assert!(walk(&dir, "", &[]).unwrap().contains_key("lib.rs"));
