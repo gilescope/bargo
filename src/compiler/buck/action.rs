@@ -250,7 +250,12 @@ pub(super) fn now() -> f64 {
 
 /// A token from the build's jobserver, given back when dropped.
 struct Token {
-    pipe: std::fs::File,
+    // Two separate fds from the same FIFO: `from_raw_fd` on each side is safe
+    // only when they differ (closing the same fd twice aborts with "IO Safety
+    // violation").  Both are O_RDWR on the FIFO; children use `read_pipe` to
+    // take further tokens and `write_pipe` to return them.
+    read_pipe: std::fs::File,
+    write_pipe: std::fs::File,
     byte: u8,
 }
 
@@ -263,21 +268,33 @@ impl Token {
         if !cfg!(unix) || !path.exists() {
             return Ok(None);
         }
-        let mut pipe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("failed to open the jobserver `{}`", path.display()))?;
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("failed to open the jobserver `{}`", path.display()))
+        };
+        // Open twice: two distinct fds from the same FIFO, so callers that
+        // wrap each with `from_raw_fd` do not double-close.
+        let mut read_pipe = open()?;
+        let write_pipe = open()?;
         #[cfg(unix)]
         if let Some(unit) = unit
             && let Some(byte) = super::priority::take(project, unit)?
         {
-            return Ok(Some(Token { pipe, byte }));
+            return Ok(Some(Token {
+                read_pipe,
+                write_pipe,
+                byte,
+            }));
         }
         let mut byte = [0];
-        std::io::Read::read_exact(&mut pipe, &mut byte).context("failed to take a job token")?;
+        std::io::Read::read_exact(&mut read_pipe, &mut byte)
+            .context("failed to take a job token")?;
         Ok(Some(Token {
-            pipe,
+            read_pipe,
+            write_pipe,
             byte: byte[0],
         }))
     }
@@ -288,11 +305,14 @@ impl Token {
     #[cfg(unix)]
     fn makeflags(&self) -> CargoResult<String> {
         use std::os::fd::AsRawFd as _;
-        rustix::io::fcntl_setfd(&self.pipe, rustix::io::FdFlags::empty())
-            .context("failed to let the jobserver be inherited")?;
-        let fd = self.pipe.as_raw_fd();
+        rustix::io::fcntl_setfd(&self.read_pipe, rustix::io::FdFlags::empty())
+            .context("failed to let the jobserver read end be inherited")?;
+        rustix::io::fcntl_setfd(&self.write_pipe, rustix::io::FdFlags::empty())
+            .context("failed to let the jobserver write end be inherited")?;
+        let r = self.read_pipe.as_raw_fd();
+        let w = self.write_pipe.as_raw_fd();
         Ok(format!(
-            "-j --jobserver-fds={fd},{fd} --jobserver-auth={fd},{fd}"
+            "-j --jobserver-fds={r},{w} --jobserver-auth={r},{w}"
         ))
     }
 
@@ -314,7 +334,7 @@ impl Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
-        let _ = self.pipe.write_all(&[self.byte]);
+        let _ = self.write_pipe.write_all(&[self.byte]);
     }
 }
 
