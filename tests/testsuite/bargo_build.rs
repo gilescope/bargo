@@ -628,6 +628,192 @@ fn dep_info_kept_does_not_name_the_checkout() {
     assert!(named.is_empty(), "dep-info naming {root}: {named:#?}");
 }
 
+/// cargo writes `target/<profile>/<name>.d` beside each uplifted binary so
+/// external build systems can tell when to re-run cargo. bargo must do the
+/// same: absence of the file means e.g. CMake re-runs cargo on every build.
+#[cargo_test]
+fn dep_info_d_file_is_uplifted_beside_the_binary() {
+    require_buck!();
+    let p = workspace("depinfo-uplifted", "7").build();
+    buck(&p, "build").run();
+
+    let d = p.root().join("target/debug/app.d");
+    assert!(d.exists(), "missing dep-info file: {}", d.display());
+
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+    // Makefile-style: `target: dep1 dep2`; the target is the binary path.
+    let binary = p.root().join("target/debug/app");
+    assert!(
+        content.starts_with(binary.to_str().unwrap()),
+        ".d file should start with the binary path\n  binary: {}\n  content: {}",
+        binary.display(),
+        content.trim(),
+    );
+    // The source file should appear in the deps.
+    let main_rs = p.root().join("app/src/main.rs");
+    assert!(
+        content.contains(main_rs.to_str().unwrap()),
+        ".d file should list main.rs\n  expected: {}\n  content: {}",
+        main_rs.display(),
+        content.trim(),
+    );
+}
+
+/// cargo's `output_depinfo` walks path deps and build script `rerun-if-changed`
+/// entries. Without it, `make` can miss an edit in a library or a generated
+/// header. bargo must include them too: lib sources and rerun-if-changed paths.
+#[cargo_test]
+fn dep_info_includes_path_dep_sources_and_build_script_rerun_if_changed() {
+    require_buck!();
+    let p = project()
+        .at("dep-info-full")
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                resolver = "3"
+                members = ["app", "mylib"]
+            "#,
+        )
+        .file(
+            "app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [dependencies]
+                mylib = { path = "../mylib" }
+            "#,
+        )
+        .file(
+            "app/src/main.rs",
+            r#"fn main() { println!("{}", mylib::greeting()); }"#,
+        )
+        .file(
+            "mylib/Cargo.toml",
+            r#"
+                [package]
+                name = "mylib"
+                version = "0.1.0"
+                edition = "2024"
+                build = "build.rs"
+            "#,
+        )
+        .file(
+            "mylib/src/lib.rs",
+            r#"pub fn greeting() -> &'static str { "hello" }"#,
+        )
+        .file(
+            "mylib/build.rs",
+            r#"fn main() { println!("cargo:rerun-if-changed=src/greeting.h"); }"#,
+        )
+        .file("mylib/src/greeting.h", "// placeholder header")
+        .build();
+
+    buck(&p, "build").run();
+
+    let d = p.root().join("target/debug/app.d");
+    assert!(d.exists(), "missing dep-info file: {}", d.display());
+
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+
+    let main_rs = p.root().join("app/src/main.rs").display().to_string();
+    assert!(
+        content.contains(&main_rs),
+        ".d must contain app/src/main.rs\n  content: {content}",
+    );
+    // path dep library sources
+    let lib_rs = p.root().join("mylib/src/lib.rs").display().to_string();
+    assert!(
+        content.contains(&lib_rs),
+        ".d must contain mylib/src/lib.rs (path dep sources)\n  content: {content}",
+    );
+    // build script rerun-if-changed
+    let header = p.root().join("mylib/src/greeting.h").display().to_string();
+    assert!(
+        content.contains(&header),
+        ".d must contain mylib/src/greeting.h (rerun-if-changed)\n  content: {content}",
+    );
+}
+
+/// When sources are updated and the new version is in the shared cache, a
+/// checkout that last built the OLD version must still produce a `.d` that
+/// names the newly added module — not the stale fingerprint from that old
+/// local build.
+#[cargo_test]
+fn dep_info_updated_after_adding_source_on_cache_hit() {
+    require_buck!();
+    let n = nonce() % 1_000_000_000;
+    // Both checkouts use the same nonce so their action hashes agree once
+    // sources match.
+    let initial = format!("pub fn greeting() -> u32 {{ {n} }}");
+    let updated = format!("pub mod extra;\npub fn greeting() -> u32 {{ {n} }}");
+    let extra = "pub fn extra() {}";
+    let workspace = |name: &str, lib: &str, with_extra: bool| {
+        let mut b = project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                r#"[workspace]
+resolver = "3"
+members = ["app", "mylib"]
+"#,
+            )
+            .file(
+                "app/Cargo.toml",
+                r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+mylib = { path = "../mylib" }
+"#,
+            )
+            .file(
+                "app/src/main.rs",
+                r#"fn main() { println!("{}", mylib::greeting()); }"#,
+            )
+            .file(
+                "mylib/Cargo.toml",
+                r#"[package]
+name = "mylib"
+version = "0.1.0"
+edition = "2024"
+"#,
+            )
+            .file("mylib/src/lib.rs", lib);
+        if with_extra {
+            b = b.file("mylib/src/extra.rs", extra);
+        }
+        b.build()
+    };
+
+    // Checkout A: initial build — mylib compiled locally, fingerprint written.
+    let a = workspace("dep-info-stale-a", &initial, false);
+    buck(&a, "build").run();
+
+    // Checkout B: build with updated sources — mylib compiled fresh with extra.rs;
+    // the new version lands in the shared cache.
+    let b = workspace("dep-info-stale-b", &updated, true);
+    buck(&b, "build").run();
+
+    // Bring A's sources up to match B exactly (same content = same action hash).
+    std::fs::write(a.root().join("mylib/src/lib.rs"), &updated).unwrap();
+    std::fs::write(a.root().join("mylib/src/extra.rs"), extra).unwrap();
+
+    // Build A again — mylib should be a cache hit from B; .d must include extra.rs.
+    buck(&a, "build").run();
+
+    let d = a.root().join("target/debug/app.d");
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+    let extra_path = a.root().join("mylib/src/extra.rs").display().to_string();
+    assert!(
+        content.contains(&extra_path),
+        ".d must include extra.rs after cache hit with updated sources\nactual .d:\n{content}",
+    );
+}
+
 /// The object files rustc leaves beside a library on macOS hold nothing
 /// its rlib does not: binaries name the rlib's members, and an executable
 /// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
@@ -5713,15 +5899,24 @@ fn plus_toolchain_is_handed_to_rustup() {
         .run();
 }
 
-/// Under its own name bargo is cargo, which rustup's proxy runs: `+` is
-/// cargo's error, as upstream's tests expect.
+/// `bargo +no-such-toolchain build` hands the toolchain to rustup and rustup
+/// says the toolchain is not installed - not cargo's "no such command" error.
+/// This tests with and without rustup.
 #[cargo_test]
-fn plus_toolchain_is_cargo_s_error_under_bargo_s_name() {
+fn plus_toolchain_under_bargo_s_name_goes_to_rustup() {
     let p = workspace("foo", "15").build();
-    p.cargo("+bargo-no-such-toolchain build")
-        .with_status(101)
-        .with_stderr_contains("[..]no such command: `+bargo-no-such-toolchain`[..]")
-        .run();
+    if have_rustup() {
+        // rustup is on PATH: it should say the toolchain is not installed.
+        p.cargo("+bargo-no-such-toolchain build")
+            .with_stderr_contains("[..]bargo-no-such-toolchain[..]")
+            .with_status(1)
+            .run();
+    } else {
+        // No rustup: rustup is not found; the error comes from the OS.
+        p.cargo("+bargo-no-such-toolchain build")
+            .with_status(101)
+            .run();
+    }
 }
 
 /// The proxy runs cargo with RUSTUP_TOOLCHAIN set, which nested cargo and

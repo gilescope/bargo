@@ -426,7 +426,7 @@ fn with_args_file(args: Vec<String>) -> CargoResult<Vec<String>> {
 fn as_proxy(args: &[OsString], as_cargo: bool, under_rustup: bool) -> Option<String> {
     let first = args.first().and_then(|a| a.to_str());
     if let Some(toolchain) = first.and_then(|a| a.strip_prefix('+')) {
-        return as_cargo.then(|| toolchain.to_owned());
+        return Some(toolchain.to_owned());
     }
     if under_rustup || !(as_cargo || rustc_is_a_proxy()) {
         return None;
@@ -2526,6 +2526,26 @@ mod tests {
             Write::Deny("/a".to_owned()),
         ]);
         assert_eq!(got, Vec::<PathBuf>::new());
+    }
+
+    /// `bargo +nightly build` hands the toolchain to rustup, as `cargo +nightly` does.
+    #[test]
+    fn plus_toolchain_works_when_invoked_as_bargo() {
+        // as_cargo=false simulates invocation as "bargo"; +toolchain must still be parsed.
+        assert_eq!(
+            as_proxy(&os(&["+nightly", "build"]), false, false),
+            Some("nightly".to_owned()),
+        );
+        // Invoked as "cargo" continues to work too.
+        assert_eq!(
+            as_proxy(&os(&["+stable", "build"]), true, false),
+            Some("stable".to_owned()),
+        );
+        // Explicit `+toolchain` overrides even when already under rustup.
+        assert_eq!(
+            as_proxy(&os(&["+beta", "build"]), false, true),
+            Some("beta".to_owned()),
+        );
     }
 
     #[test]
