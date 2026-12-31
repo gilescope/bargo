@@ -8268,3 +8268,34 @@ fn artifact_bin_dep_compiles() {
         .expect("bar binary must be at artifact/bin/bar");
     assert!(artifact_dir.is_file());
 }
+
+/// The jobserver passed via `CARGO_MAKEFLAGS` must have distinct read and write
+/// file descriptors.  Before the fix, `--jobserver-auth=N,N` (same fd) caused
+/// programs like cargo's own test that call `from_raw_fd` on each side to
+/// close the same fd twice and abort ("IO Safety violation").
+#[cargo_test]
+fn jobserver_distinct_fds() {
+    require_buck!();
+    let p = project()
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let flags = std::env::var("CARGO_MAKEFLAGS")
+                        .expect("CARGO_MAKEFLAGS must be set by bargo");
+                    for arg in flags.split_whitespace() {
+                        if let Some(auth) = arg.strip_prefix("--jobserver-auth=") {
+                            if let Some((r, w)) = auth.split_once(',') {
+                                let r: i32 = r.parse().expect("r must be an integer");
+                                let w: i32 = w.parse().expect("w must be an integer");
+                                assert_ne!(r, w, "read fd ({r}) and write fd ({w}) must differ");
+                            }
+                        }
+                    }
+                }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    buck(&p, "check -j2").run();
+}
