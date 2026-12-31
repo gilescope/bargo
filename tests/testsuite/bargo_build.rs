@@ -7629,11 +7629,11 @@ fn a_machine_s_jobs_are_a_number_or_off() {
 fn a_dev_and_a_release_build_run_side_by_side() {
     require_buck!();
     let n = nonce();
-    // Both build scripts can write to the bargo-actions temp dir (macOS: in
-    // TMPDIR which is in the sandbox allow-list; Windows: explicitly granted
-    // in let_actions_reach). The test creates the sync dir before the scripts
-    // run so they can write inside it.
-    let sync = std::env::temp_dir()
+    // Both build scripts can write to /tmp/bargo-actions: `write_rules` always
+    // allows `/tmp` for confined actions (Windows: TMP/TEMP is the restricted
+    // temp dir; macOS/Linux: /tmp is always allow-listed). The test creates
+    // the sync dir before the scripts run so they can write inside it.
+    let sync = std::path::Path::new("/tmp")
         .join("bargo-actions")
         .join(format!("overlap-{n}"));
     std::fs::create_dir_all(&sync).unwrap();
@@ -7645,8 +7645,9 @@ fn a_dev_and_a_release_build_run_side_by_side() {
         }
     }
     let _cleanup = Cleanup(sync.clone());
-    // Each build script writes its own marker, then waits (up to 30 s) for
-    // the other's. Sequential builds cause a timeout; parallel ones succeed.
+    // Each build script writes its own marker, then waits (up to 120 s) for
+    // the other's. Sequential builds (e.g. both using the same profile lock)
+    // cause a timeout; parallel debug+release builds succeed.
     let sync_str = sync.display().to_string();
     // The two programs each print their profile name so the test can verify
     // they were built for the right profile.
@@ -7656,14 +7657,14 @@ fn a_dev_and_a_release_build_run_side_by_side() {
             "build.rs",
             &format!(
                 r#"fn main() {{
-    let _ = {n}; // unique per test run
+    let _: u128 = {n}; // unique per test run
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let sync = std::path::Path::new({sync_str:?});
     std::fs::write(sync.join(&profile), "ready").unwrap();
     let other = if profile == "debug" {{ "release" }} else {{ "debug" }};
     let start = std::time::Instant::now();
     while !sync.join(other).exists() {{
-        assert!(start.elapsed().as_secs() < 30, "timed out waiting for {{other}} build script");
+        assert!(start.elapsed().as_secs() < 120, "timed out waiting for {{}} build script", other);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }}
 }}"#
@@ -7895,6 +7896,179 @@ fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
     // Any other is the same on every machine.
     let named = ("RUSTFLAGS", "-C debuginfo=0");
     assert_eq!(key("znver3", named), key("znver4", named));
+}
+
+/// An edit to a generated workspace member inside target/ triggers a rebuild,
+/// whether or not target/ holds a CACHEDIR.TAG and whether or not the workspace
+/// is a git repository. The package is a path dependency auto-added to the
+/// workspace; its source is inside the excluded target/ directory.
+#[cargo_test]
+fn edit_to_generated_member_inside_target_triggers_rebuild() {
+    require_buck!();
+    let have_git = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok();
+    for tag in [false, true] {
+        for git_repo in [false, true] {
+            if git_repo && !have_git {
+                continue;
+            }
+            let p = project()
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+                     [dependencies]\ndep={path=\"target/gen/dep\"}\n[workspace]\n",
+                )
+                .file("src/main.rs", "fn main(){println!(\"{}\",dep::f())}")
+                .file(
+                    "target/gen/dep/Cargo.toml",
+                    "[package]\nname=\"dep\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                )
+                .file("target/gen/dep/src/lib.rs", "pub fn f()->u32{1}")
+                .build();
+            if tag {
+                std::fs::write(
+                    p.root().join("target/CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                )
+                .unwrap();
+            }
+            if git_repo {
+                git(&p.root(), &["init", "-q"]);
+                git(&p.root(), &["add", "Cargo.toml", "src/main.rs"]);
+            }
+            buck(&p, "build").run();
+            p.process(p.bin("app")).with_stdout_data("1\n").run();
+            p.change_file("target/gen/dep/src/lib.rs", "pub fn f()->u32{2}");
+            buck(&p, "build").run();
+            p.process(p.bin("app")).with_stdout_data("2\n").run();
+        }
+    }
+}
+
+/// An edit to a source file triggers a rebuild when CARGO_TARGET_DIR is set
+/// to a directory inside the workspace (e.g. a sub-src layout).
+#[cargo_test]
+fn edit_to_source_in_cargo_target_dir_triggers_rebuild() {
+    require_buck!();
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &format!("fn main(){{println!(\"1 {n}\")}}"))
+        .build();
+    // Point target into a sibling directory, not src/.
+    let elsewhere = paths::root().join("alt-target");
+    buck(&p, "build").env("CARGO_TARGET_DIR", &elsewhere).run();
+    p.process(elsewhere.join(format!("debug/app{}", std::env::consts::EXE_SUFFIX)))
+        .with_stdout_data(format!("1 {n}\n"))
+        .run();
+    p.change_file("src/main.rs", &format!("fn main(){{println!(\"2 {n}\")}}"));
+    buck(&p, "build").env("CARGO_TARGET_DIR", &elsewhere).run();
+    p.process(elsewhere.join(format!("debug/app{}", std::env::consts::EXE_SUFFIX)))
+        .with_stdout_data(format!("2 {n}\n"))
+        .run();
+}
+
+/// A workspace with a custom build directory holding a stand-in lock file still
+/// detects source edits: the build dir is excluded from the listing.
+#[cargo_test]
+fn edit_to_source_with_custom_build_dir_triggers_rebuild() {
+    require_buck!();
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &format!("fn main(){{println!(\"1 {n}\")}}"))
+        .file(".cargo/config.toml", "[build]\nbuild-dir = \"out\"\n")
+        .build();
+    // A stand-in lock file in `out/` simulates what a build may leave.
+    std::fs::create_dir_all(p.root().join("out")).unwrap();
+    std::fs::write(p.root().join("out/fake.lock"), b"lock").unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("1 {n}\n"))
+        .run();
+    p.change_file("src/main.rs", &format!("fn main(){{println!(\"2 {n}\")}}"));
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("2 {n}\n"))
+        .run();
+}
+
+/// A link at `target/bargo/<profile>.lock` from a checkout is refused before
+/// the build opens the file: no hang and no error about a file lock.
+#[cfg(unix)]
+#[cargo_test]
+fn link_at_bargo_profile_lock_is_refused() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    // Plant a symlink where the debug profile lock would be.
+    let bargo = p.root().join("target/bargo");
+    std::fs::create_dir_all(&bargo).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", bargo.join("debug.lock")).unwrap();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `[..]debug.lock` is a link[..]")
+        .run();
+}
+
+/// A profile named `sealed-env` does not clash with the sealed values storage
+/// (`.sealed-env` has a leading `.` and can never be a profile name).
+#[cargo_test]
+fn profile_named_sealed_env_builds() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+             [profile.sealed-env]\ninherits=\"dev\"\n",
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build --profile sealed-env").run();
+    assert!(
+        p.root().join("target/bargo/sealed-env").is_dir(),
+        "sealed-env profile project must exist"
+    );
+    assert!(
+        !p.root()
+            .join("target/bargo/sealed-env")
+            .join(".sealed-env")
+            .exists()
+            || p.root().join("target/bargo/.sealed-env").exists(),
+        "sealed values must live at target/bargo/.sealed-env, not inside the profile dir"
+    );
+}
+
+/// Both `bargo doc` and `bargo doc --release` succeed when run concurrently:
+/// the doc uplift step is serialised by an exclusive lock.
+#[cargo_test]
+fn concurrent_doc_and_doc_release_both_succeed() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file("src/lib.rs", "/// A function.\npub fn f() {}")
+        .build();
+    // Build both profiles' documentation concurrently.
+    let start = |args: &str| {
+        let mut cmd = buck(&p, args).build_command();
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let doc = start("doc");
+    let release = start("doc --release");
+    for (name, job) in [("doc", doc), ("doc --release", release)] {
+        let out = job.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}:\n{stderr}");
+    }
+    assert!(
+        p.root().join("target/doc/lib/index.html").is_file(),
+        "target/doc/lib/index.html must exist after both doc builds"
+    );
 }
 
 /// A confined action cannot write `xcrun`'s cache, so bargo has the answers

@@ -351,14 +351,15 @@ pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     let target = ws.target_dir().as_path_unlocked().to_owned();
     let build = ws.build_dir().as_path_unlocked().to_owned();
     // Only exclude a directory by path when it is strictly inside the workspace
-    // root and does not hold any source file of a workspace member: a target
-    // set to a package's source directory (e.g. CARGO_TARGET_DIR=src) must
-    // not cause source edits to go unnoticed.
+    // root and no member whose own root is OUTSIDE the directory has source
+    // files inside it. Counting only outside-root members prevents a generated
+    // package (root inside target/) from blocking exclusion for everyone.
     let any_source_in = |dir: &PathBuf| {
         ws.members().any(|m| {
-            m.targets()
-                .iter()
-                .any(|t| t.src_path().path().is_some_and(|p| p.starts_with(dir)))
+            !m.root().starts_with(dir)
+                && m.targets()
+                    .iter()
+                    .any(|t| t.src_path().path().is_some_and(|p| p.starts_with(dir)))
         })
     };
     let mut excluded = Vec::new();

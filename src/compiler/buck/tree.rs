@@ -52,6 +52,10 @@ pub(crate) struct Trees {
     /// regardless of whether they hold a CACHEDIR.TAG. Typically the
     /// workspace's target directory, which may hold lock files opened
     /// exclusively by the main thread (a Windows mandatory-lock error).
+    ///
+    /// Guard in every use: `ex.starts_with(listing_root)` before
+    /// `path.starts_with(ex)`, so a listing rooted inside an excluded directory
+    /// (e.g. a generated package at `target/gen`) keeps its own files.
     excluded: Vec<PathBuf>,
 }
 
@@ -91,8 +95,6 @@ impl Trees {
         let files = self.listed.get_mut(&top).expect("key just found");
         files.remove(&rel);
         self.digests.clear();
-        // Only exclude the path when the excluded dir is strictly inside `top`
-        // (the listing root), not when `top` itself is inside the excluded dir.
         let path_excluded = self
             .excluded
             .iter()
@@ -120,11 +122,27 @@ impl Trees {
         if let Some(digest) = self.digests.get(dir) {
             return Ok(digest.clone());
         }
-        // If `dir` is inside an excluded path, the workspace listing omits it.
-        // Create a local listing rooted at `dir`, excluding only dirs strictly
-        // inside it (never ancestors, which are what caused the exclusion here).
-        let under_excluded = self.excluded.iter().any(|ex| dir.starts_with(ex));
-        let top = if under_excluded {
+        // Find the innermost listing whose root covers `dir`, then check
+        // whether the path from that root to `dir` was skipped (by exclusion,
+        // by CACHEDIR.TAG, or by name). If so, give `dir` its own listing so
+        // the digest is never the empty-files hash.
+        let found = self
+            .listed
+            .iter()
+            .filter(|(top, _)| dir.starts_with(top.as_path()))
+            .max_by_key(|(top, _)| top.as_os_str().len())
+            .map(|(top, _)| {
+                let rel = dir.strip_prefix(top).expect("`top` holds `dir`");
+                (top.clone(), rel.to_string_lossy().replace('\\', "/"))
+            });
+        let needs_own = match &found {
+            None => true,
+            Some((top, rel)) => {
+                let under_excl = self.excluded.iter().any(|ex| dir.starts_with(ex));
+                !rel.is_empty() && (under_excl || skipped(top, rel))
+            }
+        };
+        let top = if needs_own {
             if !self.listed.contains_key(dir) {
                 let local_excl: Vec<PathBuf> = self
                     .excluded
@@ -136,21 +154,7 @@ impl Trees {
             }
             dir.to_owned()
         } else {
-            // Find the innermost listing whose root covers `dir`.
-            let found = self
-                .listed
-                .iter()
-                .filter(|(top, _)| dir.starts_with(top.as_path()))
-                .max_by_key(|(top, _)| top.as_os_str().len())
-                .map(|(top, _)| top.clone());
-            match found {
-                Some(top) => top,
-                None => {
-                    self.listed
-                        .insert(dir.to_owned(), list(dir, &self.excluded)?);
-                    dir.to_owned()
-                }
-            }
+            found.map(|(top, _)| top).expect("`found` is `Some`")
         };
         let rel = dir.strip_prefix(&top).expect("`top` holds `dir`");
         let prefix = match rel.to_string_lossy().replace('\\', "/") {
@@ -173,10 +177,17 @@ impl Trees {
 
 /// Every file under `dir`, by git where it can.
 fn list(dir: &Path, excluded: &[PathBuf]) -> CargoResult<BTreeMap<String, Entry>> {
-    match from_git(dir, excluded)? {
-        Some(files) => Ok(files),
-        None => walk(dir, "", excluded),
-    }
+    let files = match from_git(dir, excluded)? {
+        Some(files) => files,
+        None => walk(dir, "", excluded)?,
+    };
+    // A package always holds at least a Cargo.toml; an empty listing is a bug.
+    debug_assert!(
+        !files.is_empty() || !dir.join("Cargo.toml").exists(),
+        "package at {} listed as empty",
+        dir.display()
+    );
+    Ok(files)
 }
 
 /// Whether `path`, relative to the package, is the build's rather than source.
@@ -205,7 +216,11 @@ fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<S
         .into_iter()
         .filter_entry(|e| {
             let name_skipped = SKIPPED.iter().any(|name| e.file_name() == *name);
-            let cachedir_tag = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
+            // Never skip the root itself for CACHEDIR.TAG: `dir` is the package,
+            // and even if it holds a CACHEDIR.TAG it must be listed.
+            let cachedir_tag = e.file_type().is_dir()
+                && e.path() != start.as_path()
+                && e.path().join("CACHEDIR.TAG").exists();
             // A package at `/`, as a container's `WORKDIR` can leave it.
             let system = SYSTEM.iter().any(|dir| e.path() == Path::new(dir));
             // Skip directories named explicitly (e.g. the workspace's target/),
@@ -352,9 +367,6 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
             None => {
                 files.remove(&changed);
                 let path = dir.join(&changed);
-                // Only exclude the file when the excluded dir is INSIDE `dir`,
-                // so a listing rooted inside an excluded dir (e.g. target/gen)
-                // keeps its own files.
                 let path_excluded = excluded
                     .iter()
                     .any(|ex| ex.starts_with(dir) && path.starts_with(ex));
@@ -368,8 +380,6 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
         }
     }
     // Tracked files under what a build leaves behind are not source either.
-    // Guard: only drop a path when the excluded dir is strictly inside `dir`,
-    // so a listing rooted inside an excluded dir keeps its own tracked files.
     files.retain(|path, _| {
         !skipped(dir, path)
             && !excluded
@@ -432,8 +442,15 @@ fn parse_status(status: &[u8], prefix: &str) -> Vec<String> {
         let Some(path) = path else {
             continue;
         };
-        if let Some(path) = path.strip_prefix(prefix) {
-            changed.push(path.to_owned());
+        if let Some(rel) = path.strip_prefix(prefix) {
+            // `path == prefix` means the directory itself is the entry (e.g. the
+            // whole package dir is untracked). Keep the `/` to trigger the walk.
+            let rel = if rel.is_empty() && path.ends_with('/') {
+                "/"
+            } else {
+                rel
+            };
+            changed.push(rel.to_owned());
         } else if path.ends_with('/') && prefix.starts_with(path) {
             // Untracked or ignored, and the package is inside: all of it.
             changed.push("/".to_owned());
@@ -490,6 +507,13 @@ mod tests {
     fn status_of_a_directory_holding_the_package_takes_all_of_it() {
         // The package is inside an ignored directory of an enclosing repository.
         let changed = parse_status(b"! target/\0", "target/tmp/lib/");
+        assert_eq!(changed, ["/"]);
+    }
+
+    #[test]
+    fn status_of_the_package_directory_itself_takes_all_of_it() {
+        // `git status` from inside an untracked dir reports the dir itself.
+        let changed = parse_status(b"? target/gen/dep/\0", "target/gen/dep/");
         assert_eq!(changed, ["/"]);
     }
 
@@ -562,8 +586,6 @@ mod tests {
     /// walked: build outputs would appear in the hash and cause spurious
     /// rebuilds, and on Windows the walker would reach lock files held
     /// exclusively by the main thread (OS error 33).
-    ///
-    /// Red until `walk` accepts an `excluded: &[PathBuf]` parameter.
     #[test]
     fn walk_skips_target_by_path_no_cachedir_tag() {
         let tmp = tempfile::tempdir().unwrap();
@@ -589,8 +611,6 @@ mod tests {
 
     /// from_git skips the workspace's target/ by its absolute path, even
     /// when target/ is untracked/ignored with no CACHEDIR.TAG.
-    ///
-    /// Red until `from_git` accepts an `excluded: &[PathBuf]` parameter.
     #[test]
     fn git_skips_target_by_path_no_cachedir_tag() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -659,8 +679,6 @@ mod tests {
 
     /// A walk starting inside an excluded directory (e.g., from_git named an
     /// untracked subdir of target/) must return nothing, not read locked files.
-    ///
-    /// Red until `walk`'s filter_entry uses `starts_with` instead of `==`.
     #[test]
     fn walk_started_inside_excluded_returns_empty() {
         let tmp = tempfile::tempdir().unwrap();
@@ -678,8 +696,6 @@ mod tests {
 
     /// `from_git` called on a package directory that is INSIDE an excluded
     /// path must not drop all files in the final `retain` step.
-    ///
-    /// Red until the `retain` in `from_git` guards with `ex.starts_with(dir)`.
     #[test]
     fn from_git_retain_inside_excluded_keeps_files() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -719,8 +735,6 @@ mod tests {
 
     /// A package inside the workspace's excluded directory (e.g., target/gen)
     /// must get its own listing and not an empty digest.
-    ///
-    /// Red until `identity` creates a local listing when the dir is inside excluded.
     #[test]
     fn identity_of_package_inside_excluded_is_not_empty() {
         let tmp = tempfile::tempdir().unwrap();
@@ -741,8 +755,6 @@ mod tests {
 
     /// After a package-inside-excluded listing is created, `reread` on a file
     /// in that package must update the innermost listing, not the workspace one.
-    ///
-    /// Red until `reread` uses `max_by_key` to find the innermost listing.
     #[test]
     fn reread_updates_innermost_listing_for_package_inside_excluded() {
         let tmp = tempfile::tempdir().unwrap();
@@ -762,6 +774,58 @@ mod tests {
             after, fresh,
             "identity after reread must match fresh listing"
         );
+    }
+
+    /// A package inside a directory that holds a CACHEDIR.TAG (the usual case:
+    /// the workspace's target/ has the tag, and the package is generated inside
+    /// it at target/gen/dep) must get its own listing and not an empty digest.
+    #[test]
+    fn identity_of_package_skipped_by_cachedir_tag_is_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let pkg = ws.join("target/gen");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "pub fn gen() {}\n").unwrap();
+        std::fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname=\"gen\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        // CACHEDIR.TAG on target/, not on target/gen itself.
+        std::fs::write(
+            ws.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        // Workspace listing with target/ NOT path-excluded: relies on tag.
+        let mut trees = Trees::listing(ws, vec![]);
+        let digest = trees.identity(&pkg).unwrap();
+        let fresh = Trees::default().identity(&pkg).unwrap();
+        assert_eq!(
+            digest, fresh,
+            "package skipped by CACHEDIR.TAG must have same digest as direct listing"
+        );
+        assert_ne!(
+            digest,
+            format!("tree-{}", cargo_util::Sha256::new().finish_hex()),
+            "digest must not be empty"
+        );
+    }
+
+    /// The walk root itself is never skipped for CACHEDIR.TAG even when it
+    /// holds one: `dir` is the package, and listing it was explicitly asked for.
+    #[test]
+    fn walk_root_with_cachedir_tag_is_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("src.rs"), "code").unwrap();
+        std::fs::write(
+            dir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let files = walk(dir, "", &[]).unwrap();
+        assert!(files.contains_key("src.rs"), "root with tag must be listed");
     }
 
     /// A named pipe is no source, and reading one blocks until it is written.

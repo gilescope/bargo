@@ -467,13 +467,9 @@ fn make_private_dir(dir: &Path) -> CargoResult<()> {
 mod tests {
     use super::*;
 
-    /// `DIR` and `LOCK` must use a leading `.` so they can never equal a cargo
-    /// profile name. Cargo profile names accept only letters, digits, `-`, `_`;
-    /// a leading `.` is impossible, so `projects/<profile>` and
-    /// `projects/<profile>.lock` can never equal `projects/.sealed-env` or
-    /// `projects/.sealed-env.lock`, preventing a name-clash deadlock.
-    ///
-    /// Red until `DIR` and `LOCK` are renamed with a leading `.`.
+    /// `DIR` and `LOCK` must start with `.` so they can never equal a cargo
+    /// profile name (letters, digits, `-`, `_` only), preventing a name-clash
+    /// deadlock when a profile is called `sealed-env`.
     #[test]
     fn sealed_env_names_cannot_be_profile_names() {
         assert!(
