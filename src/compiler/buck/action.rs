@@ -279,6 +279,47 @@ impl Drop for Token {
     }
 }
 
+/// A fresh FIFO-based jobserver for a build script run on unix: gives cmake
+/// its own token pool so C compilation is not starved by concurrent rustc
+/// invocations competing for the main pool.
+#[cfg(unix)]
+struct ScriptJobs {
+    _dir: tempfile::TempDir,
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl ScriptJobs {
+    fn new(tokens: usize) -> crate::util::errors::CargoResult<Self> {
+        let dir = tempfile::TempDir::new().context("script jobserver temp dir")?;
+        let path = dir.path().join("j");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .context("mkfifo for script jobserver")?;
+        anyhow::ensure!(made.success(), "mkfifo failed: {made}");
+        // O_RDWR on a FIFO opens both ends at once; does not block.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .context("open script jobserver")?;
+        file.write_all(&vec![b'|'; tokens])
+            .context("fill script jobserver")?;
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())
+            .context("make script jobserver inheritable")?;
+        Ok(ScriptJobs { _dir: dir, file })
+    }
+
+    fn makeflags(&self) -> crate::util::errors::CargoResult<String> {
+        use std::os::fd::AsRawFd as _;
+        let fd = self.file.as_raw_fd();
+        Ok(format!(
+            "-j --jobserver-fds={fd},{fd} --jobserver-auth={fd},{fd}"
+        ))
+    }
+}
+
 /// This bargo binary, which buck2 runs for each action. Set by [`dispatch`],
 /// so unset when cargo is used as a library: no binary of the process runs
 /// actions, and `$CARGO` may well name rustup's cargo, which cannot.
@@ -928,6 +969,27 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
         env.push(("CARGO_MAKEFLAGS".to_owned(), makeflags));
     }
+    // Build script run: give cmake its own jobserver so C compilation can
+    // use machine parallelism instead of competing with concurrent rustc
+    // jobs for the main pool's tokens.  With all tokens taken at dispatch
+    // time, cmake falls back to j1 (serial C compilation) without this.
+    #[cfg(unix)]
+    let _script_jobs = if script {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        match ScriptJobs::new(n) {
+            Ok(jobs) => match jobs.makeflags() {
+                Ok(mf) => {
+                    env.retain(|(key, _)| key != "CARGO_MAKEFLAGS");
+                    env.push(("CARGO_MAKEFLAGS".to_owned(), mf));
+                    Some(jobs)
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     if script {
         // A script that runs `$CARGO` builds on the job queue: as a buck2
         // project it would sit inside this one's output.
