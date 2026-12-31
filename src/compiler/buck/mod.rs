@@ -3496,7 +3496,6 @@ fn populate_dep_info_fingerprints(
     let rustc_cmd = runner.bcx.rustc().process_no_wrapper();
     let env_config = runner.bcx.gctx.env_config()?;
 
-
     for (name, unit) in units {
         if unit.mode.is_run_custom_build() {
             continue;
