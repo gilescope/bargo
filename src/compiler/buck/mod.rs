@@ -1184,7 +1184,7 @@ fn run_buck2(
             .map(|name| format!("root//:{name}")),
     );
     let argfile = root.join(".bargo/targets.args");
-    paths::write(&argfile, wanted.join("\n") + "\n")?;
+    paths::write_if_changed(&argfile, wanted.join("\n") + "\n")?;
     let buck2_args = gctx.get_env(BUCK2_ARGS_ENV).unwrap_or_default();
     let jobs = runner.bcx.jobs();
     let shared = machine_jobs(gctx.get_env(MACHINE_JOBS_ENV).ok())?;
