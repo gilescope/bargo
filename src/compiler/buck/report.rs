@@ -101,25 +101,29 @@ pub(super) fn what_ran(root: &Path, buck2_args: &str) -> CargoResult<BTreeMap<St
 
 /// Parse `what_ran` data directly from the buck2 event log.
 ///
-/// Returns `None` if any line is invalid JSON (falls back to subprocess).
-/// Unknown-but-valid JSON structures are skipped gracefully.
+/// Returns `None` if any line is invalid JSON, or if the log has Event lines
+/// but zero `ActionExecution` spans (which would indicate an unknown format).
+/// Falls back to the subprocess in either case.
 ///
-/// The event log records `SpanStart ActionExecution` events (each with a
-/// unique `span_id` and a target `name`) and child `SpanStart ExecutorStage
-/// CacheQuery` events (whose `parent_id` is the action's `span_id`).  An
-/// action appears in the returned map only when buck2 queried the REAPI cache
-/// for it, which means it actually did work in this build: actions whose
-/// result the daemon already held from a prior build have no `CacheQuery`
-/// child and are absent.
+/// An action appears in the returned map when buck2 did work for it in this
+/// build: it had at least one `ExecutorStage` child span.  Actions whose
+/// result the daemon already held from a prior build emit no `ExecutorStage`
+/// events and are absent.  When the action had a `CacheQuery` stage, the map
+/// value is the action digest; otherwise it is an empty string.
 fn what_ran_from_log(log: &Path) -> Option<BTreeMap<String, String>> {
     let text = std::fs::read_to_string(log).ok()?;
     let mut spans: BTreeMap<u64, String> = BTreeMap::new();
     let mut ran: BTreeMap<String, String> = BTreeMap::new();
+    let mut event_count = 0u32;
+    let mut action_count = 0u32;
 
     for line in text.lines() {
         let record: Value = serde_json::from_str(line).ok()?; // invalid JSON → fallback
         let ev = match record.get("Event") {
-            Some(ev) => ev,
+            Some(ev) => {
+                event_count += 1;
+                ev
+            }
             None => continue, // command-metadata line or other non-event: skip
         };
         let span_id = ev["span_id"].as_u64().unwrap_or_default();
@@ -131,13 +135,27 @@ fn what_ran_from_log(log: &Path) -> Option<BTreeMap<String, String>> {
             .filter(|n| !n.is_empty())
         {
             spans.insert(span_id, name.to_owned());
-        } else if let Some(digest) =
-            start["ExecutorStage"]["stage"]["CacheQuery"]["action_digest"].as_str()
-        {
+            action_count += 1;
+        } else if let Some(stage) = start["ExecutorStage"]["stage"].as_object() {
+            // Any ExecutorStage child means the action did work in this build;
+            // daemon-held actions have no ExecutorStage events at all.
             if let Some(name) = spans.get(&parent_id) {
-                ran.entry(name.clone()).or_insert_with(|| digest.to_owned());
+                let digest = stage
+                    .get("CacheQuery")
+                    .and_then(|cq| cq["action_digest"].as_str())
+                    .unwrap_or_default();
+                let entry = ran.entry(name.clone()).or_insert_with(String::new);
+                if !digest.is_empty() {
+                    *entry = digest.to_owned();
+                }
             }
         }
+    }
+
+    // Sanity: a non-empty event log that has zero ActionExecution spans
+    // suggests a format change.  Fall back to the subprocess.
+    if event_count > 0 && action_count == 0 {
+        return None;
     }
 
     Some(ran)
@@ -217,6 +235,32 @@ mod tests {
         assert_eq!(ran.len(), 4);
     }
 
+    /// Log from a build with BARGO_CACHE_ADDRESS=off: actions run locally
+    /// with Prepare+Local stages but no CacheQuery.  Names must appear in ran
+    /// with empty digests.
+    const FIXTURE_NO_CACHE: &str = concat!(
+        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#, "\n",
+        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
+        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Prepare": {}}}}}}}}"#, "\n",
+        r#"{"Event": {"span_id": 102, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#, "\n",
+        r#"{"Event": {"span_id": 200, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "bar-bar-bbbb"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
+        r#"{"Event": {"span_id": 201, "parent_id": 200, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"Local": {"command": ["rustc", "--edition", "2021"]}}}}}}}}"#, "\n",
+    );
+
+    /// Log from a build where every action was served from the REAPI cache
+    /// (CacheQuery hit, no Local stage).
+    const FIXTURE_ALL_HITS: &str = concat!(
+        r#"{"command_line_args": ["buck2", "build"], "expanded_command_line_args": ["buck2", "build"]}"#, "\n",
+        r#"{"Event": {"span_id": 100, "parent_id": 0, "data": {"SpanStart": {"data": {"ActionExecution": {"key": {"owner": {"TargetLabel": {"label": {"package": "root//", "name": "foo-foo-aaaa"}}}}, "kind": "Run", "name": {"category": "rustc", "identifier": ""}}}}}}}"#, "\n",
+        r#"{"Event": {"span_id": 101, "parent_id": 100, "data": {"SpanStart": {"data": {"ExecutorStage": {"stage": {"CacheQuery": {"action_digest": "abcdef:100", "cache_type": 0}}}}}}}}"#, "\n",
+    );
+
+    /// Log where buck2 emits Event lines but no ActionExecution spans: an
+    /// unknown format that must trigger fallback.
+    const FIXTURE_UNKNOWN_FORMAT: &str = r#"{"Event":{"span_id":1,"parent_id":0,"data":{"SpanStart":{"data":{"SomeFutureEvent":{}}}}}}
+{"Event":{"span_id":2,"parent_id":0,"data":{"SpanEnd":{}}}}
+"#;
+
     #[test]
     fn what_ran_from_log_fallback_on_invalid_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -226,6 +270,61 @@ mod tests {
             what_ran_from_log(&log).is_none(),
             "invalid JSON should trigger fallback"
         );
+    }
+
+    #[test]
+    fn what_ran_from_log_no_cache_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, FIXTURE_NO_CACHE).unwrap();
+
+        let ran = what_ran_from_log(&log).expect("should parse without fallback");
+
+        // Both actions ran locally (no CacheQuery): present with empty digest.
+        assert_eq!(ran.get("foo-foo-aaaa").map(String::as_str), Some(""));
+        assert_eq!(ran.get("bar-bar-bbbb").map(String::as_str), Some(""));
+        assert_eq!(ran.len(), 2);
+    }
+
+    #[test]
+    fn what_ran_from_log_all_cache_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, FIXTURE_ALL_HITS).unwrap();
+
+        let ran = what_ran_from_log(&log).expect("should parse without fallback");
+
+        assert_eq!(
+            ran.get("foo-foo-aaaa").map(String::as_str),
+            Some("abcdef:100")
+        );
+        assert_eq!(ran.len(), 1);
+    }
+
+    #[test]
+    fn what_ran_from_log_unknown_format_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, FIXTURE_UNKNOWN_FORMAT).unwrap();
+        assert!(
+            what_ran_from_log(&log).is_none(),
+            "event log with no ActionExecution spans should fall back to subprocess"
+        );
+    }
+
+    #[test]
+    fn what_ran_from_log_noop_returns_empty_not_fallback() {
+        // A noop build: daemon held everything, so ActionExecution spans appear
+        // but no ExecutorStage children.  ran is empty but Some (not None).
+        let noop = r#"{"command_line_args":["buck2","build"],"expanded_command_line_args":["buck2","build"]}
+{"Event":{"span_id":100,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"foo-foo-aaaa"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, noop).unwrap();
+
+        let ran = what_ran_from_log(&log).expect("noop log should not fall back");
+        assert!(ran.is_empty(), "noop build: nothing ran");
     }
 }
 

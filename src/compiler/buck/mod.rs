@@ -860,13 +860,23 @@ fn build(
             .filter(|_| !ran.is_empty() && failures.is_empty())
         {
             let art = project.join("buck-out/v2/art");
-            // Output directories of path-package (workspace-member) units:
-            // locally compiled fresh code that is never in the shared REAPI
-            // cache, so hashing those files gains nothing.
+            // Units marked `unshared` by incremental::settle have local
+            // rustc incremental state baked into their outputs; those outputs
+            // are not uploaded to the REAPI cache and sharing them gains
+            // nothing.  Non-incremental path-package units are cacheable and
+            // must NOT be skipped: five checkouts of one workspace sharing
+            // their outputs is a goal of bargo.
+            let unshared_names: BTreeSet<&str> = graph["units"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|u| u["unshared"] == true)
+                .filter_map(|u| u["name"].as_str())
+                .collect();
             let skip: BTreeSet<PathBuf> = all
                 .iter()
                 .copied()
-                .filter(|name| units.get(*name).is_some_and(|u| u.is_local()))
+                .filter(|name| unshared_names.contains(*name))
                 .filter_map(|name| outputs.get(name)?.out.as_deref())
                 .map(|out| project.join(out))
                 .collect();

@@ -60,9 +60,9 @@ impl Seen {
 }
 
 /// Shares every output file under `art` that `cache` holds, skipping output
-/// directories in `skip` (locally compiled path packages whose outputs are
-/// never in the shared REAPI cache). Returns the bytes now shared that were
-/// not before.
+/// directories in `skip` (units with incremental state whose outputs are not
+/// in the shared REAPI cache). Returns the bytes now shared that were not
+/// before.
 pub(super) fn share(
     project: &Path,
     art: &Path,
@@ -77,17 +77,17 @@ pub(super) fn share(
         .unwrap_or_default();
     seen.retain(|path, _| path.starts_with(art));
     let mut shared = 0;
+    // filter_entry prunes a skip directory and its entire subtree in one step,
+    // avoiding an O(files × skip_dirs) check per file.
     for entry in walkdir::WalkDir::new(art)
         .into_iter()
+        .filter_entry(|e| !e.file_type().is_dir() || !skip.contains(e.path()))
         .filter_map(Result::ok)
     {
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
-        if skip.iter().any(|d| path.starts_with(d)) {
-            continue;
-        }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.len() < MIN_SIZE || seen.get(path) == Some(&Seen::of(&meta)) {
             continue;
@@ -112,42 +112,53 @@ pub(super) fn share(
 mod tests {
     use super::*;
 
-    /// A file under a skip directory is not hashed or shared.
-    #[test]
-    fn skip_dirs_are_not_shared() {
+    fn setup_art_cache_project() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Vec<u8>, String) {
         let tmp = tempfile::tempdir().unwrap();
         let art = tmp.path().join("art");
         let cache = tmp.path().join("cache");
         let project = tmp.path().join("project");
 
-        // Build a large-enough output file so it passes MIN_SIZE.
-        let local_dir = art.join("local_unit");
-        fs::create_dir_all(&local_dir).unwrap();
-        let out_file = local_dir.join("lib.rlib");
+        let unit_dir = art.join("some_unit");
+        fs::create_dir_all(&unit_dir).unwrap();
         let content = vec![42u8; (MIN_SIZE + 1) as usize];
-        fs::write(&out_file, &content).unwrap();
+        fs::write(unit_dir.join("lib.rlib"), &content).unwrap();
 
-        // Put a matching blob in the cache so the file would be shared if
-        // it were examined.
         let hex = Sha256::new().update(&content).finish_hex();
         let blob_dir = cache.join("cas").join(&hex[..2]);
         fs::create_dir_all(&blob_dir).unwrap();
         fs::write(blob_dir.join(&hex), &content).unwrap();
 
         fs::create_dir_all(project.join(".bargo")).unwrap();
+        (tmp, art, cache, project, content, hex)
+    }
 
-        // With the output dir in `skip`: nothing is shared.
-        let skipped = {
-            let mut s = BTreeSet::new();
-            s.insert(local_dir.clone());
-            s
-        };
-        let shared = share(&project, &art, &cache, Mode::Clone, &skipped).unwrap();
-        assert_eq!(shared, 0, "skipped local unit should not be shared");
+    /// A unit whose output directory is in `skip` (incremental state: unshared
+    /// by settle) is not hashed or shared.
+    #[test]
+    fn skip_dirs_are_not_shared() {
+        let (_tmp, art, cache, project, _content, _hex) = setup_art_cache_project();
+        let unit_dir = art.join("some_unit");
 
-        // Without skip: the file is found in the cache and shared.
+        let mut skip = BTreeSet::new();
+        skip.insert(unit_dir);
+        let shared = share(&project, &art, &cache, Mode::Clone, &skip).unwrap();
+        assert_eq!(shared, 0, "unshared (incremental) unit must not be shared");
+    }
+
+    /// A non-incremental path-package unit (unshared=false in graph) is not
+    /// in `skip` and its output IS found in the cache and shared.  This is the
+    /// cross-checkout sharing goal: two checkouts of the same workspace share
+    /// the same rlib.
+    #[test]
+    fn non_incremental_local_unit_is_shared() {
+        let (_tmp, art, cache, project, _content, _hex) = setup_art_cache_project();
+
+        // skip is empty: the unit's output directory is not in it.
         let shared = share(&project, &art, &cache, Mode::Clone, &BTreeSet::new()).unwrap();
-        assert!(shared > 0, "non-skipped file should be shared from cache");
+        assert!(
+            shared > 0,
+            "non-incremental path-package output must be shareable from cache"
+        );
     }
 }
 
