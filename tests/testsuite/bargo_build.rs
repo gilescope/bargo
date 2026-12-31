@@ -6883,6 +6883,217 @@ fn actions_share_the_cache_whatever_home_is() {
     assert_eq!(out.trim(), other.to_str().unwrap());
 }
 
+/// Two users sharing a CARGO_HOME each get the result their own HOME produces,
+/// even though a build script reads `$HOME/setting`: bargo must not give user
+/// h2 a cached result that was built from h1's file.
+#[cfg(unix)]
+#[cargo_test]
+fn two_homes_one_cargo_home_gives_each_home_its_result() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "one\n").unwrap();
+    std::fs::write(h2.join("setting"), "two\n").unwrap();
+
+    let nonce = nonce();
+    // Identical source → same source hash → shares the RECORD.
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("homes", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(
+                    r#"fn main() {{ // {nonce}
+                        let h = std::env::var("HOME").unwrap();
+                        let v = std::fs::read_to_string(format!("{{h}}/setting"))
+                            .unwrap_or_default();
+                        println!("cargo::rustc-env=S={{}}", v.trim());
+                    }}"#
+                ),
+            )
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    let p2 = package("p2");
+    let p3 = package("p3");
+
+    // h1 builds first.
+    buck(&p1, "build").env("HOME", &h1).run();
+    p1.process(p1.bin("homes")).with_stdout_data("one\n").run();
+
+    // h2 builds (same CARGO_HOME, shared RECORD) → must get "two", not "one".
+    buck(&p2, "build").env("HOME", &h2).run();
+    p2.process(p2.bin("homes")).with_stdout_data("two\n").run();
+
+    // h1 rebuilds → still "one".
+    buck(&p3, "build").env("HOME", &h1).run();
+    p3.process(p3.bin("homes")).with_stdout_data("one\n").run();
+}
+
+/// One checkout built by two users (different HOME, same target dir): each
+/// user must still get the result from their own HOME.
+#[cfg(unix)]
+#[cargo_test]
+fn one_checkout_two_homes_each_sees_its_own_result() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "one\n").unwrap();
+    std::fs::write(h2.join("setting"), "two\n").unwrap();
+
+    let nonce = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("samedir", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"fn main() {{ // {nonce}
+                    let h = std::env::var("HOME").unwrap();
+                    let v = std::fs::read_to_string(format!("{{h}}/setting"))
+                        .unwrap_or_default();
+                    println!("cargo::rustc-env=S={{}}", v.trim());
+                }}"#
+            ),
+        )
+        .file(
+            "src/main.rs",
+            &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+        )
+        .build();
+
+    // h1 builds first.
+    buck(&p, "build").env("HOME", &h1).run();
+    p.process(p.bin("samedir")).with_stdout_data("one\n").run();
+
+    // h2 uses the same checkout (same target dir, same learned.toml) → "two".
+    buck(&p, "build").env("HOME", &h2).run();
+    p.process(p.bin("samedir")).with_stdout_data("two\n").run();
+
+    // h1 again → "one".
+    buck(&p, "build").env("HOME", &h1).run();
+    p.process(p.bin("samedir")).with_stdout_data("one\n").run();
+}
+
+/// A new checkout of the same code under the same HOME still takes the
+/// RECORD and does not rerun the script: the RECORD stores HOME-relative
+/// paths, and they expand to the same key as the first checkout's.
+#[cfg(unix)]
+#[cargo_test]
+fn new_checkout_same_home_still_uses_record_without_rerun() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let setting = paths::root().join("setting");
+    std::fs::write(&setting, "value\n").unwrap();
+
+    let nonce = nonce();
+    let script = format!(
+        r#"fn main() {{ // {nonce}
+            let h = std::env::var("HOME").unwrap();
+            let v = std::fs::read_to_string(format!("{{h}}/../setting"))
+                .unwrap_or_default();
+            println!("cargo::rustc-env=S={{}}", v.trim());
+        }}"#
+    );
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("newco", "0.1.0"))
+            .file("build.rs", &script)
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let a = package("a");
+    // First checkout learns the reads.
+    buck(&a, "build -v")
+        .with_stderr_contains("[..]Learned build script of `newco` reads[..]")
+        .run();
+
+    // Second checkout: starts from RECORD, no rerun.
+    let b = package("b");
+    buck(&b, "build -v")
+        .with_stderr_does_not_contain("[..]Learned build script of `newco` reads[..]")
+        .with_stderr_contains("[..]Commands: [..]cached:[..]")
+        .run();
+    b.process(b.bin("newco")).with_stdout_data("value\n").run();
+}
+
+/// A script that reads a path determined by XDG_CONFIG_HOME: the path falls
+/// under HOME, so it is stored as HOME-relative in the RECORD and translated
+/// when another user seeds from it. The two builds get different values.
+#[cfg(unix)]
+#[cargo_test]
+fn xdg_config_home_path_is_keyed_via_home_expansion() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    // Both users put their config under $HOME/.config/app/setting.
+    std::fs::create_dir_all(h1.join(".config/app")).unwrap();
+    std::fs::create_dir_all(h2.join(".config/app")).unwrap();
+    std::fs::write(h1.join(".config/app/setting"), "config-one\n").unwrap();
+    std::fs::write(h2.join(".config/app/setting"), "config-two\n").unwrap();
+
+    let nonce = nonce();
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("xdg", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(
+                    r#"fn main() {{ // {nonce}
+                        let xdg = std::env::var("XDG_CONFIG_HOME")
+                            .unwrap_or_else(|_| {{
+                                format!("{{}}/.config", std::env::var("HOME").unwrap())
+                            }});
+                        let v = std::fs::read_to_string(format!("{{xdg}}/app/setting"))
+                            .unwrap_or_default();
+                        println!("cargo::rustc-env=S={{}}", v.trim());
+                    }}"#
+                ),
+            )
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    let p2 = package("p2");
+
+    buck(&p1, "build").env("HOME", &h1).run();
+    p1.process(p1.bin("xdg")).with_stdout_data("config-one\n").run();
+
+    // h2: same CARGO_HOME, XDG path falls under HOME → translated → "config-two".
+    buck(&p2, "build").env("HOME", &h2).run();
+    p2.process(p2.bin("xdg")).with_stdout_data("config-two\n").run();
+}
+
 /// A build script finds on PATH the tool the shell would, as under cargo; it
 /// is learned by name, and keyed by what that name finds, not by where else
 /// it was looked for.

@@ -632,4 +632,56 @@ mod tests {
         let expected = ["Cargo.toml", ".git", ".github/x"];
         assert_eq!(collapsed, expected.iter().map(|s| s.to_string()).collect());
     }
+
+    #[test]
+    fn home_path_stored_as_placeholder() {
+        assert_eq!(relativize_home("/h1/setting", "/h1"), "@HOME@/setting");
+        assert_eq!(relativize_home("/h1/.config/x", "/h1"), "@HOME@/.config/x");
+        // Non-home paths are kept as-is.
+        assert_eq!(relativize_home("/etc/hosts", "/h1"), "/etc/hosts");
+        // Workspace-relative paths are kept as-is.
+        assert_eq!(relativize_home("build.rs", "/h1"), "build.rs");
+        // Empty home: no translation.
+        assert_eq!(relativize_home("/h1/setting", ""), "/h1/setting");
+        // HOME=/: no translation (all absolute paths would match, which is wrong).
+        assert_eq!(relativize_home("/setting", "/"), "/setting");
+    }
+
+    #[test]
+    fn home_placeholder_expanded_to_new_home() {
+        assert_eq!(
+            expand_home("@HOME@/setting", "/h2"),
+            Some("/h2/setting".to_owned())
+        );
+        assert_eq!(
+            expand_home("@HOME@/.config/x", "/h2"),
+            Some("/h2/.config/x".to_owned())
+        );
+        // Non-placeholder absolute paths are kept.
+        assert_eq!(
+            expand_home("/etc/hosts", "/h2"),
+            Some("/etc/hosts".to_owned())
+        );
+        // No HOME: home-relative paths are dropped.
+        assert_eq!(expand_home("@HOME@/setting", ""), None);
+        // Workspace-relative paths pass through.
+        assert_eq!(
+            expand_home("build.rs", "/h2"),
+            Some("build.rs".to_owned())
+        );
+    }
+
+    #[test]
+    fn home_prefix_collision_is_not_translated() {
+        // /home/ann must NOT match a path under /home/anna.
+        assert_eq!(relativize_home("/home/anna/x", "/home/ann"), "/home/anna/x");
+        assert_eq!(relativize_home("/home/ann/x", "/home/ann"), "@HOME@/x");
+    }
+
+    #[test]
+    fn home_placeholder_not_in_workspace() {
+        // @HOME@/... is not a workspace-relative path.
+        assert!(!in_workspace("@HOME@/setting"));
+        assert!(!in_workspace("@HOME@/"));
+    }
 }
