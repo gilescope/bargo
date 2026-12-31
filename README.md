@@ -14,8 +14,9 @@ It aims for a trifecta over vanilla `cargo`:
 
 ## Install
 
-bargo uses your Rust toolchain; [rustup] must be installed and have a default
-toolchain set (`rustup default stable`), or bargo will refuse to build.
+bargo uses your Rust toolchain. With rustup, it must have a default toolchain
+set (`rustup default stable`). With a system rustc (Homebrew, NixOS), bargo
+builds as cargo does.
 
 bargo needs three more programs. Without the last two it still works, but builds
 as `cargo` does, and says so.
@@ -28,9 +29,10 @@ as `cargo` does, and says so.
    # optional: gh attestation verify bargo-*.tar.gz -R gilescope/bargo
    ```
 
-   On macOS, extract the archive with `tar -xzf bargo-*.tar.gz` in Terminal.
-   Extracting it with Finder (double-click) or Archive Utility may mark `bargo`
-   as quarantined; if macOS refuses to run it, `xattr -d com.apple.quarantine bargo`.
+   On macOS, extract the archive with `tar -xzf bargo-*.tar.gz` in Terminal:
+   that strips any quarantine attribute. Unpacking with Finder or Archive Utility
+   may leave the binary quarantined; if macOS refuses to run it,
+   `xattr -d com.apple.quarantine bargo`.
 
 2. **buck2,** also on your PATH, from [buck2's releases]. bargo is tested with
    `2026-12-01`: buck2 promises no compatibility between its releases, so take

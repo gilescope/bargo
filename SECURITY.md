@@ -4,7 +4,7 @@
 
 Report a security issue privately through GitHub's
 [private vulnerability reporting][pvr] for this repository.
-Do not open a public issue: public advisories are live attacks.
+Do not open a public issue.
 
 ## Supported versions
 

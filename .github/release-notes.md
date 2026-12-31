@@ -1,4 +1,4 @@
-The first release of bargo: cargo 1.102, building with [buck2] and a cache that all your checkouts share.
+The first release of bargo: cargo 1.101, building with [buck2] and a cache that all your checkouts share.
 
 - What was built once on this machine is not built again in another checkout or branch.
 - Build scripts and proc macros run confined. This is not yet a sandbox to trust with a hostile repository: the README says what they can still do on each system.

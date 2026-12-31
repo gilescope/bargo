@@ -3,107 +3,98 @@
 bargo releases track Rust releases: one release every six weeks, versioned
 `v1.N.0` for cargo `1.N.0`. Each release cycle:
 
-- **v1.N.0-rc.1** - pre-release candidate, never shown as the latest release.
-  Try it on real projects for a week or so. If a critical bug turns up, ship
-  `-rc.2`; otherwise proceed to the final.
+- **v1.N.0-rc.1** - pre-release, never shown as latest. Try on real projects
+  for a week. If a critical bug turns up, ship `-rc.2`; otherwise proceed.
 - **v1.N.0** - the final release.
 
-## Checklist (do this on the branch `rust-1.N.0`)
+The next release is **v1.102.0**, around 4 February 2027.
 
-### One-time setup (new branch)
+## Branch setup (new release: `rust-1.N.0`)
+
+The release branch is cut from the last commit on cargo's `rust-1.N.0` branch,
+not from bargo's `master`. Find that commit by looking for `version = "0.(N+1).0"`
+in `Cargo.toml` history:
 
 ```sh
-git switch -c rust-1.N.0 origin/master
+# In this repo, the commit where Cargo.toml first has version = "0.(N+1).0":
+git log --oneline --follow -- Cargo.toml \
+  | while read sha msg; do
+      v=$(git show "$sha:Cargo.toml" | grep -m1 "^version")
+      echo "$sha $v $msg"
+    done | grep '"0.(N+1).0"'
 ```
 
-The branch name matches the Rust release that this bargo wraps. All release
-commits go here; never release from `master`.
+For bargo 1.101 that commit is `6b5fa4792` (cargo version `0.102.0`).
+bargo's own changes are then rebased or cherry-picked on top.
 
-### For each release (rc or final)
+```sh
+git switch -c rust-1.N.0 6b5fa4792  # replace with the right commit
+# bring in bargo's changes from master as needed
+```
 
-1. **Update the version.** The cargo library crate in `Cargo.toml` is at
-   version `0.(N+1).0`; bargo's binary reports `cargo 1.N.0` from that. No
-   code change needed if the version already matches.
+All release commits go on this branch; never release from `master`.
 
-2. **Write `.github/release-notes.md`.** Keep it short: what bargo adds over
-   vanilla cargo, the known limits, how to check the download. See the
-   existing file for the template. For an rc, the notes can be brief.
+## Checklist for each release (rc or final)
 
-3. **Set `RUST_VERSION` in `.github/workflows/release-bargo.yml`** to the
-   Rust toolchain used to compile this release (not bargo's own version;
-   pick a stable release ≥ bargo's MSRV and ≤ the version being released).
+1. **Check the version.** `Cargo.toml` at the workspace root has
+   `version = "0.(N+1).0"`; bargo reports `cargo 1.N.0` from that.
 
-4. **Push the tag.** The workflow triggers on `v1.*` tags:
+2. **Write `.github/release-notes.md`.** Short: what bargo adds, known limits,
+   how to check the download. For an rc, brief notes are fine.
+
+3. **Set `RUST_VERSION`** in `.github/workflows/release-bargo.yml` to the
+   Rust toolchain used to compile this release (stable, ≥ MSRV and ≤ this
+   version).
+
+4. **Rehearse** (dry run, no tag, no release):
 
    ```sh
-   # For a release candidate:
-   git tag v1.N.0-rc.1
-   # For the final release:
-   git tag v1.N.0
+   export GH_TOKEN="$(gh auth token --user gilescope)"
+   perl -e 'alarm 50; exec @ARGV' \
+     gh workflow run release-bargo.yml --ref rust-1.N.0
    ```
 
-   Tags are pushed by the coordinator (not by bargo agents). The workflow:
-   - builds bargo for all five platforms,
-   - runs it on a small project (`bargo new`, `bargo add`, `bargo run`),
-   - packs the archives and their `SHA256SUMS`,
-   - creates a **draft** GitHub release (never published automatically).
+   Check that all five platform builds pass and the `try` job succeeds.
 
-5. **Check the draft release.** Go to
-   [Releases](https://github.com/gilescope/bargo/releases) and find the
-   draft. Verify the platforms look right, the release notes read well, and
-   the checksums file is attached.
+5. **Tag and push.** The workflow triggers on `v1.*` tags:
 
-6. **Publish the release.** Click "Publish release" in the GitHub UI.
-   - For an rc: it is marked as a pre-release; it is never shown as latest.
-   - For the final: uncheck "pre-release" if it is checked, then publish.
+   ```sh
+   git tag v1.N.0-rc.1   # or v1.N.0 for the final
+   # push: coordinator only
+   ```
 
-7. **Announce** (optional): a short post or tweet pointing at the release
-   notes.
+   The workflow builds, runs `try`, packs archives with `SHA256SUMS`, and
+   creates a draft GitHub release.
 
-### For the NEXT release (six weeks later: v1.(N+1).0)
+6. **Check the draft.** Platforms, release notes, and checksums.
 
-Repeat from "One-time setup" with `rust-1.(N+1).0`.
-
-## Current release: v1.102.0 (from branch `rust-1.102.0`)
-
-- Cargo library version in `Cargo.toml`: `0.103.0`
-- `RUST_VERSION` in the workflow: the Rust toolchain used to build (see the
-  workflow file for the pinned version).
+7. **Publish** ("Publish release" in the GitHub UI).
+   - rc: marked as pre-release; never shown as latest.
+   - final: uncheck "pre-release" if checked, then publish.
 
 ## Platforms
 
-| Platform                     | Runner                 | Archive              |
-| ---------------------------- | ---------------------- | -------------------- |
-| Linux x86\_64 (glibc 2.35+) | ubuntu-22.04           | `.tar.gz`            |
-| Linux aarch64 (glibc 2.35+) | ubuntu-22.04-arm       | `.tar.gz`            |
-| macOS aarch64                | macos-15               | `.tar.gz`            |
-| Windows x86\_64              | windows-latest         | `.zip`               |
-| Windows aarch64              | windows-11-arm         | `.zip`               |
+| Platform                     | Build runner           | Try runner             | Archive   |
+| ---------------------------- | ---------------------- | ---------------------- | --------- |
+| Linux x86\_64 (glibc 2.35+) | ubuntu-22.04           | ubuntu-latest          | `.tar.gz` |
+| Linux aarch64 (glibc 2.35+) | ubuntu-22.04-arm       | ubuntu-24.04-arm       | `.tar.gz` |
+| macOS aarch64                | macos-26               | macos-26               | `.tar.gz` |
+| Windows x86\_64              | windows-latest         | windows-latest         | `.zip`    |
+| Windows aarch64              | windows-11-arm         | windows-11-arm         | `.zip`    |
 
-## Verifying a build (for contributors)
+## Verifying a build
 
-The workflow produces byte-for-byte identical archives across re-runs on
-GitHub Actions (same checkout path, same user). Users rebuilding from source
-will get binaries that differ in embedded OpenSSL engine/module paths
-(`ENGINESDIR`, `MODULESDIR` in the binary's string table) because
-`openssl-sys` embeds the absolute build directory. This is cosmetic: the
-binary works correctly from any path.
+Archives produced by the same build from the same source tree and
+`SOURCE_DATE_EPOCH` are byte-for-byte identical. Users rebuilding from source
+at a different path will see binaries that differ in `ENGINESDIR`/`MODULESDIR`
+strings embedded by `openssl-sys`; this is cosmetic and not fixable without
+patching that crate.
+
+What was tested: two local builds of the same commit at the same path are
+bit-identical. Builds at different paths differ only in those two strings.
 
 To verify that GitHub built what is claimed:
 
 ```sh
 gh attestation verify bargo-<target>.tar.gz -R gilescope/bargo
 ```
-
-## Troubleshooting
-
-**Version check fails in CI**: The binary's `--version` output must start with
-`cargo 1.N.0 ` (note the space). Make sure the `Cargo.toml` at the workspace
-root has `version = "0.(N+1).0"`.
-
-**Draft release already exists**: The workflow deletes a draft and starts over.
-A published release stops it; never re-run the workflow against a published
-tag without deleting the release first.
-
-**An rc tag is shown as latest**: Only tags without a hyphen (`v1.N.0`) become
-the latest release. Tags with a hyphen (`v1.N.0-rc.M`) are pre-releases.

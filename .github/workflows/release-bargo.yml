@@ -35,7 +35,7 @@ jobs:
         # it was built with, or a later one.
         - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
         - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-        - { target: aarch64-apple-darwin, os: macos-15 }
+        - { target: aarch64-apple-darwin, os: macos-26 }
         - { target: x86_64-pc-windows-msvc, os: windows-latest }
         - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     name: Build ${{ matrix.target }}
@@ -56,6 +56,9 @@ jobs:
         CFG_RELEASE_CHANNEL: stable
         # Else the runner's zlib is linked, where it has the headers.
         LIBZ_SYS_STATIC: 1
+        # Else C parts (OpenSSL) pick up the host SDK's minimum OS, which
+        # on macOS 26 is 26.x; aarch64-apple-darwin runs on macOS 11+.
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
     - name: Check the version
       if: github.ref_type == 'tag'
       run: |
@@ -98,7 +101,7 @@ jobs:
         include:
         - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
         - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-        - { target: aarch64-apple-darwin, os: macos-15 }
+        - { target: aarch64-apple-darwin, os: macos-26 }
         - { target: x86_64-pc-windows-msvc, os: windows-latest }
         - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     name: Try ${{ matrix.target }}
