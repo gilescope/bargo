@@ -624,6 +624,37 @@ fn dep_info_kept_does_not_name_the_checkout() {
     assert!(named.is_empty(), "dep-info naming {root}: {named:#?}");
 }
 
+/// cargo writes `target/<profile>/<name>.d` beside each uplifted binary so
+/// external build systems can tell when to re-run cargo. bargo must do the
+/// same: absence of the file means e.g. CMake re-runs cargo on every build.
+#[cargo_test]
+fn dep_info_d_file_is_uplifted_beside_the_binary() {
+    require_buck!();
+    let p = workspace("depinfo-uplifted", "7").build();
+    buck(&p, "build").run();
+
+    let d = p.root().join("target/debug/app.d");
+    assert!(d.exists(), "missing dep-info file: {}", d.display());
+
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+    // Makefile-style: `target: dep1 dep2`; the target is the binary path.
+    let binary = p.root().join("target/debug/app");
+    assert!(
+        content.starts_with(binary.to_str().unwrap()),
+        ".d file should start with the binary path\n  binary: {}\n  content: {}",
+        binary.display(),
+        content.trim(),
+    );
+    // The source file should appear in the deps.
+    let main_rs = p.root().join("app/src/main.rs");
+    assert!(
+        content.contains(main_rs.to_str().unwrap()),
+        ".d file should list main.rs\n  expected: {}\n  content: {}",
+        main_rs.display(),
+        content.trim(),
+    );
+}
+
 /// The object files rustc leaves beside a library on macOS hold nothing
 /// its rlib does not: binaries name the rlib's members, and an executable
 /// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
