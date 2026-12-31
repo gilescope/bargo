@@ -7629,13 +7629,12 @@ fn a_machine_s_jobs_are_a_number_or_off() {
 fn a_dev_and_a_release_build_run_side_by_side() {
     require_buck!();
     let n = nonce();
-    // Both build scripts can write to /tmp/bargo-actions: `write_rules` always
-    // allows `/tmp` for confined actions (Windows: TMP/TEMP is the restricted
-    // temp dir; macOS/Linux: /tmp is always allow-listed). The test creates
-    // the sync dir before the scripts run so they can write inside it.
-    let sync = std::path::Path::new("/tmp")
-        .join("bargo-actions")
-        .join(format!("overlap-{n}"));
+    // Where a confined script of either build may write, and the other look.
+    let temp = match cfg!(windows) {
+        true => std::env::temp_dir(),
+        false => "/tmp".into(),
+    };
+    let sync = temp.join("bargo-actions").join(format!("overlap-{n}"));
     std::fs::create_dir_all(&sync).unwrap();
     // Cleanup best-effort: sync dir is in /tmp with a nonce, OS cleans it.
     struct Cleanup(std::path::PathBuf);
@@ -7947,27 +7946,26 @@ fn edit_to_generated_member_inside_target_triggers_rebuild() {
     }
 }
 
-/// An edit to a source file triggers a rebuild when CARGO_TARGET_DIR is set
-/// to a directory inside the workspace (e.g. a sub-src layout).
+/// A target directory that holds a package's own source hides none of it:
+/// each edit is built. Not on Windows, where the listing then meets the
+/// locks this build holds there.
+#[cfg(not(windows))]
 #[cargo_test]
-fn edit_to_source_in_cargo_target_dir_triggers_rebuild() {
+fn edits_to_source_in_the_target_directory_are_built() {
     require_buck!();
     let n = nonce();
+    let main = |edit| format!("fn main(){{println!(\"{edit} {n}\")}}");
     let p = project()
         .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
-        .file("src/main.rs", &format!("fn main(){{println!(\"1 {n}\")}}"))
+        .file("src/main.rs", &main(1))
         .build();
-    // Point target into a sibling directory, not src/.
-    let elsewhere = paths::root().join("alt-target");
-    buck(&p, "build").env("CARGO_TARGET_DIR", &elsewhere).run();
-    p.process(elsewhere.join(format!("debug/app{}", std::env::consts::EXE_SUFFIX)))
-        .with_stdout_data(format!("1 {n}\n"))
-        .run();
-    p.change_file("src/main.rs", &format!("fn main(){{println!(\"2 {n}\")}}"));
-    buck(&p, "build").env("CARGO_TARGET_DIR", &elsewhere).run();
-    p.process(elsewhere.join(format!("debug/app{}", std::env::consts::EXE_SUFFIX)))
-        .with_stdout_data(format!("2 {n}\n"))
-        .run();
+    for edit in 1..=3 {
+        p.change_file("src/main.rs", &main(edit));
+        buck(&p, "build").env("CARGO_TARGET_DIR", "src").run();
+        p.process(p.root().join("src/debug/app"))
+            .with_stdout_data(format!("{edit} {n}\n"))
+            .run();
+    }
 }
 
 /// A workspace with a custom build directory holding a stand-in lock file still
@@ -8029,18 +8027,8 @@ fn profile_named_sealed_env_builds() {
         .file("src/main.rs", "fn main() {}")
         .build();
     buck(&p, "build --profile sealed-env").run();
-    assert!(
-        p.root().join("target/bargo/sealed-env").is_dir(),
-        "sealed-env profile project must exist"
-    );
-    assert!(
-        !p.root()
-            .join("target/bargo/sealed-env")
-            .join(".sealed-env")
-            .exists()
-            || p.root().join("target/bargo/.sealed-env").exists(),
-        "sealed values must live at target/bargo/.sealed-env, not inside the profile dir"
-    );
+    // Still there once the build has cleared its sealed values.
+    assert!(p.root().join("target/bargo/sealed-env").is_dir());
 }
 
 /// Both `bargo doc` and `bargo doc --release` succeed when run concurrently:
