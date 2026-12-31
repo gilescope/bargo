@@ -6682,6 +6682,29 @@ fn fix_lets_only_the_fixed_crates_write_the_workspace() {
     assert!(!source.exists() && !git.exists() && !bargo_s.exists() && !other_s.exists());
 }
 
+/// A `target/` made by `mkdir` before the first build, without CACHEDIR.TAG,
+/// must not cause the second build to recompile. Without path exclusion the
+/// listing walks target/ and the hash changes between builds (first: empty
+/// dir; second: full of artifacts), forcing every unit to be rebuilt.
+///
+/// Also guards against the Windows OS error 33: the listing thread must
+/// not reach `target/bargo/debug.lock` while the main thread holds it.
+#[cargo_test]
+fn preexisting_empty_target_does_not_cause_rebuild() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", "pub fn a() {}")
+        .build();
+    // Simulate a tool (or test fixture) that creates target/ before bargo runs.
+    std::fs::create_dir_all(p.root().join("target")).unwrap();
+    buck(&p, "build").run();
+    // Second build: nothing should recompile.
+    buck(&p, "build")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
+}
+
 /// A misspelt setting is refused, never taken as `on` or `off`.
 #[cargo_test]
 fn confine_setting_unknown_is_refused() {

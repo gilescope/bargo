@@ -489,40 +489,84 @@ mod tests {
         assert!(walk(tmp.path(), "gone").unwrap().is_empty());
     }
 
-    /// target/ made before `early_listing` starts, without CACHEDIR.TAG, is
-    /// walked: the walker enters it because nothing yet marks it as a build
-    /// directory. `early_listing` creates CACHEDIR.TAG first to prevent this;
-    /// once the tag exists the walker skips target/ entirely.
+    /// The walker skips the workspace's target/ by its absolute path, even
+    /// when target/ holds no CACHEDIR.TAG. Without path exclusion a target/
+    /// created by `mkdir` before the first build, or by another tool, is
+    /// walked: build outputs would appear in the hash and cause spurious
+    /// rebuilds, and on Windows the walker would reach lock files held
+    /// exclusively by the main thread (OS error 33).
     ///
-    /// Without the fix the listing could reach `target/bargo/debug.lock`
-    /// while the main thread holds it exclusively - an error on Windows.
+    /// Red until `walk` accepts an `excluded: &[PathBuf]` parameter.
     #[test]
-    fn target_without_cachedir_tag_is_walked_and_skipped_once_tagged() {
+    fn walk_skips_target_by_path_no_cachedir_tag() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::create_dir_all(dir.join("target/bargo/debug")).unwrap();
-        std::fs::write(dir.join("target/bargo/debug.lock"), b"lock").unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/artifact.o"), b"output").unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/lib.rs"), b"pub fn a() {}").unwrap();
-        // Without the tag: the walker enters target/.
-        let without = walk(dir, "").unwrap();
+        // Without exclusion the walker enters target/ (no CACHEDIR.TAG).
+        let no_excl = walk(dir, "", &[]).unwrap();
         assert!(
-            without.keys().any(|p| p.starts_with("target")),
-            "expected target/ to be walked without CACHEDIR.TAG: {without:?}"
+            no_excl.keys().any(|p| p.starts_with("target")),
+            "baseline: target/ walked when not excluded: {no_excl:?}"
         );
-        // `early_listing` creates the tag synchronously before the walk thread
-        // starts. With it the walker skips target/ entirely.
-        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
-        std::fs::write(dir.join("target/CACHEDIR.TAG"), tag).unwrap();
-        let with_tag = walk(dir, "").unwrap();
+        // With the target dir excluded by path, it is skipped regardless.
+        let excl = walk(dir, "", &[dir.join("target")]).unwrap();
         assert!(
-            !with_tag.keys().any(|p| p.starts_with("target")),
-            "expected target/ to be skipped with CACHEDIR.TAG: {with_tag:?}"
+            !excl.keys().any(|p| p.starts_with("target")),
+            "target/ must be skipped by path: {excl:?}"
         );
+        assert!(excl.contains_key("src/lib.rs"), "src must still be listed");
+    }
+
+    /// from_git skips the workspace's target/ by its absolute path, even
+    /// when target/ is untracked/ignored with no CACHEDIR.TAG.
+    ///
+    /// Red until `from_git` accepts an `excluded: &[PathBuf]` parameter.
+    #[test]
+    fn git_skips_target_by_path_no_cachedir_tag() {
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipping: no `git` on PATH");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pkg");
+        let write = |path: &str, text: &str| {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("src/lib.rs", "pub fn a() {}\n");
+        // target/ exists with no CACHEDIR.TAG and is not in .gitignore
+        write("target/debug/artifact.o", "output\n");
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "src/lib.rs"]);
+        // Without exclusion the untracked target/ is walked.
+        let no_excl = from_git(&dir, &[]).unwrap().expect("git repo");
         assert!(
-            with_tag.contains_key("src/lib.rs"),
-            "source must still be listed"
+            no_excl.keys().any(|p| p.starts_with("target")),
+            "baseline: target/ walked when not excluded: {no_excl:?}"
         );
+        // With the target dir excluded by path, it is skipped.
+        let excl = from_git(&dir, &[dir.join("target")]).unwrap().expect("git repo");
+        assert!(
+            !excl.keys().any(|p| p.starts_with("target")),
+            "target/ must be skipped by path: {excl:?}"
+        );
+        assert!(excl.contains_key("src/lib.rs"), "src must still be listed");
     }
 
     /// A package at `/`, as a container's `WORKDIR` leaves it, holds the
