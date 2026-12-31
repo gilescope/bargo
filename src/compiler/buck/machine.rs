@@ -288,8 +288,7 @@ mod tests {
 
     impl Pipe {
         fn new(path: PathBuf) -> Pipe {
-            let made = std::process::Command::new("mkfifo").arg(&path).status();
-            assert!(made.unwrap().success());
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
             let write = File::options().read(true).write(true).open(&path).unwrap();
             let read = File::open(&path).unwrap();
             Pipe { path, read, write }
