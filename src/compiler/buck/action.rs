@@ -2502,6 +2502,26 @@ mod tests {
         assert_eq!(got, Vec::<PathBuf>::new());
     }
 
+    /// `bargo +nightly build` hands the toolchain to rustup, as `cargo +nightly` does.
+    #[test]
+    fn plus_toolchain_works_when_invoked_as_bargo() {
+        // as_cargo=false simulates invocation as "bargo"; +toolchain must still be parsed.
+        assert_eq!(
+            as_proxy(&os(&["+nightly", "build"]), false, false),
+            Some("nightly".to_owned()),
+        );
+        // Invoked as "cargo" continues to work too.
+        assert_eq!(
+            as_proxy(&os(&["+stable", "build"]), true, false),
+            Some("stable".to_owned()),
+        );
+        // Explicit `+toolchain` overrides even when already under rustup.
+        assert_eq!(
+            as_proxy(&os(&["+beta", "build"]), false, true),
+            Some("beta".to_owned()),
+        );
+    }
+
     #[test]
     fn a_missing_path_is_denied_by_its_real_name() {
         let dir = temp("missing");
