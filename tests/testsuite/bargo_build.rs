@@ -7848,20 +7848,22 @@ fn a_link_finds_the_sdk_in_xcrun_s_cache() {
     assert!(!stderr.contains("warning"), "{stderr}");
 }
 
-/// A build script that spawns an ad-hoc-signed arm64e binary (a copy of
-/// `/usr/bin/env` with its SIP restriction lifted by the ad-hoc signature)
-/// must succeed: the witness must load into it.
+/// The fat (arm64 + arm64e) witness loads into arm64e Apple programs spawned
+/// by a build script and observes the files they read.
 ///
-/// With an arm64-only witness, `DYLD_INSERT_LIBRARIES` causes dyld to kill
-/// the child with "have 'arm64', need 'arm64e'".  The fix is a fat
-/// (arm64 + arm64e) witness so the arm64e slice loads into the child.
+/// A copy of `/bin/cat` signed ad hoc (which lifts SIP's `DYLD_*` protection
+/// even on a SIP-on machine, reproducing the GitHub runner) reads a file
+/// outside the package.  The witness records it.  Changing the file triggers
+/// a rerun; a build with no change is fully cached.
 ///
-/// Reproducible with SIP on: ad-hoc signing bypasses the SIP restriction
-/// that would otherwise strip `DYLD_*` from Apple-signed binaries.
-/// aarch64 only: Apple programs are arm64e only on that architecture.
+/// Red: with the witness off (`BARGO_SEAL=off`) the arm64e cat runs but its
+/// reads are unobserved, so a file change is missed and the script does not
+/// rerun.
+///
+/// aarch64 macOS only: Apple programs are arm64e only on that architecture.
 #[cfg(target_os = "macos")]
 #[cargo_test]
-fn a_build_script_child_arm64e_binary_runs_the_witness() {
+fn a_build_script_child_arm64e_binary_is_observed_by_the_witness() {
     if !cfg!(target_arch = "aarch64") {
         eprintln!("skipping: arm64e Apple programs only exist on aarch64 macOS");
         return;
@@ -7870,42 +7872,85 @@ fn a_build_script_child_arm64e_binary_runs_the_witness() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
     }
+
+    // A file outside the package; not under any SYSTEM prefix so the witness
+    // records it in the cache key.
+    let outside = paths::root().join("watched.txt");
+
+    let script = format!(
+        r#"
+            fn main() {{
+                let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                let cat = out.join("cat_copy");
+                std::fs::copy("/bin/cat", &cat).expect("copy /bin/cat");
+                // Ad-hoc sign: lifts SIP's DYLD_ protection so DYLD_INSERT_LIBRARIES
+                // is passed through (even on SIP-on machines), reproducing the runner.
+                let signed = std::process::Command::new("codesign")
+                    .args(["-f", "-s", "-"])
+                    .arg(&cat)
+                    .output()
+                    .expect("codesign must run");
+                assert!(signed.status.success(), "codesign stderr: {{}}",
+                    std::str::from_utf8(&signed.stderr).unwrap_or("?"));
+                // Read the outside file through the arm64e binary.
+                // With arm64-only witness dyld crashes; with fat witness the
+                // arm64e slice loads and the read is recorded.
+                let ran = std::process::Command::new(&cat)
+                    .arg({outside:?})
+                    .output()
+                    .expect("cat_copy must start");
+                if !ran.status.success() {{
+                    panic!(
+                        "arm64e cat failed with {{:?}}\nstderr: {{}}",
+                        ran.status,
+                        std::str::from_utf8(&ran.stderr).unwrap_or("?"),
+                    );
+                }}
+                let content = std::str::from_utf8(&ran.stdout).unwrap_or("?").trim().to_owned();
+                println!("cargo::rustc-env=WITNESSED={{}}", content);
+            }}
+        "#,
+        outside = outside,
+    );
+
     let p = project()
         .file("Cargo.toml", &basic_manifest("arm64e-child", "0.1.0"))
+        .file("build.rs", &script)
         .file(
-            "build.rs",
-            r#"
-                fn main() {
-                    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-                    let copy = out.join("env_copy");
-                    std::fs::copy("/usr/bin/env", &copy).expect("copy /usr/bin/env");
-                    // Ad-hoc sign: lifts SIP's DYLD_ protection so DYLD_INSERT_LIBRARIES
-                    // is passed through (even on SIP-on machines), reproducing the runner.
-                    let signed = std::process::Command::new("codesign")
-                        .args(["-f", "-s", "-"])
-                        .arg(&copy)
-                        .output()
-                        .expect("codesign must run");
-                    assert!(signed.status.success(), "codesign stderr: {}",
-                        std::str::from_utf8(&signed.stderr).unwrap_or("?"));
-                    // Run the ad-hoc-signed arm64e binary: with an arm64-only witness
-                    // dyld crashes it ("have 'arm64', need 'arm64e'").
-                    let ran = std::process::Command::new(&copy)
-                        .arg("true")
-                        .output()
-                        .expect("env_copy must start");
-                    if !ran.status.success() {
-                        panic!(
-                            "arm64e child failed with {:?}\nstderr: {}",
-                            ran.status,
-                            std::str::from_utf8(&ran.stderr).unwrap_or("?"),
-                        );
-                    }
-                }
-            "#,
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("WITNESSED")); }"#,
         )
-        .file("src/lib.rs", "")
         .build();
 
+    // Red: witness off - the arm64e read is unobserved, so a file change is
+    // missed and the script does not rerun.
+    std::fs::write(&outside, "first").unwrap();
+    buck(&p, "build").env("BARGO_SEAL", "off").run();
+    std::fs::write(&outside, "second").unwrap();
+    buck(&p, "build -v")
+        .env("BARGO_SEAL", "off")
+        .with_stderr_does_not_contain("[..]Commands: [1-9][..]")
+        .run();
+    // Binary still prints "first": script did not rerun.
+    p.process(p.bin("arm64e-child"))
+        .with_stdout_data("first\n")
+        .run();
+
+    // Green: fat witness observes through the arm64e binary.
+    // Build 1: observes the read of "watched.txt"; its hash joins the key.
+    std::fs::write(&outside, "third").unwrap();
     buck(&p, "build").run();
+    p.process(p.bin("arm64e-child"))
+        .with_stdout_data("third\n")
+        .run();
+    // Build 2: same file, nothing reruns.
+    buck(&p, "build -v")
+        .with_stderr_does_not_contain("[..]Commands: [1-9][..]")
+        .run();
+    // Change the file: file hash changes, script reruns via arm64e cat.
+    std::fs::write(&outside, "fourth").unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("arm64e-child"))
+        .with_stdout_data("fourth\n")
+        .run();
 }

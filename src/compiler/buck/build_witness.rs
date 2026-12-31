@@ -13,6 +13,17 @@ fn witness() {
         Some(arch) => arch,
         None => "",
     };
+    // Compile `source` with `flags` before `-o out source`; trailing args after.
+    let try_cc = |source: &str, flags: &[&str], trailing: &[&str]| -> bool {
+        Command::new("cc")
+            .args(flags)
+            .arg("-o")
+            .arg(&out)
+            .arg(source)
+            .args(trailing)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
     if target.contains("apple-darwin") {
         let source = "src/compiler/buck/witness.c";
         println!("cargo:rerun-if-changed={source}");
@@ -21,17 +32,16 @@ fn witness() {
         // the slice by architecture: an arm64-only witness kills them on the mismatch.
         // Build fat (arm64 + arm64e) so the right slice loads regardless of the child's
         // architecture.  x86_64 has no arm64e, so it stays thin.
+        if arch == "arm64"
+            && try_cc(
+                source,
+                &["-dynamiclib", "-O2", "-arch", "arm64", "-arch", "arm64e"],
+                &[],
+            )
+        {
+            return;
+        }
         if arch == "arm64" {
-            let fat = Command::new("cc")
-                .args(["-dynamiclib", "-O2", "-arch", "arm64", "-arch", "arm64e"])
-                .arg("-o")
-                .arg(&out)
-                .arg(source)
-                .status()
-                .is_ok_and(|s| s.success());
-            if fat {
-                return;
-            }
             // arm64e may not be available on this toolchain; fall back to arm64 alone.
             println!(
                 "cargo:warning=could not build {source} as arm64+arm64e: \
@@ -40,29 +50,14 @@ fn witness() {
                  falling back to arm64 only"
             );
         }
-        let built = Command::new("cc")
-            .args(["-dynamiclib", "-O2", "-arch", arch])
-            .arg("-o")
-            .arg(&out)
-            .arg(source)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !built {
+        if !try_cc(source, &["-dynamiclib", "-O2", "-arch", arch], &[]) {
             println!("cargo:warning=could not build {source}: build scripts will run unwatched");
             std::fs::write(&out, b"").unwrap();
         }
     } else if target.contains("linux-gnu") {
         let source = "src/compiler/buck/witness_linux.c";
         println!("cargo:rerun-if-changed={source}");
-        let built = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2"])
-            .arg("-o")
-            .arg(&out)
-            .arg(source)
-            .arg("-ldl")
-            .status()
-            .is_ok_and(|s| s.success());
-        if !built {
+        if !try_cc(source, &["-shared", "-fPIC", "-O2"], &["-ldl"]) {
             println!("cargo:warning=could not build {source}: build scripts will run unwatched");
             std::fs::write(&out, b"").unwrap();
         }

@@ -14,8 +14,9 @@
 // stable Rust cannot declare.
 //
 // What it cannot see:
-// - Apple's own binaries (`/bin/sh`, `/usr/bin/cc`): the system refuses to
-//   load libraries into them, and drops the request for their children too.
+// - Apple's own binaries (`/bin/sh`, `/usr/bin/cc`) with SIP on: the system
+//   refuses to load libraries into them and drops the request for their
+//   children too.  With SIP off, the fat (arm64 + arm64e) witness loads.
 // - Calls the system library makes to itself, such as the dynamic linker
 //   loading a library. The common ones that matter are wrapped by name
 //   (`fopen`, `realpath`, `opendir`, the search along PATH).
