@@ -2229,6 +2229,17 @@ pub(super) fn settle_out_dirs(roots: &Roots) -> CargoResult<()> {
     paths::write(&made_at, here)
 }
 
+/// Strips `DYLD_*` from the env given to `sandbox-exec`.
+///
+/// With SIP off `sandbox-exec` is an arm64e binary that would otherwise try
+/// to load the arm64 witness into itself and die.  The variables already
+/// reach the wrapped program via [`EXEC`] arguments, so they are not needed
+/// in the process environment here.
+#[cfg(target_os = "macos")]
+fn strip_dyld_from_sandbox_env(_env: &mut Vec<(String, String)>) {
+    // TODO: not yet implemented - this no-op is the bug
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2511,5 +2522,23 @@ mod tests {
         let denied = Write::Deny(project.to_str().unwrap().to_owned());
         assert!(writes.contains(&denied), "{writes:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `sandbox-exec` is arm64e: with SIP off it would try to inject the arm64
+    /// witness into itself. `DYLD_*` must be absent from the env it receives.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_exec_does_not_receive_dyld_vars() {
+        let mut env = vec![
+            ("DYLD_INSERT_LIBRARIES".to_owned(), "/lib.dylib".to_owned()),
+            ("DYLD_FORCE_FLAT_NAMESPACE".to_owned(), "1".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ];
+        strip_dyld_from_sandbox_env(&mut env);
+        assert!(
+            env.iter().all(|(k, _)| !k.starts_with("DYLD_")),
+            "sandbox-exec must not receive DYLD_ vars: {env:?}",
+        );
+        assert_eq!(env, vec![("PATH".to_owned(), "/usr/bin".to_owned())]);
     }
 }
