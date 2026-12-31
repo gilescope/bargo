@@ -1585,7 +1585,7 @@ fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
             "{unit:#}"
         );
     }
-    assert!(!p.root().join("target/bargo/sealed-env").exists());
+    assert!(!p.root().join("target/bargo/.sealed-env").exists());
 }
 
 /// `HOME` and `PATH` are bargo's to give (out of the key, or as learned
@@ -1612,7 +1612,10 @@ fn naming_home_or_path_keeps_nothing_private() {
         for unit in units["units"].as_array().unwrap() {
             assert_eq!(unit["private"], false, "{name}: {}", unit["name"]);
         }
-        assert!(!p.root().join("target/bargo/sealed-env").exists(), "{name}");
+        assert!(
+            !p.root().join("target/bargo/.sealed-env").exists(),
+            "{name}"
+        );
     }
 }
 
@@ -7626,28 +7629,62 @@ fn a_machine_s_jobs_are_a_number_or_off() {
 fn a_dev_and_a_release_build_run_side_by_side() {
     require_buck!();
     let n = nonce();
+    // Both build scripts can write to the bargo-actions temp dir (macOS: in
+    // TMPDIR which is in the sandbox allow-list; Windows: explicitly granted
+    // in let_actions_reach). The test creates the sync dir before the scripts
+    // run so they can write inside it.
+    let sync = std::env::temp_dir()
+        .join("bargo-actions")
+        .join(format!("overlap-{n}"));
+    std::fs::create_dir_all(&sync).unwrap();
+    // Cleanup best-effort: sync dir is in /tmp with a nonce, OS cleans it.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(sync.clone());
+    // Each build script writes its own marker, then waits (up to 30 s) for
+    // the other's. Sequential builds cause a timeout; parallel ones succeed.
+    let sync_str = sync.display().to_string();
+    // The two programs each print their profile name so the test can verify
+    // they were built for the right profile.
     let p = project()
         .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
         .file(
             "build.rs",
             &format!(
-                "fn main() {{ // {n}\n\
-                 std::thread::sleep(std::time::Duration::from_secs(4)); }}"
+                r#"fn main() {{
+    let _ = {n}; // unique per test run
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let sync = std::path::Path::new({sync_str:?});
+    std::fs::write(sync.join(&profile), "ready").unwrap();
+    let other = if profile == "debug" {{ "release" }} else {{ "debug" }};
+    let start = std::time::Instant::now();
+    while !sync.join(other).exists() {{
+        assert!(start.elapsed().as_secs() < 30, "timed out waiting for {{other}} build script");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }}
+}}"#
             ),
         )
-        .file("src/main.rs", &format!("fn main() {{ println!(\"{n}\") }}"))
+        .file(
+            "src/main.rs",
+            &format!(
+                r#"fn main() {{
+    let profile = if cfg!(debug_assertions) {{ "debug" }} else {{ "release" }};
+    println!("{{profile}} {n}");
+}}"#
+            ),
+        )
         .build();
     let start = |args: &str| {
         let mut command = buck(&p, args).build_command();
         command.stderr(std::process::Stdio::piped());
         command.spawn().unwrap()
     };
-    let mut dev = start("build");
-    // Its script sleeps by the time the project is written.
-    let project = p.root().join("target/bargo/debug/.bargo/units.json");
-    while !project.exists() && dev.try_wait().unwrap().is_none() {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let dev = start("build");
     let release = start("build --release");
     for (name, build) in [("dev", dev), ("release", release)] {
         let output = build.wait_with_output().unwrap();
@@ -7661,8 +7698,14 @@ fn a_dev_and_a_release_build_run_side_by_side() {
         assert!(p.root().join("target/bargo").join(profile).is_dir());
         let program = p.root().join("target").join(profile).join("app");
         let program = program.with_extension(std::env::consts::EXE_EXTENSION);
-        let said = std::process::Command::new(program).output().unwrap().stdout;
-        assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
+        let output = std::process::Command::new(&program).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            said.trim(),
+            format!("{profile} {n}"),
+            "wrong output from {}",
+            program.display()
+        );
     }
 }
 

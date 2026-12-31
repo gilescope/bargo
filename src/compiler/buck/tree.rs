@@ -75,19 +75,29 @@ impl Trees {
     /// changed since, or be new, or gone.
     pub(crate) fn reread(&mut self, path: &Path) -> CargoResult<()> {
         self.finish_listing()?;
-        let Some((top, files)) = self
+        // Use the innermost (longest-prefix) listing so a package-inside-target
+        // listing is preferred over the workspace listing.
+        let top = self
             .listed
-            .iter_mut()
-            .find(|(top, _)| path.starts_with(top))
-        else {
+            .iter()
+            .filter(|(top, _)| path.starts_with(top.as_path()))
+            .max_by_key(|(top, _)| top.as_os_str().len())
+            .map(|(top, _)| top.clone());
+        let Some(top) = top else {
             return Ok(());
         };
-        let rel = path.strip_prefix(top).expect("`top` holds `path`");
+        let rel = path.strip_prefix(&top).expect("`top` holds `path`");
         let rel = rel.to_string_lossy().replace('\\', "/");
+        let files = self.listed.get_mut(&top).expect("key just found");
         files.remove(&rel);
         self.digests.clear();
-        let path_excluded = self.excluded.iter().any(|ex| path.starts_with(ex));
-        if std::fs::symlink_metadata(path).is_ok() && !skipped(top, &rel) && !path_excluded {
+        // Only exclude the path when the excluded dir is strictly inside `top`
+        // (the listing root), not when `top` itself is inside the excluded dir.
+        let path_excluded = self
+            .excluded
+            .iter()
+            .any(|ex| ex.starts_with(&top) && path.starts_with(ex));
+        if std::fs::symlink_metadata(path).is_ok() && !skipped(&top, &rel) && !path_excluded {
             files.extend(read(path)?.map(|read| (rel, read)));
         }
         Ok(())
@@ -110,13 +120,36 @@ impl Trees {
         if let Some(digest) = self.digests.get(dir) {
             return Ok(digest.clone());
         }
-        let top = self.listed.keys().find(|top| dir.starts_with(top)).cloned();
-        let top = match top {
-            Some(top) => top,
-            None => {
-                self.listed
-                    .insert(dir.to_owned(), list(dir, &self.excluded)?);
-                dir.to_owned()
+        // If `dir` is inside an excluded path, the workspace listing omits it.
+        // Create a local listing rooted at `dir`, excluding only dirs strictly
+        // inside it (never ancestors, which are what caused the exclusion here).
+        let under_excluded = self.excluded.iter().any(|ex| dir.starts_with(ex));
+        let top = if under_excluded {
+            if !self.listed.contains_key(dir) {
+                let local_excl: Vec<PathBuf> = self
+                    .excluded
+                    .iter()
+                    .filter(|ex| ex.starts_with(dir) && *ex != dir)
+                    .cloned()
+                    .collect();
+                self.listed.insert(dir.to_owned(), list(dir, &local_excl)?);
+            }
+            dir.to_owned()
+        } else {
+            // Find the innermost listing whose root covers `dir`.
+            let found = self
+                .listed
+                .iter()
+                .filter(|(top, _)| dir.starts_with(top.as_path()))
+                .max_by_key(|(top, _)| top.as_os_str().len())
+                .map(|(top, _)| top.clone());
+            match found {
+                Some(top) => top,
+                None => {
+                    self.listed
+                        .insert(dir.to_owned(), list(dir, &self.excluded)?);
+                    dir.to_owned()
+                }
             }
         };
         let rel = dir.strip_prefix(&top).expect("`top` holds `dir`");
@@ -175,11 +208,12 @@ fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<S
             let cachedir_tag = e.file_type().is_dir() && e.path().join("CACHEDIR.TAG").exists();
             // A package at `/`, as a container's `WORKDIR` can leave it.
             let system = SYSTEM.iter().any(|dir| e.path() == Path::new(dir));
-            // Skip directories named explicitly (e.g. the workspace's target/)
-            // regardless of whether they hold CACHEDIR.TAG. Guard: only exclude
-            // an exact path match so a dir at or above `start` is never skipped.
+            // Skip directories named explicitly (e.g. the workspace's target/),
+            // regardless of CACHEDIR.TAG. `starts_with` covers both the exact
+            // match and walks started inside an excluded dir (e.g., from_git
+            // naming an untracked subdir of target/ as the walk root).
             let path_excluded =
-                e.file_type().is_dir() && excluded.iter().any(|ex| e.path() == ex.as_path());
+                e.file_type().is_dir() && excluded.iter().any(|ex| e.path().starts_with(ex));
             !name_skipped && !cachedir_tag && !system && !path_excluded
         });
     for entry in entries {
@@ -318,7 +352,12 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
             None => {
                 files.remove(&changed);
                 let path = dir.join(&changed);
-                let path_excluded = excluded.iter().any(|ex| path.starts_with(ex));
+                // Only exclude the file when the excluded dir is INSIDE `dir`,
+                // so a listing rooted inside an excluded dir (e.g. target/gen)
+                // keeps its own files.
+                let path_excluded = excluded
+                    .iter()
+                    .any(|ex| ex.starts_with(dir) && path.starts_with(ex));
                 if std::fs::symlink_metadata(&path).is_ok()
                     && !skipped(dir, &changed)
                     && !path_excluded
@@ -329,8 +368,13 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
         }
     }
     // Tracked files under what a build leaves behind are not source either.
+    // Guard: only drop a path when the excluded dir is strictly inside `dir`,
+    // so a listing rooted inside an excluded dir keeps its own tracked files.
     files.retain(|path, _| {
-        !skipped(dir, path) && !excluded.iter().any(|ex| dir.join(path).starts_with(ex))
+        !skipped(dir, path)
+            && !excluded
+                .iter()
+                .any(|ex| ex.starts_with(dir) && dir.join(path).starts_with(ex))
     });
     Ok(Some(files))
 }
@@ -611,6 +655,113 @@ mod tests {
         std::fs::write(tmp.path().join("dev/a.rs"), "a").unwrap();
         let files = walk(tmp.path(), "", &[]).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["dev/a.rs"]);
+    }
+
+    /// A walk starting inside an excluded directory (e.g., from_git named an
+    /// untracked subdir of target/) must return nothing, not read locked files.
+    ///
+    /// Red until `walk`'s filter_entry uses `starts_with` instead of `==`.
+    #[test]
+    fn walk_started_inside_excluded_returns_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let inner = dir.join("target/bargo");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("debug.lock"), b"lock contents").unwrap();
+        // Walk starting INSIDE the excluded `target/`: must return nothing.
+        let files = walk(&inner, "", &[dir.join("target")]).unwrap();
+        assert!(
+            files.is_empty(),
+            "walk inside excluded dir must return empty: {files:?}"
+        );
+    }
+
+    /// `from_git` called on a package directory that is INSIDE an excluded
+    /// path must not drop all files in the final `retain` step.
+    ///
+    /// Red until the `retain` in `from_git` guards with `ex.starts_with(dir)`.
+    #[test]
+    fn from_git_retain_inside_excluded_keeps_files() {
+        if Command::new("git").arg("--version").output().is_err() {
+            eprintln!("skipping: no `git` on PATH");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("target/gen");
+        let write = |path: &str, text: &str| {
+            let p = pkg.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("src/lib.rs", "pub fn gen() {}\n");
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&pkg)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "src/lib.rs"]);
+        // Listed with `excluded = [<parent>/target]`; pkg's root is INSIDE that.
+        let excl = [tmp.path().join("target")];
+        let files = from_git(&pkg, &excl).unwrap().expect("git repo");
+        assert!(
+            files.contains_key("src/lib.rs"),
+            "retain must not drop files when dir is inside excluded: {files:?}"
+        );
+    }
+
+    /// A package inside the workspace's excluded directory (e.g., target/gen)
+    /// must get its own listing and not an empty digest.
+    ///
+    /// Red until `identity` creates a local listing when the dir is inside excluded.
+    #[test]
+    fn identity_of_package_inside_excluded_is_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let pkg = ws.join("target/gen");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "pub fn gen() {}\n").unwrap();
+        // Workspace listing excludes target/.
+        let mut trees = Trees::listing(ws, vec![ws.join("target")]);
+        let digest = trees.identity(&pkg).unwrap();
+        // Must equal a fresh listing rooted at the package.
+        let fresh = Trees::default().identity(&pkg).unwrap();
+        assert_eq!(
+            digest, fresh,
+            "package inside excluded dir must have same digest as direct listing"
+        );
+    }
+
+    /// After a package-inside-excluded listing is created, `reread` on a file
+    /// in that package must update the innermost listing, not the workspace one.
+    ///
+    /// Red until `reread` uses `max_by_key` to find the innermost listing.
+    #[test]
+    fn reread_updates_innermost_listing_for_package_inside_excluded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let pkg = ws.join("target/gen");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "v1\n").unwrap();
+        let mut trees = Trees::listing(ws, vec![ws.join("target")]);
+        let before = trees.identity(&pkg).unwrap();
+        // Modify the file and reread it.
+        std::fs::write(pkg.join("src/lib.rs"), "v2\n").unwrap();
+        trees.reread(&pkg.join("src/lib.rs")).unwrap();
+        let after = trees.identity(&pkg).unwrap();
+        let fresh = Trees::default().identity(&pkg).unwrap();
+        assert_ne!(before, after, "identity must change after reread");
+        assert_eq!(
+            after, fresh,
+            "identity after reread must match fresh listing"
+        );
     }
 
     /// A named pipe is no source, and reading one blocks until it is written.

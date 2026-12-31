@@ -347,15 +347,28 @@ pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     if action::runner().is_none() || off {
         return None;
     }
-    let target = ws.target_dir().as_path_unlocked().to_owned();
     let ws_root = ws.root();
-    // Only exclude target/ by path when it is strictly inside the workspace.
-    // A target at the workspace root or above would exclude everything.
-    let excluded = if target.starts_with(ws_root) && target != ws_root {
-        vec![target]
-    } else {
-        vec![]
+    let target = ws.target_dir().as_path_unlocked().to_owned();
+    let build = ws.build_dir().as_path_unlocked().to_owned();
+    // Only exclude a directory by path when it is strictly inside the workspace
+    // root and does not hold any source file of a workspace member: a target
+    // set to a package's source directory (e.g. CARGO_TARGET_DIR=src) must
+    // not cause source edits to go unnoticed.
+    let any_source_in = |dir: &PathBuf| {
+        ws.members().any(|m| {
+            m.targets()
+                .iter()
+                .any(|t| t.src_path().path().is_some_and(|p| p.starts_with(dir)))
+        })
     };
+    let mut excluded = Vec::new();
+    for dir in [&target, &build] {
+        if dir.starts_with(ws_root) && dir != ws_root && !any_source_in(dir) {
+            if !excluded.contains(dir) {
+                excluded.push(dir.clone());
+            }
+        }
+    }
     Some(tree::Trees::listing(ws.root(), excluded))
 }
 
@@ -426,6 +439,10 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
+    // Check for links before the lock: a link at `target/bargo` or at the
+    // lock file itself (from a checkout) would send writes elsewhere or cause
+    // a deadlock. One place does this check; `build` no longer calls it.
+    refuse_links(&project_dir(&runner))?;
     // One build at a time may use a project. cargo's own lock on the profile's
     // directory sees to that, but is shared under `-Zfine-grain-locking`.
     // Beside the project, not in it, where buck2 reads every file: Windows
@@ -604,7 +621,6 @@ fn build(
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
-    refuse_links(project)?;
     paths::create_dir_all(project)?;
     action::settle_out_dirs(&roots)?;
     // Held until no action that reads a sealed value can run.
@@ -877,6 +893,16 @@ fn build(
                 let out = out_of(name)?.out.clone();
                 out.with_context(|| format!("buck2 reported no output for `{name}`"))
             };
+            // Two concurrent `bargo doc` builds (e.g. debug and release) have
+            // separate profile locks, so both can reach this point at once.
+            // Serialise the publish step with a dotted-name lock (can never be
+            // a profile name) so they don't corrupt each other's `target/doc`.
+            let _doc_lock = runner
+                .bcx
+                .ws
+                .target_dir()
+                .join(PROJECTS)
+                .open_rw_exclusive_create(".doc.lock", gctx, "doc directory")?;
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
         recorder.record(runner, &units, &failures)?;
