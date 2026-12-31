@@ -126,8 +126,7 @@ fn what_ran_from_log(log: &Path) -> Option<BTreeMap<String, String>> {
         let parent_id = ev["parent_id"].as_u64().unwrap_or_default();
         let start = &ev["data"]["SpanStart"]["data"];
 
-        if let Some(name) = start["ActionExecution"]["key"]["owner"]["TargetLabel"]["label"]
-            ["name"]
+        if let Some(name) = start["ActionExecution"]["key"]["owner"]["TargetLabel"]["label"]["name"]
             .as_str()
             .filter(|n| !n.is_empty())
         {
@@ -182,21 +181,33 @@ mod tests {
 
         // The 3 daemon-cached actions (grep-cli, ignore, grep) have no CacheQuery
         // child and must be absent.
-        assert!(!ran.contains_key("grep-cli-grep_cli-aa105326e9c1bfb1"), "daemon-cached action should be absent");
-        assert!(!ran.contains_key("ignore-ignore-45969e8ae719e8d1"), "daemon-cached action should be absent");
-        assert!(!ran.contains_key("grep-grep-6627483d3d8a1d87"), "daemon-cached action should be absent");
+        assert!(
+            !ran.contains_key("grep-cli-grep_cli-aa105326e9c1bfb1"),
+            "daemon-cached action should be absent"
+        );
+        assert!(
+            !ran.contains_key("ignore-ignore-45969e8ae719e8d1"),
+            "daemon-cached action should be absent"
+        );
+        assert!(
+            !ran.contains_key("grep-grep-6627483d3d8a1d87"),
+            "daemon-cached action should be absent"
+        );
 
         // The 4 actions that had a CacheQuery must be present with their digests.
         assert_eq!(
-            ran.get("ripgrep-build-script-build-bb17f5a35d36ef1f").map(String::as_str),
+            ran.get("ripgrep-build-script-build-bb17f5a35d36ef1f")
+                .map(String::as_str),
             Some("bb414b01b205b461125f9b3d5318ca0884ae965ec8453dc2e5506de9204b55f0:141"),
         );
         assert_eq!(
-            ran.get("globset-globset-7a2042b77e1a6217").map(String::as_str),
+            ran.get("globset-globset-7a2042b77e1a6217")
+                .map(String::as_str),
             Some("f8d36cec9978f96dec82599e9a972f1b8bc6f36800d4468b571b222e320187de:141"),
         );
         assert_eq!(
-            ran.get("ripgrep-build-script-build-13c90b9bb2c18bf4").map(String::as_str),
+            ran.get("ripgrep-build-script-build-13c90b9bb2c18bf4")
+                .map(String::as_str),
             Some("c63d100c55b078f5b475e223d3a116bc54c7bd2df6221caabd78ffddb44bf15e:141"),
         );
         assert_eq!(
@@ -211,7 +222,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.json-lines");
         std::fs::write(&log, "not json\n").unwrap();
-        assert!(what_ran_from_log(&log).is_none(), "invalid JSON should trigger fallback");
+        assert!(
+            what_ran_from_log(&log).is_none(),
+            "invalid JSON should trigger fallback"
+        );
     }
 }
 
