@@ -7184,6 +7184,65 @@ fn linker_in_rustflags_and_the_tools_it_runs_are_given_and_keyed() {
     build(101).with_stderr_contains("[..]refused[..]").run();
 }
 
+/// A proc macro may run a program, which `BARGO_ACTION_TOOLS` names too:
+/// `check` runs the macro, and links nothing.
+#[cfg(unix)]
+#[cargo_test]
+fn a_tool_a_proc_macro_runs_is_given_and_keyed() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+
+                [dependencies]
+                runs = { path = "runs" }
+            "#,
+        )
+        .file("src/lib.rs", &format!("runs::runs!(); // {}", nonce()))
+        .file(
+            "runs/Cargo.toml",
+            r#"
+                [package]
+                name = "runs"
+                version = "0.1.0"
+                edition = "2024"
+
+                [lib]
+                proc-macro = true
+            "#,
+        )
+        .file(
+            "runs/src/lib.rs",
+            r#"
+                #[proc_macro]
+                pub fn runs(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                    let ran = std::process::Command::new("bargoextra").status();
+                    assert!(ran.expect("bargoextra on PATH").success(), "it refused");
+                    Default::default()
+                }
+            "#,
+        )
+        .build();
+    let check = |script, status| {
+        let tools = tool_dir("macro-tools", &[("bargoextra", script)]);
+        let mut check = buck(&p, "check");
+        check
+            .env("PATH", path_with(&[&tools]))
+            .env("BARGO_ACTION_TOOLS", "bargoextra")
+            .with_status(status);
+        check
+    };
+    check("true", 0).run();
+    check("exit 7", 101)
+        .with_stderr_contains("[..]it refused[..]")
+        .run();
+}
+
 /// cargo builds whatever bytes PATH holds, and so does bargo: the tools on
 /// it are still found.
 #[cfg(unix)]

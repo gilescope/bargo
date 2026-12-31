@@ -125,7 +125,9 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
-/// In the buck2 project: held by the one build that may use it.
+/// In the target directory: held by the one build that may use the buck2
+/// project. Not in the project, where buck2 reads every file: Windows lets no
+/// other program read one that is locked.
 const PROJECT_LOCK: &str = ".bargo-lock";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
@@ -156,7 +158,8 @@ const CONFINE_ENV: &str = "BARGO_CONFINE";
 /// environment only. Always `inherit` on Windows.
 const ACTION_PATH_ENV: &str = "BARGO_ACTION_PATH";
 /// Tools, separated by commas, given to every unit that links, besides its
-/// linker: what a linker finds on PATH unseen, as `-fuse-ld=mold`'s.
+/// linker, or that uses a proc macro: what a linker finds on PATH unseen, as
+/// `-fuse-ld=mold`'s, or a proc macro runs.
 const ACTION_TOOLS_ENV: &str = "BARGO_ACTION_TOOLS";
 
 /// Whether actions get the shell's PATH: see [`ACTION_PATH_ENV`].
@@ -412,12 +415,11 @@ pub(crate) fn compile<'gctx>(
         .transpose()?;
     // cargo's own lock is a profile's: a dev and a release build run at once.
     // They have one buck2 project between them, so here they take turns.
-    let _project = runner
-        .bcx
-        .ws
-        .target_dir()
-        .join("bargo")
-        .open_rw_exclusive_create(PROJECT_LOCK, gctx, "build directory")?;
+    let _project = runner.bcx.ws.target_dir().open_rw_exclusive_create(
+        PROJECT_LOCK,
+        gctx,
+        "build directory",
+    )?;
     let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
@@ -2187,10 +2189,13 @@ fn export(
                 && !doc
                 && !unit.mode.is_check()
                 && unit.target.kind().requires_upstream_objects();
-            let linking = links.then(|| linker.iter().chain(&extra_tools)).into_iter();
+            let linker = linker.iter().filter(|_| links);
+            let deps = runner.unit_deps(unit);
+            let extra = links || deps.iter().any(|dep| dep.unit.target.proc_macro());
+            let extra = extra_tools.iter().filter(|_| extra);
             // By name: a script's `$RUSTC`, and the rustc a wrapper runs.
             let rustc = std::iter::once("rustc");
-            for name in linking.flatten().map(String::as_str).chain(rustc) {
+            for name in linker.chain(extra).map(String::as_str).chain(rustc) {
                 let at = tool_identity(gctx, &mut tools_found, name)?;
                 reads.push(format!("{}/{name}={at}", action::TOOL));
             }

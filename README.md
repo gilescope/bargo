@@ -176,7 +176,7 @@ So bargo leaves `rustc` alone and fixes the build instead:
   to the tools it uses, keyed by what they are: rustc, its linker, and what
   a build script was learned to run. A build script bargo cannot watch
   still gets your PATH. `BARGO_ACTION_TOOLS=mold,ld.mold` adds
-  tools a linker finds unseen; `BARGO_ACTION_PATH=inherit` gives actions
+  tools a linker finds unseen, or a proc macro runs; `BARGO_ACTION_PATH=inherit` gives actions
   your PATH, keyed, as before. Windows actions always get your PATH.
   Your HOME is given but not keyed; what a script reads there is.
 * Results are reused across checkouts, branches and machines through a
