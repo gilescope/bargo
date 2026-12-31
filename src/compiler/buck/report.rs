@@ -51,6 +51,11 @@ const DIGESTS: &str = "buck-out/bargo-digests.tsv";
 /// target name. An action buck2 did not need is absent: a daemon that built
 /// it before still holds the result.
 pub(super) fn what_ran(root: &Path, buck2_args: &str) -> CargoResult<BTreeMap<String, String>> {
+    let log = root.join(EVENT_LOG);
+    if let Some(ran) = what_ran_from_log(&log) {
+        return Ok(ran);
+    }
+    // Fallback: subprocess (handles unknown event log formats).
     let output = Command::new("buck2")
         .args(buck2_args.split_whitespace())
         .args([
@@ -92,6 +97,122 @@ pub(super) fn what_ran(root: &Path, buck2_args: &str) -> CargoResult<BTreeMap<St
         }
     }
     Ok(ran)
+}
+
+/// Parse `what_ran` data directly from the buck2 event log.
+///
+/// Returns `None` if any line is invalid JSON (falls back to subprocess).
+/// Unknown-but-valid JSON structures are skipped gracefully.
+///
+/// The event log records `SpanStart ActionExecution` events (each with a
+/// unique `span_id` and a target `name`) and child `SpanStart ExecutorStage
+/// CacheQuery` events (whose `parent_id` is the action's `span_id`).  An
+/// action appears in the returned map only when buck2 queried the REAPI cache
+/// for it, which means it actually did work in this build: actions whose
+/// result the daemon already held from a prior build have no `CacheQuery`
+/// child and are absent.
+fn what_ran_from_log(log: &Path) -> Option<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(log).ok()?;
+    let mut spans: BTreeMap<u64, String> = BTreeMap::new();
+    let mut ran: BTreeMap<String, String> = BTreeMap::new();
+
+    for line in text.lines() {
+        let record: Value = serde_json::from_str(line).ok()?; // invalid JSON → fallback
+        let ev = match record.get("Event") {
+            Some(ev) => ev,
+            None => continue, // command-metadata line or other non-event: skip
+        };
+        let span_id = ev["span_id"].as_u64().unwrap_or_default();
+        let parent_id = ev["parent_id"].as_u64().unwrap_or_default();
+        let start = &ev["data"]["SpanStart"]["data"];
+
+        if let Some(name) = start["ActionExecution"]["key"]["owner"]["TargetLabel"]["label"]
+            ["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+        {
+            spans.insert(span_id, name.to_owned());
+        } else if let Some(digest) =
+            start["ExecutorStage"]["stage"]["CacheQuery"]["action_digest"].as_str()
+        {
+            if let Some(name) = spans.get(&parent_id) {
+                ran.entry(name.clone()).or_insert_with(|| digest.to_owned());
+            }
+        }
+    }
+
+    Some(ran)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal fixture derived from a real rg build: 4 actions queried the
+    /// REAPI cache (and ran locally after a miss); 3 were served from the
+    /// daemon's own store without any cache query.
+    const FIXTURE: &str = r#"{"command_line_args":["buck2","build"],"expanded_command_line_args":["buck2","build"]}
+{"Event":{"span_id":4176,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-build-script-build-bb17f5a35d36ef1f"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4188,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-build-script-build-13c90b9bb2c18bf4"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4227,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"globset-globset-7a2042b77e1a6217"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4240,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"grep-cli-grep_cli-aa105326e9c1bfb1"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4242,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-build-script-build-bb17f5a35d36ef1f"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4243,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ignore-ignore-45969e8ae719e8d1"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4248,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"globset-globset-7a2042b77e1a6217"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4249,"parent_id":4242,"data":{"SpanStart":{"data":{"ExecutorStage":{"stage":{"CacheQuery":{"action_digest":"bb414b01b205b461125f9b3d5318ca0884ae965ec8453dc2e5506de9204b55f0:141","cache_type":0}}}}}}}}
+{"Event":{"span_id":4252,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"grep-grep-6627483d3d8a1d87"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4253,"parent_id":4248,"data":{"SpanStart":{"data":{"ExecutorStage":{"stage":{"CacheQuery":{"action_digest":"f8d36cec9978f96dec82599e9a972f1b8bc6f36800d4468b571b222e320187de:141","cache_type":0}}}}}}}}
+{"Event":{"span_id":4254,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-rg-0f9d214382e3a6b5"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4268,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ignore-ignore-45969e8ae719e8d1"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4267,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"grep-cli-grep_cli-aa105326e9c1bfb1"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4273,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"grep-grep-6627483d3d8a1d87"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4277,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-build-script-build-13c90b9bb2c18bf4"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4281,"parent_id":4277,"data":{"SpanStart":{"data":{"ExecutorStage":{"stage":{"CacheQuery":{"action_digest":"c63d100c55b078f5b475e223d3a116bc54c7bd2df6221caabd78ffddb44bf15e:141","cache_type":0}}}}}}}}
+{"Event":{"span_id":4290,"parent_id":0,"data":{"SpanStart":{"data":{"ActionExecution":{"key":{"owner":{"TargetLabel":{"label":{"package":"root//","name":"ripgrep-rg-0f9d214382e3a6b5"}}}},"kind":"Run","name":{"category":"rustc","identifier":""}}}}}}}
+{"Event":{"span_id":4293,"parent_id":4290,"data":{"SpanStart":{"data":{"ExecutorStage":{"stage":{"CacheQuery":{"action_digest":"a2160bf228fae8aff46fb0bdeceb8789974bd5828e53c4cfa6b38be49612d071:141","cache_type":0}}}}}}}}
+"#;
+
+    #[test]
+    fn what_ran_from_log_parses_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, FIXTURE).unwrap();
+
+        let ran = what_ran_from_log(&log).expect("should parse without fallback");
+
+        // The 3 daemon-cached actions (grep-cli, ignore, grep) have no CacheQuery
+        // child and must be absent.
+        assert!(!ran.contains_key("grep-cli-grep_cli-aa105326e9c1bfb1"), "daemon-cached action should be absent");
+        assert!(!ran.contains_key("ignore-ignore-45969e8ae719e8d1"), "daemon-cached action should be absent");
+        assert!(!ran.contains_key("grep-grep-6627483d3d8a1d87"), "daemon-cached action should be absent");
+
+        // The 4 actions that had a CacheQuery must be present with their digests.
+        assert_eq!(
+            ran.get("ripgrep-build-script-build-bb17f5a35d36ef1f").map(String::as_str),
+            Some("bb414b01b205b461125f9b3d5318ca0884ae965ec8453dc2e5506de9204b55f0:141"),
+        );
+        assert_eq!(
+            ran.get("globset-globset-7a2042b77e1a6217").map(String::as_str),
+            Some("f8d36cec9978f96dec82599e9a972f1b8bc6f36800d4468b571b222e320187de:141"),
+        );
+        assert_eq!(
+            ran.get("ripgrep-build-script-build-13c90b9bb2c18bf4").map(String::as_str),
+            Some("c63d100c55b078f5b475e223d3a116bc54c7bd2df6221caabd78ffddb44bf15e:141"),
+        );
+        assert_eq!(
+            ran.get("ripgrep-rg-0f9d214382e3a6b5").map(String::as_str),
+            Some("a2160bf228fae8aff46fb0bdeceb8789974bd5828e53c4cfa6b38be49612d071:141"),
+        );
+        assert_eq!(ran.len(), 4);
+    }
+
+    #[test]
+    fn what_ran_from_log_fallback_on_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.json-lines");
+        std::fs::write(&log, "not json\n").unwrap();
+        assert!(what_ran_from_log(&log).is_none(), "invalid JSON should trigger fallback");
+    }
 }
 
 /// What a failed action printed and how it ended, by unit name.
