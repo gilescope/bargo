@@ -489,6 +489,42 @@ mod tests {
         assert!(walk(tmp.path(), "gone").unwrap().is_empty());
     }
 
+    /// target/ made before `early_listing` starts, without CACHEDIR.TAG, is
+    /// walked: the walker enters it because nothing yet marks it as a build
+    /// directory. `early_listing` creates CACHEDIR.TAG first to prevent this;
+    /// once the tag exists the walker skips target/ entirely.
+    ///
+    /// Without the fix the listing could reach `target/bargo/debug.lock`
+    /// while the main thread holds it exclusively - an error on Windows.
+    #[test]
+    fn target_without_cachedir_tag_is_walked_and_skipped_once_tagged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("target/bargo/debug")).unwrap();
+        std::fs::write(dir.join("target/bargo/debug.lock"), b"lock").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), b"pub fn a() {}").unwrap();
+        // Without the tag: the walker enters target/.
+        let without = walk(dir, "").unwrap();
+        assert!(
+            without.keys().any(|p| p.starts_with("target")),
+            "expected target/ to be walked without CACHEDIR.TAG: {without:?}"
+        );
+        // `early_listing` creates the tag synchronously before the walk thread
+        // starts. With it the walker skips target/ entirely.
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        std::fs::write(dir.join("target/CACHEDIR.TAG"), tag).unwrap();
+        let with_tag = walk(dir, "").unwrap();
+        assert!(
+            !with_tag.keys().any(|p| p.starts_with("target")),
+            "expected target/ to be skipped with CACHEDIR.TAG: {with_tag:?}"
+        );
+        assert!(
+            with_tag.contains_key("src/lib.rs"),
+            "source must still be listed"
+        );
+    }
+
     /// A package at `/`, as a container's `WORKDIR` leaves it, holds the
     /// system's directories, which are not its source: `/proc` cannot even
     /// be read in some containers.
