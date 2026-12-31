@@ -733,6 +733,83 @@ fn dep_info_includes_path_dep_sources_and_build_script_rerun_if_changed() {
     );
 }
 
+/// When sources are updated and the new version is in the shared cache, a
+/// checkout that last built the OLD version must still produce a `.d` that
+/// names the newly added module — not the stale fingerprint from that old
+/// local build.
+#[cargo_test]
+fn dep_info_updated_after_adding_source_on_cache_hit() {
+    require_buck!();
+    let n = nonce() % 1_000_000_000;
+    // Both checkouts use the same nonce so their action hashes agree once
+    // sources match.
+    let initial = format!("pub fn greeting() -> u32 {{ {n} }}");
+    let updated = format!("pub mod extra;\npub fn greeting() -> u32 {{ {n} }}");
+    let extra = "pub fn extra() {}";
+    let workspace = |name: &str, lib: &str, with_extra: bool| {
+        let mut b = project()
+            .at(name)
+            .file(
+                "Cargo.toml",
+                r#"[workspace]
+resolver = "3"
+members = ["app", "mylib"]
+"#,
+            )
+            .file(
+                "app/Cargo.toml",
+                r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+mylib = { path = "../mylib" }
+"#,
+            )
+            .file(
+                "app/src/main.rs",
+                r#"fn main() { println!("{}", mylib::greeting()); }"#,
+            )
+            .file(
+                "mylib/Cargo.toml",
+                r#"[package]
+name = "mylib"
+version = "0.1.0"
+edition = "2024"
+"#,
+            )
+            .file("mylib/src/lib.rs", lib);
+        if with_extra {
+            b = b.file("mylib/src/extra.rs", extra);
+        }
+        b.build()
+    };
+
+    // Checkout A: initial build — mylib compiled locally, fingerprint written.
+    let a = workspace("dep-info-stale-a", &initial, false);
+    buck(&a, "build").run();
+
+    // Checkout B: build with updated sources — mylib compiled fresh with extra.rs;
+    // the new version lands in the shared cache.
+    let b = workspace("dep-info-stale-b", &updated, true);
+    buck(&b, "build").run();
+
+    // Bring A's sources up to match B exactly (same content = same action hash).
+    std::fs::write(a.root().join("mylib/src/lib.rs"), &updated).unwrap();
+    std::fs::write(a.root().join("mylib/src/extra.rs"), extra).unwrap();
+
+    // Build A again — mylib should be a cache hit from B; .d must include extra.rs.
+    buck(&a, "build").run();
+
+    let d = a.root().join("target/debug/app.d");
+    let content = std::fs::read_to_string(&d).expect("read .d file");
+    let extra_path = a.root().join("mylib/src/extra.rs").display().to_string();
+    assert!(
+        content.contains(&extra_path),
+        ".d must include extra.rs after cache hit with updated sources\nactual .d:\n{content}",
+    );
+}
+
 /// The object files rustc leaves beside a library on macOS hold nothing
 /// its rlib does not: binaries name the rlib's members, and an executable
 /// brings a `.dSYM`. They are not kept, unless `BARGO_LIB_OBJECTS=keep`.
