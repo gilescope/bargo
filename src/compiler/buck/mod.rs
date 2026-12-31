@@ -1418,7 +1418,8 @@ impl Jobserver {
         let path = project.join(action::JOBSERVER);
         // Left by a build that was killed, with however many tokens it had.
         let _ = std::fs::remove_file(&path);
-        if nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o644)).is_err() {
+        let made = Command::new("mkfifo").arg(&path).status();
+        if !made.is_ok_and(|s| s.success()) {
             return Ok(None);
         }
         let mut pipe = std::fs::OpenOptions::new()

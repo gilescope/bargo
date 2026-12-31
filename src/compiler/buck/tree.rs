@@ -843,11 +843,8 @@ mod tests {
     fn pipes_are_not_read() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a.rs"), "a").unwrap();
-        nix::unistd::mkfifo(
-            &tmp.path().join("pipe"),
-            nix::sys::stat::Mode::from_bits_truncate(0o644),
-        )
-        .unwrap();
+        let made = Command::new("mkfifo").arg(tmp.path().join("pipe")).status();
+        assert!(made.unwrap().success());
         let files = walk(tmp.path(), "", &[]).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["a.rs"]);
     }

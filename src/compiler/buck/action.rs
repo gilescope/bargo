@@ -97,8 +97,9 @@ pub(super) struct Msvc {
     pub targets: BTreeMap<String, BTreeMap<String, String>>,
 }
 /// `__bargo-exec NAME=VALUE... -- PROGRAM ARGS...` starts a program with the
-/// `DYLD_*` variables given: `sandbox-exec`, a system binary, loses them to
-/// System Integrity Protection.
+/// `DYLD_*` variables given: `sandbox-exec` (arm64e) must not receive them in
+/// its environment because dyld would try to inject the witness into it with
+/// SIP off.  They are partitioned out of `env` before `cmd.envs(env)`.
 const EXEC: &str = "__bargo-exec";
 
 /// Where [`ROOT`] and [`PROJECT`] are in this checkout.
@@ -1066,8 +1067,18 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     });
     if let Some(profile) = profile {
         cmd.arg("-p").arg(profile);
-        let dyld = env.iter().filter(|(key, _)| key.starts_with("DYLD_"));
-        let dyld: Vec<_> = dyld.map(|(key, value)| format!("{key}={value}")).collect();
+        // Extract DYLD_* out of env in one step: they must not go to sandbox-exec
+        // (arm64e) even with SIP off, and they must not be in both env and args.
+        // Strict mode: they go nowhere (sandbox denies all); they are still removed
+        // from env so cmd.envs(env) cannot pass them to sandbox-exec.
+        let (dyld_pairs, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut env)
+            .into_iter()
+            .partition(|(key, _)| key.starts_with("DYLD_"));
+        env = rest;
+        let dyld: Vec<_> = dyld_pairs
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
         // Strict denies bargo its own libraries, so the program runs without
         // them, and unwatched.
         if !dyld.is_empty() && !strict {

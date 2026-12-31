@@ -615,7 +615,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("buck-out")).unwrap();
         let pipe = dir.path().join("jobserver");
-        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
         let mut tokens = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -701,7 +707,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("buck-out")).unwrap();
         let pipe = dir.path().join("jobserver");
-        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o644)).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
         let tokens = File::options().read(true).write(true).open(&pipe);
         let mut tokens = tokens.unwrap();
         let owed = Arc::new(Owed::of(1));
