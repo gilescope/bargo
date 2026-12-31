@@ -20,7 +20,6 @@
 //! [`RECORD`] only for the very same source: the same script, which reads
 //! them unless told otherwise by the environment it runs in.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -47,9 +46,13 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
-/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 3: a search
-/// of PATH is learned as the tool it looked for, not each place it looked.
-const VERSION: u32 = 3;
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 4: paths under
+/// HOME are stored as `@HOME@/...` so they translate between users.
+const VERSION: u32 = 4;
+/// In [`FILE`] and [`RECORD`]: stands for HOME so that a path there is the
+/// same relative path under any user's home. Stored instead of the absolute
+/// form; expanded back to an absolute path when the reads are used.
+const HOME_PLACEHOLDER: &str = "@HOME@";
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -76,6 +79,8 @@ pub(super) struct Learned {
     /// The commit checked out, as `git_head` names it.
     commit: String,
     marker: PathBuf,
+    /// The user's HOME directory, for [`HOME_PLACEHOLDER`] expansion.
+    home: String,
 }
 
 /// [`FILE`].
@@ -176,16 +181,18 @@ impl Learned {
             }
             None => read(&path),
         };
-        let home = gctx.cargo_home();
+        let cargo_home = gctx.cargo_home();
+        let home = std::env::var("HOME").unwrap_or_default();
         Ok(Learned {
             path,
             trusted,
             current: Contents::clone(&loaded),
             loaded,
-            record: read_record(&home.as_path_unlocked().join(RECORD)),
+            record: read_record(&cargo_home.as_path_unlocked().join(RECORD)),
             sources: BTreeMap::new(),
             commit: commit.to_owned(),
             marker: project.join(SHARED),
+            home,
         })
     }
 
@@ -275,17 +282,23 @@ impl Learned {
 
     /// Paths recorded for `id`'s build script: relative ones are in the
     /// workspace, absolute ones this machine's. One only checked starts with
-    /// [`CHECKED`](seal::CHECKED).
-    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = Cow<'_, str>> {
-        let found = self.current.packages.iter().find(|p| p.is(id));
-        found.into_iter().flat_map(|p| {
-            let read = p.read.iter().map(|path| Cow::Borrowed(path.as_str()));
-            let check = p
-                .check
-                .iter()
-                .map(|path| Cow::Owned(format!("{}{path}", seal::CHECKED)));
-            read.chain(check)
-        })
+    /// [`CHECKED`](seal::CHECKED). HOME-relative paths are expanded.
+    pub(super) fn reads(&self, id: PackageId) -> impl Iterator<Item = String> {
+        let home = &self.home;
+        let mut result = Vec::new();
+        if let Some(p) = self.current.packages.iter().find(|p| p.is(id)) {
+            for path in &p.read {
+                if let Some(expanded) = expand_home(path, home) {
+                    result.push(expanded);
+                }
+            }
+            for path in &p.check {
+                if let Some(expanded) = expand_home(path, home) {
+                    result.push(format!("{}{expanded}", seal::CHECKED));
+                }
+            }
+        }
+        result.into_iter()
     }
 
     /// Records `paths` for `id`'s build script, those only checked starting
@@ -303,13 +316,15 @@ impl Learned {
         let package = entry(&mut self.current, &self.sources, id);
         let mut new = Vec::new();
         for path in collapse_git(read) {
-            package.check.remove(&path);
-            if package.read.insert(path.clone()) {
+            let stored = relativize_home(&path, &self.home);
+            package.check.remove(&stored);
+            if package.read.insert(stored) {
                 new.push(path);
             }
         }
         for path in check {
-            if !package.read.contains(&path) && package.check.insert(path.clone()) {
+            let stored = relativize_home(&path, &self.home);
+            if !package.read.contains(&stored) && package.check.insert(stored) {
                 new.push(format!("{}{path}", seal::CHECKED));
             }
         }
@@ -483,10 +498,40 @@ fn in_git(path: &str) -> bool {
 /// Whether `path` is in the workspace: relative, and never above it.
 fn in_workspace(path: &str) -> bool {
     let drive = path.as_bytes().get(1) == Some(&b':');
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || drive {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || drive
+        || path.starts_with(HOME_PLACEHOLDER)
+    {
         return false;
     }
     !path.split('/').any(|part| part == "..")
+}
+
+/// Stores `path` relative to `home` using [`HOME_PLACEHOLDER`] when it falls
+/// under `home`. Paths not under `home`, and those where `home` is empty or
+/// just `/`, are returned unchanged.
+fn relativize_home(path: &str, home: &str) -> String {
+    if !home.is_empty() && home != "/" {
+        let prefix = format!("{home}/");
+        if let Some(rel) = path.strip_prefix(&prefix) {
+            return format!("{HOME_PLACEHOLDER}/{rel}");
+        }
+    }
+    path.to_owned()
+}
+
+/// Expands a [`HOME_PLACEHOLDER`] path to its absolute form under `home`.
+/// Returns `None` when `home` is unset (the path cannot be located; it will
+/// be re-learned on the next build). Non-placeholder paths pass through.
+fn expand_home(path: &str, home: &str) -> Option<String> {
+    let prefix = format!("{HOME_PLACEHOLDER}/");
+    match path.strip_prefix(&prefix) {
+        Some(rel) if !home.is_empty() => Some(format!("{home}/{rel}")),
+        Some(_) => None,
+        None => Some(path.to_owned()),
+    }
 }
 
 /// Why `path` is not a file bargo wrote, if it is not. Git checks a file out
@@ -665,10 +710,7 @@ mod tests {
         // No HOME: home-relative paths are dropped.
         assert_eq!(expand_home("@HOME@/setting", ""), None);
         // Workspace-relative paths pass through.
-        assert_eq!(
-            expand_home("build.rs", "/h2"),
-            Some("build.rs".to_owned())
-        );
+        assert_eq!(expand_home("build.rs", "/h2"), Some("build.rs".to_owned()));
     }
 
     #[test]

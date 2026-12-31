@@ -2835,7 +2835,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
     write_learned(
         &p,
         &format!(
-            "version = 3\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            "version = 4\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             outside.canonicalize().unwrap()
         ),
     );
@@ -3462,8 +3462,8 @@ fn learned_file_of_another_version_is_learned_again() {
         .with_stderr_contains("[..]Learned 1 path read by `nosy`")
         .run();
     let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
-    assert!(learned.contains("version = 3"), "{learned}");
-    write_learned(&p, &learned.replace("version = 3", "version = 2"));
+    assert!(learned.contains("version = 4"), "{learned}");
+    write_learned(&p, &learned.replace("version = 4", "version = 2"));
     // Nor from the record, which the first build shared to.
     let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
     buck(&p, "build")
@@ -7087,11 +7087,15 @@ fn xdg_config_home_path_is_keyed_via_home_expansion() {
     let p2 = package("p2");
 
     buck(&p1, "build").env("HOME", &h1).run();
-    p1.process(p1.bin("xdg")).with_stdout_data("config-one\n").run();
+    p1.process(p1.bin("xdg"))
+        .with_stdout_data("config-one\n")
+        .run();
 
     // h2: same CARGO_HOME, XDG path falls under HOME → translated → "config-two".
     buck(&p2, "build").env("HOME", &h2).run();
-    p2.process(p2.bin("xdg")).with_stdout_data("config-two\n").run();
+    p2.process(p2.bin("xdg"))
+        .with_stdout_data("config-two\n")
+        .run();
 }
 
 /// A build script finds on PATH the tool the shell would, as under cargo; it
