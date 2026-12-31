@@ -126,7 +126,7 @@ fn buck_daemon(p: &Project, args: &str) -> cargo_test_support::Execs {
 struct Daemon<'a>(&'a Project);
 impl Drop for Daemon<'_> {
     fn drop(&mut self) {
-        let project = self.0.root().join("target/bargo");
+        let project = self.0.root().join("target/bargo/debug");
         let _ = self
             .0
             .process("buck2")
@@ -156,7 +156,7 @@ fn builds_workspace_and_runs() {
 
     // buck2's project, `buck-out` and all, is in the target directory.
     assert!(
-        p.root().join("target/bargo/buck-out/v2").is_dir(),
+        p.root().join("target/bargo/debug/buck-out/v2").is_dir(),
         "the buck2 backend did not build into target/bargo"
     );
     p.process(p.bin("app"))
@@ -283,9 +283,13 @@ fn answers(answer: u128) -> String {
 
 /// Whether a build of `p` left rustc's incremental state of `krate` behind.
 fn has_state(p: &Project, krate: &str) -> bool {
-    let kept = p.root().join("target/bargo/buck-out/bargo-incremental");
-    walkdir::WalkDir::new(kept)
+    let kept = |profile| {
+        let project = p.root().join("target/bargo").join(profile);
+        walkdir::WalkDir::new(project.join("buck-out/bargo-incremental"))
+    };
+    ["debug", "release"]
         .into_iter()
+        .flat_map(kept)
         .filter_map(Result::ok)
         .any(|e| {
             let name = e.file_name().to_string_lossy();
@@ -422,7 +426,7 @@ fn an_incremental_library_is_the_same_bytes_in_every_checkout() {
             .env("BARGO_CACHE_ADDRESS", "off")
             .run();
         assert!(has_state(&p, "util"), "no state was kept of `util`");
-        let rlib = walkdir::WalkDir::new(p.root().join("target/bargo/buck-out/v2"))
+        let rlib = walkdir::WalkDir::new(p.root().join("target/bargo/debug/buck-out/v2"))
             .into_iter()
             .filter_map(Result::ok)
             .find(|e| e.path().extension().is_some_and(|x| x == "rlib"))
@@ -614,7 +618,7 @@ fn dep_info_kept_does_not_name_the_checkout() {
 
     let root = p.root();
     let root = root.to_str().unwrap();
-    let named: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo/buck-out/v2/art"))
+    let named: Vec<_> = walkdir::WalkDir::new(p.root().join("target/bargo/debug/buck-out/v2/art"))
         .into_iter()
         .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|x| x == "d"))
@@ -819,7 +823,7 @@ fn a_library_s_loose_objects_are_dropped_unless_kept() {
     require_buck!();
     let answer = (nonce() % 1_000_000_000).to_string();
     let objects = |p: &Project| -> Vec<String> {
-        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+        walkdir::WalkDir::new(p.root().join("target/bargo/debug/buck-out"))
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.path().to_string_lossy().contains("__util-util-"))
@@ -863,7 +867,7 @@ fn an_output_the_cache_holds_is_linked_to_the_cache_s_copy() {
     std::fs::write(&blob, &bytes).unwrap();
     let ino = std::fs::metadata(&blob).unwrap().ino();
     let linked = |p: &Project| {
-        walkdir::WalkDir::new(p.root().join("target/bargo/buck-out"))
+        walkdir::WalkDir::new(p.root().join("target/bargo/debug/buck-out"))
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
@@ -922,7 +926,7 @@ fn no_op_build_does_not_look_for_outputs_to_share() {
             .run()
     };
     build();
-    let state = p.root().join("target/bargo/.bargo/shared.json");
+    let state = p.root().join("target/bargo/debug/.bargo/shared.json");
     let looked = std::fs::metadata(&state).unwrap().modified().unwrap();
     build();
     let again = std::fs::metadata(&state).unwrap().modified().unwrap();
@@ -1714,7 +1718,7 @@ fn what_is_built_from_a_sealed_value_stays_on_this_machine() {
         )
         .build();
     let private = |p: &cargo_test_support::Project| -> Vec<(String, bool)> {
-        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units = p.read_file("target/bargo/debug/.bargo/units.json");
         let units: serde_json::Value = serde_json::from_str(&units).unwrap();
         let units = units["units"].as_array().unwrap();
         let mut found: Vec<_> = units
@@ -1758,7 +1762,7 @@ fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
         .file("src/main.rs", "fn main() {}")
         .build();
     buck(&p, "build").env("LANG", "C").run();
-    let units = p.read_file("target/bargo/.bargo/units.json");
+    let units = p.read_file("target/bargo/debug/.bargo/units.json");
     let units: serde_json::Value = serde_json::from_str(&units).unwrap();
     for unit in units["units"].as_array().unwrap() {
         assert_eq!(unit["private"], false, "{}", unit["name"]);
@@ -1767,7 +1771,7 @@ fn naming_a_variable_every_action_is_given_keeps_nothing_private() {
             "{unit:#}"
         );
     }
-    assert!(!p.root().join("target/bargo/sealed-env").exists());
+    assert!(!p.root().join("target/bargo/.sealed-env").exists());
 }
 
 /// `HOME` and `PATH` are bargo's to give (out of the key, or as learned
@@ -1789,12 +1793,15 @@ fn naming_home_or_path_keeps_nothing_private() {
         buck(&p, "build")
             .with_stderr_contains("[..]Commands: [..]local: 0)[..]")
             .run();
-        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units = p.read_file("target/bargo/debug/.bargo/units.json");
         let units: serde_json::Value = serde_json::from_str(&units).unwrap();
         for unit in units["units"].as_array().unwrap() {
             assert_eq!(unit["private"], false, "{name}: {}", unit["name"]);
         }
-        assert!(!p.root().join("target/bargo/sealed-env").exists(), "{name}");
+        assert!(
+            !p.root().join("target/bargo/.sealed-env").exists(),
+            "{name}"
+        );
     }
 }
 
@@ -1842,7 +1849,7 @@ fn privacy_follows_what_is_built_from_a_sealed_value_and_no_further() {
         .file("c/src/lib.rs", "pub fn c() {}")
         .build();
     let units = |p: &cargo_test_support::Project| -> Vec<serde_json::Value> {
-        let units = p.read_file("target/bargo/.bargo/units.json");
+        let units = p.read_file("target/bargo/debug/.bargo/units.json");
         let units: serde_json::Value = serde_json::from_str(&units).unwrap();
         units["units"].as_array().unwrap().clone()
     };
@@ -1914,7 +1921,8 @@ fn a_build_configuration_variable_is_keyed_in_the_clear() {
     p.process(p.bin("vendoring"))
         .with_stdout_data(format!("{value}\n"))
         .run();
-    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    let units =
+        std::fs::read_to_string(p.root().join("target/bargo/debug/.bargo/units.json")).unwrap();
     assert!(units.contains(value), "not in the command:\n{units}");
 }
 
@@ -1955,7 +1963,7 @@ fn a_cache_ca_is_given_to_buck2() {
         .env("BARGO_CACHE_ADDRESS", "grpcs://127.0.0.1:9092")
         .env("BARGO_CACHE_CA", "ca.pem")
         .run();
-    let config = p.read_file("target/bargo/.buckconfig");
+    let config = p.read_file("target/bargo/debug/.buckconfig");
     let want = format!("tls_ca_certs = {}\n", p.root().join("ca.pem").display());
     assert!(config.contains(&want), "{config}");
     // buck2 takes no `grpcs` scheme ("you should omit it"): `tls` says it.
@@ -2074,7 +2082,7 @@ fn reads_outside(outside: &std::path::Path) -> Project {
 /// Where what a checkout's build scripts were learned to read is recorded:
 /// in its target directory, never in the workspace.
 fn learned_file(p: &Project) -> std::path::PathBuf {
-    p.root().join("target/bargo/.bargo/learned.toml")
+    p.root().join("target/bargo/debug/.bargo/learned.toml")
 }
 
 /// Writes [`learned_file`] as bargo does: readable by its owner alone.
@@ -2153,7 +2161,7 @@ fn bargo_s_directory_that_is_a_link_is_refused() {
         .file("Cargo.toml", &basic_manifest("linked", "0.1.0"))
         .file("src/main.rs", "fn main() {}")
         .build();
-    let bargo = p.root().join("target/bargo");
+    let bargo = p.root().join("target/bargo/debug");
     std::fs::create_dir_all(&bargo).unwrap();
     std::os::unix::fs::symlink(&elsewhere, bargo.join(".bargo")).unwrap();
 
@@ -2276,7 +2284,7 @@ fn build_script_is_confined() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let outside = paths::root().join("outside.txt");
     // `project()`'s root.
-    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let bargo_s = paths::root().join("foo/target/bargo/debug/.bargo/planted.txt");
     let p = tries_to_get_out(&[&outside, &bargo_s], &listener);
     buck(&p, "build").run();
     p.process(p.bin("escape"))
@@ -4180,7 +4188,7 @@ fn library_dependents_compile_against_metadata_only() {
     // `mid` needs only `base`'s metadata, so it does not wait for `base`'s
     // code generation: it depends on an action that generates no code.
     let graph: serde_json::Value =
-        serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+        serde_json::from_str(&p.read_file("target/bargo/debug/.bargo/units.json")).unwrap();
     let units = graph["units"].as_array().unwrap();
     let unit = |prefix: &str| {
         units
@@ -4284,7 +4292,7 @@ fn pipelined_workspace(nonce: u128) -> cargo_test_support::ProjectBuilder {
 /// What is left in the hand-off directory, where a pipelined library's
 /// rustc finishes after its metadata action has ended.
 fn handoff_leftovers(p: &Project) -> Vec<std::path::PathBuf> {
-    let dir = p.root().join("target/bargo/buck-out/bargo-handoff");
+    let dir = p.root().join("target/bargo/debug/buck-out/bargo-handoff");
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -4341,7 +4349,7 @@ fn pipelining_is_on_by_default() {
     let p = pipelined_workspace(nonce() % 1_000_000_000).build();
     let metas = |p: &Project| {
         let graph: serde_json::Value =
-            serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+            serde_json::from_str(&p.read_file("target/bargo/debug/.bargo/units.json")).unwrap();
         let units = graph["units"].as_array().unwrap().clone();
         let names = units.iter().map(|u| u["name"].as_str().unwrap().to_owned());
         names.filter(|name| name.ends_with("-meta")).count()
@@ -4428,7 +4436,7 @@ fn pipelined_library_waits_for_no_dependency_s_codegen() {
     p.process(p.bin("app")).with_stdout_data("7\n").run();
 
     let graph: serde_json::Value =
-        serde_json::from_str(&p.read_file("target/bargo/.bargo/units.json")).unwrap();
+        serde_json::from_str(&p.read_file("target/bargo/debug/.bargo/units.json")).unwrap();
     let units = graph["units"].as_array().unwrap();
     let names: Vec<&str> = units.iter().map(|u| u["name"].as_str().unwrap()).collect();
     let pipelined = |dep: &str| names.contains(&format!("{dep}-meta").as_str());
@@ -5443,7 +5451,7 @@ fn build_script_may_run_a_nested_build_as_the_wasm_builder_does() {
     // buck2's output; and its target directory, a cache by its CACHEDIR.TAG,
     // is not kept as part of the script's output.
     // Action outputs; buck2 tags `v2` itself as a cache.
-    let buck_out = p.root().join("target/bargo/buck-out/v2/art");
+    let buck_out = p.root().join("target/bargo/debug/buck-out/v2/art");
     assert!(buck_out.is_dir());
     let found = |name: &str| {
         walkdir::WalkDir::new(&buck_out)
@@ -5680,7 +5688,7 @@ fn buck2_crawls_the_project_rather_than_watch_it() {
     // change at the project's root, and buck2 then drops all it knew: every
     // no-op build analysed every target again, some 3.5 s.
     p.process("buck2")
-        .cwd(p.root().join("target/bargo"))
+        .cwd(p.root().join("target/bargo/debug"))
         .args(&["--no-buckd", "audit", "config", "buck2.file_watcher"])
         .with_stdout_contains("[..]fs_hash_crawler[..]")
         .run();
@@ -5694,7 +5702,7 @@ fn daemon_started_with_other_settings_is_restarted() {
     require_buck!();
     let p = workspace("foo", "7").build();
     buck(&p, "build").run();
-    let project = p.root().join("target/bargo");
+    let project = p.root().join("target/bargo/debug");
     let buckd = || {
         let mut e = p.process("buck2");
         e.cwd(&project);
@@ -5733,7 +5741,9 @@ fn an_idle_daemon_stops_by_itself() {
     let _daemon = Daemon(&p);
     buck(&p, "build").env("BARGO_BUCK2_ARGS", "").run();
     let mut status = p.process("buck2");
-    status.cwd(p.root().join("target/bargo")).arg("status");
+    status
+        .cwd(p.root().join("target/bargo/debug"))
+        .arg("status");
     // test-support shows `\` as `/`: status's escaped quotes read `/"`.
     status
         .with_stdout_contains(r#"[..]daemon_idle_timeout_s/":1800[..]"#)
@@ -5750,7 +5760,7 @@ fn buck2_is_the_default_backend() {
         .env("BARGO_SHOW_BUCK2", "1")
         .with_stderr_contains("[..]Commands: [..]")
         .run();
-    assert!(p.root().join("target/bargo/buck-out/v2").is_dir());
+    assert!(p.root().join("target/bargo/debug/buck-out/v2").is_dir());
 }
 
 /// A `PATH` with no `buck2` on it, but still `rustc`.
@@ -5847,7 +5857,7 @@ fn cache_off_builds_with_buck2_alone() {
     p.process(p.bin("app"))
         .with_stdout_data("answer 12\n")
         .run();
-    let config = std::fs::read_to_string(p.root().join("target/bargo/.buckconfig")).unwrap();
+    let config = std::fs::read_to_string(p.root().join("target/bargo/debug/.buckconfig")).unwrap();
     assert!(!config.contains("buck2_re_client"), "{config}");
 }
 
@@ -6069,7 +6079,7 @@ fn another_toolchain_builds_again() {
             .run();
         // The compiler that buck2's results are keyed by.
         let key = || {
-            let units = p.root().join("target/bargo/.bargo/units.json");
+            let units = p.root().join("target/bargo/debug/.bargo/units.json");
             let units = std::fs::read(units).unwrap();
             serde_json::from_slice::<serde_json::Value>(&units).unwrap()["rustc"].clone()
         };
@@ -6855,16 +6865,42 @@ fn fix_lets_only_the_fixed_crates_write_the_workspace() {
     }
     let source = paths::root().join("foo/src/planted.rs");
     let git = paths::root().join("foo/.git/planted");
-    let bargo_s = paths::root().join("foo/target/bargo/.bargo/planted.txt");
+    let bargo_s = paths::root().join("foo/target/bargo/debug/.bargo/planted.txt");
+    // Another profile's, which that profile's next build would act on.
+    let other_s = paths::root().join("foo/target/bargo/release/.bargo/planted.txt");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = tries_to_get_out(&[&source, &git, &bargo_s], &listener);
+    let p = tries_to_get_out(&[&source, &git, &bargo_s, &other_s], &listener);
     std::fs::create_dir_all(p.root().join(".git")).unwrap();
+    std::fs::create_dir_all(other_s.parent().unwrap()).unwrap();
     buck(&p, "fix --allow-no-vcs").run();
     buck(&p, "build").run();
     p.process(p.bin("escape"))
         .with_stdout_data(got_only_the_network())
         .run();
-    assert!(!source.exists() && !git.exists() && !bargo_s.exists());
+    assert!(!source.exists() && !git.exists() && !bargo_s.exists() && !other_s.exists());
+}
+
+/// A `target/` made by `mkdir` before the first build, without CACHEDIR.TAG,
+/// must not cause the second build to recompile. Without path exclusion the
+/// listing walks target/ and the hash changes between builds (first: empty
+/// dir; second: full of artifacts), forcing every unit to be rebuilt.
+///
+/// Also guards against the Windows OS error 33: the listing thread must
+/// not reach `target/bargo/debug.lock` while the main thread holds it.
+#[cargo_test]
+fn preexisting_empty_target_does_not_cause_rebuild() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", "pub fn a() {}")
+        .build();
+    // Simulate a tool (or test fixture) that creates target/ before bargo runs.
+    std::fs::create_dir_all(p.root().join("target")).unwrap();
+    buck(&p, "build").run();
+    // Second build: nothing should recompile.
+    buck(&p, "build")
+        .with_stderr_contains("[..]Commands: [..](cached: [..], local: 0)[..]")
+        .run();
 }
 
 /// A misspelt setting is refused, never taken as `on` or `off`.
@@ -6900,7 +6936,7 @@ fn fix_runs_on_buck2() {
         "pub fn f() -> u8 { let x = 1; x }"
     );
     assert!(
-        p.root().join("target/bargo/buck-out").is_dir(),
+        p.root().join("target/bargo/debug/buck-out").is_dir(),
         "buck2 did not build it"
     );
     // Incremental state is the job queue's: actions do without it.
@@ -6918,7 +6954,7 @@ fn a_local_cache_gets_many_narrow_connections() {
     require_buck!();
     let p = workspace("foo", "16").build();
     buck(&p, "build").run();
-    let config = p.read_file("target/bargo/.buckconfig");
+    let config = p.read_file("target/bargo/debug/.buckconfig");
     assert!(config.contains("max_connections = 400\n"), "{config}");
     assert!(
         config.contains("max_concurrency_per_connection = 25\n"),
@@ -7525,7 +7561,7 @@ fn verify_finds_nothing_in_a_sound_build() {
         .with_stderr_contains("[..]Verified[..] units: built again without the cache, the same[..]")
         .with_stderr_does_not_contain("[..]different each time it is built[..]")
         .run();
-    let dir = p.root().join("target/bargo/buck-out");
+    let dir = p.root().join("target/bargo/debug/buck-out");
     assert!(dir.join("v2").exists());
     assert!(!dir.join("bargo-given").exists() && !dir.join("bargo-again").exists());
 }
@@ -7647,7 +7683,7 @@ fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String,
     p.process(target_dir.join("debug/app"))
         .with_stdout_data("42 42\n")
         .run();
-    let made = target_dir.join("bargo/buck-out/v2/art");
+    let made = target_dir.join("bargo/debug/buck-out/v2/art");
     let mut linked = std::collections::BTreeMap::new();
     for entry in walkdir::WalkDir::new(&made) {
         let entry = entry.unwrap();
@@ -7783,23 +7819,60 @@ fn a_machine_s_jobs_are_a_number_or_off() {
 }
 
 /// cargo lets a dev and a release build run at once in one target directory,
-/// as each has a directory of its own there. bargo has one buck2 project for
-/// both, so the second waits: it used to replace the first's build graph, and
-/// empty the directory its compilers hand their results over in.
+/// as each has a directory of its own there: so has each of bargo's.
 #[cargo_test]
-fn two_builds_in_one_target_directory_take_turns() {
+fn a_dev_and_a_release_build_run_side_by_side() {
     require_buck!();
     let n = nonce();
+    // Where a confined script of either build may write, and the other look.
+    let temp = match cfg!(windows) {
+        true => std::env::temp_dir(),
+        false => "/tmp".into(),
+    };
+    let sync = temp.join("bargo-actions").join(format!("overlap-{n}"));
+    std::fs::create_dir_all(&sync).unwrap();
+    // Cleanup best-effort: sync dir is in /tmp with a nonce, OS cleans it.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(sync.clone());
+    // Each build script writes its own marker, then waits (up to 120 s) for
+    // the other's. Sequential builds (e.g. both using the same profile lock)
+    // cause a timeout; parallel debug+release builds succeed.
+    let sync_str = sync.display().to_string();
+    // The two programs each print their profile name so the test can verify
+    // they were built for the right profile.
     let p = project()
         .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
         .file(
             "build.rs",
             &format!(
-                "fn main() {{ // {n}\n\
-                 std::thread::sleep(std::time::Duration::from_secs(4)); }}"
+                r#"fn main() {{
+    let _: u128 = {n}; // unique per test run
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let sync = std::path::Path::new({sync_str:?});
+    std::fs::write(sync.join(&profile), "ready").unwrap();
+    let other = if profile == "debug" {{ "release" }} else {{ "debug" }};
+    let start = std::time::Instant::now();
+    while !sync.join(other).exists() {{
+        assert!(start.elapsed().as_secs() < 120, "timed out waiting for {{}} build script", other);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }}
+}}"#
             ),
         )
-        .file("src/main.rs", &format!("fn main() {{ println!(\"{n}\") }}"))
+        .file(
+            "src/main.rs",
+            &format!(
+                r#"fn main() {{
+    let profile = if cfg!(debug_assertions) {{ "debug" }} else {{ "release" }};
+    println!("{{profile}} {n}");
+}}"#
+            ),
+        )
         .build();
     let start = |args: &str| {
         let mut command = buck(&p, args).build_command();
@@ -7807,27 +7880,27 @@ fn two_builds_in_one_target_directory_take_turns() {
         command.spawn().unwrap()
     };
     let dev = start("build");
-    // Its script sleeps by the time the project is written.
-    let project = p.root().join("target/bargo/.bargo/units.json");
-    while !project.exists() {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     let release = start("build --release");
     for (name, build) in [("dev", dev), ("release", release)] {
         let output = build.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{name}:\n{stderr}");
-        assert_eq!(
-            stderr.contains("Blocking waiting for file lock on build directory"),
-            name == "release",
-            "{name}:\n{stderr}"
-        );
+        // Not of the package cache's lock, which any two builds may meet at.
+        let waited = stderr.contains("Blocking waiting for file lock on build directory");
+        assert!(!waited, "{name}:\n{stderr}");
     }
     for profile in ["debug", "release"] {
+        assert!(p.root().join("target/bargo").join(profile).is_dir());
         let program = p.root().join("target").join(profile).join("app");
         let program = program.with_extension(std::env::consts::EXE_EXTENSION);
-        let said = std::process::Command::new(program).output().unwrap().stdout;
-        assert_eq!(String::from_utf8_lossy(&said).trim(), n.to_string());
+        let output = std::process::Command::new(&program).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            said.trim(),
+            format!("{profile} {n}"),
+            "wrong output from {}",
+            program.display()
+        );
     }
 }
 
@@ -7900,7 +7973,7 @@ fn a_variable_a_crate_needs_is_given_to_it() {
     let said = p.process(p.bin("app")).exec_with_output().unwrap().stdout;
     assert!(String::from_utf8_lossy(&said).starts_with(secret));
     // It is not public, so not written into the command.
-    let units = std::fs::read_to_string(p.root().join("target/bargo/.bargo/units.json"));
+    let units = std::fs::read_to_string(p.root().join("target/bargo/debug/.bargo/units.json"));
     assert!(!units.unwrap().contains(secret));
 }
 
@@ -7946,7 +8019,7 @@ fn a_forced_variable_wins_over_the_shell_for_a_script() {
         .with_stdout_data("config shell-value\n")
         .run();
     // Neither is public: the shell's is not written into the script's command.
-    let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+    let units = std::fs::read(p.root().join("target/bargo/debug/.bargo/units.json")).unwrap();
     let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
     let mut units = units["units"].as_array().unwrap().iter();
     let script = units.find(|unit| !unit["sealed_env"]["BARGO_TEST_PLAIN"].is_null());
@@ -8003,7 +8076,7 @@ fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
             .env("BARGO_TEST_CPU", cpu)
             .env(flags.0, flags.1)
             .run();
-        let units = std::fs::read(p.root().join("target/bargo/.bargo/units.json")).unwrap();
+        let units = std::fs::read(p.root().join("target/bargo/debug/.bargo/units.json")).unwrap();
         let units: serde_json::Value = serde_json::from_slice(&units).unwrap();
         units["rustc"].as_str().unwrap().to_owned()
     };
@@ -8017,6 +8090,193 @@ fn what_is_built_for_the_native_cpu_is_keyed_by_the_cpu() {
     // Any other is the same on every machine.
     let named = ("RUSTFLAGS", "-C debuginfo=0");
     assert_eq!(key("znver3", named), key("znver4", named));
+}
+
+/// An edit to a generated workspace member inside target/ triggers a rebuild,
+/// whether or not target/ holds a CACHEDIR.TAG and whether or not the workspace
+/// is a git repository. The package is a path dependency auto-added to the
+/// workspace; its source is inside the excluded target/ directory.
+#[cargo_test]
+fn edit_to_generated_member_inside_target_triggers_rebuild() {
+    require_buck!();
+    let have_git = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok();
+    for tag in [false, true] {
+        for git_repo in [false, true] {
+            if git_repo && !have_git {
+                continue;
+            }
+            let p = project()
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+                     [dependencies]\ndep={path=\"target/gen/dep\"}\n[workspace]\n",
+                )
+                .file("src/main.rs", "fn main(){println!(\"{}\",dep::f())}")
+                .file(
+                    "target/gen/dep/Cargo.toml",
+                    "[package]\nname=\"dep\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                )
+                .file("target/gen/dep/src/lib.rs", "pub fn f()->u32{1}")
+                .build();
+            if tag {
+                std::fs::write(
+                    p.root().join("target/CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                )
+                .unwrap();
+            }
+            if git_repo {
+                git(&p.root(), &["init", "-q"]);
+                git(&p.root(), &["add", "Cargo.toml", "src/main.rs"]);
+            }
+            buck(&p, "build").run();
+            p.process(p.bin("app")).with_stdout_data("1\n").run();
+            p.change_file("target/gen/dep/src/lib.rs", "pub fn f()->u32{2}");
+            buck(&p, "build").run();
+            p.process(p.bin("app")).with_stdout_data("2\n").run();
+        }
+    }
+}
+
+/// A target directory that holds a package's own source hides none of it:
+/// each edit is built. Not on Windows, where the listing then meets the
+/// locks this build holds there.
+#[cfg(not(windows))]
+#[cargo_test]
+fn edits_to_source_in_the_target_directory_are_built() {
+    require_buck!();
+    let n = nonce();
+    let main = |edit| format!("fn main(){{println!(\"{edit} {n}\")}}");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &main(1))
+        .build();
+    for edit in 1..=3 {
+        p.change_file("src/main.rs", &main(edit));
+        buck(&p, "build").env("CARGO_TARGET_DIR", "src").run();
+        p.process(p.root().join("src/debug/app"))
+            .with_stdout_data(format!("{edit} {n}\n"))
+            .run();
+    }
+}
+
+/// A workspace with a custom build directory holding a stand-in lock file still
+/// detects source edits: the build dir is excluded from the listing.
+#[cargo_test]
+fn edit_to_source_with_custom_build_dir_triggers_rebuild() {
+    require_buck!();
+    let n = nonce();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", &format!("fn main(){{println!(\"1 {n}\")}}"))
+        .file(".cargo/config.toml", "[build]\nbuild-dir = \"out\"\n")
+        .build();
+    // A stand-in lock file in `out/` simulates what a build may leave.
+    std::fs::create_dir_all(p.root().join("out")).unwrap();
+    std::fs::write(p.root().join("out/fake.lock"), b"lock").unwrap();
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("1 {n}\n"))
+        .run();
+    p.change_file("src/main.rs", &format!("fn main(){{println!(\"2 {n}\")}}"));
+    buck(&p, "build").run();
+    p.process(p.bin("app"))
+        .with_stdout_data(format!("2 {n}\n"))
+        .run();
+}
+
+/// A build directory among a package's source hides no module there.
+#[cfg(not(windows))]
+#[cargo_test]
+fn edits_to_a_module_in_the_build_directory_are_built() {
+    require_buck!();
+    let n = nonce();
+    let module = |edit| format!("pub const SAID: &str = \"{edit} {n}\";");
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file(".cargo/config.toml", "[build]\nbuild-dir = \"src/made\"\n")
+        .file(
+            "src/main.rs",
+            "mod made { pub mod said; } fn main() { println!(\"{}\", made::said::SAID) }",
+        )
+        .file("src/made/said.rs", &module(1))
+        .build();
+    for edit in 1..=3 {
+        p.change_file("src/made/said.rs", &module(edit));
+        buck(&p, "build").run();
+        p.process(p.bin("app"))
+            .with_stdout_data(format!("{edit} {n}\n"))
+            .run();
+    }
+}
+
+/// A link at `target/bargo/<profile>.lock` from a checkout is refused before
+/// the build opens the file: no hang and no error about a file lock.
+#[cfg(unix)]
+#[cargo_test]
+fn link_at_bargo_profile_lock_is_refused() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("app", "0.1.0"))
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    // Plant a symlink where the debug profile lock would be.
+    let bargo = p.root().join("target/bargo");
+    std::fs::create_dir_all(&bargo).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", bargo.join("debug.lock")).unwrap();
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `[..]debug.lock` is a link[..]")
+        .run();
+}
+
+/// A profile named `sealed-env` does not clash with the sealed values storage
+/// (`.sealed-env` has a leading `.` and can never be a profile name).
+#[cargo_test]
+fn profile_named_sealed_env_builds() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+             [profile.sealed-env]\ninherits=\"dev\"\n",
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    buck(&p, "build --profile sealed-env").run();
+    // Still there once the build has cleared its sealed values.
+    assert!(p.root().join("target/bargo/sealed-env").is_dir());
+}
+
+/// Both `bargo doc` and `bargo doc --release` succeed when run concurrently:
+/// the doc uplift step is serialised by an exclusive lock.
+#[cargo_test]
+fn concurrent_doc_and_doc_release_both_succeed() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("lib", "0.1.0"))
+        .file("src/lib.rs", "/// A function.\npub fn f() {}")
+        .build();
+    // Build both profiles' documentation concurrently.
+    let start = |args: &str| {
+        let mut cmd = buck(&p, args).build_command();
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let doc = start("doc");
+    let release = start("doc --release");
+    for (name, job) in [("doc", doc), ("doc --release", release)] {
+        let out = job.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}:\n{stderr}");
+    }
+    assert!(
+        p.root().join("target/doc/lib/index.html").is_file(),
+        "target/doc/lib/index.html must exist after both doc builds"
+    );
 }
 
 /// A confined action cannot write `xcrun`'s cache, so bargo has the answers

@@ -126,10 +126,9 @@ pub(super) const BACKEND_ENV: &str = "BARGO_BACKEND";
 /// the workspace's own files: `BARGO` collided with a `bargo` directory on
 /// macOS, whose file systems ignore case.
 const BUILDFILE: &str = ".bargo.buck";
-/// In the target directory: held by the one build that may use the buck2
-/// project. Not in the project, where buck2 reads every file: Windows lets no
-/// other program read one that is locked.
-const PROJECT_LOCK: &str = ".bargo-lock";
+/// In the target directory: each profile's buck2 project, and what builds of
+/// any of them share.
+const PROJECTS: &str = "bargo";
 /// Set in the command of a unit `cargo fix` runs its rustc proxy for.
 const FIX_PROXY_MARK: &str = "__CARGO_FIX_PLZ";
 /// The addresses of `cargo fix`'s servers, which its rustc proxy reports to.
@@ -247,7 +246,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    it was linked at, so one made again in another checkout was another file.
 /// 15. The variables a crate read and was not given are saved with its
 ///    diagnostics. Before, `option_env!` of one that was set gave `None`.
-const EPOCH: u32 = 15;
+/// 16. A project is a directory further down, which on macOS a linked file's
+///    names for its objects say (`target/bargo/debug`).
+const EPOCH: u32 = 16;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -344,7 +345,30 @@ const FORWARDED_ENV: &[&str] = &[
 /// buck2 cannot build it; for [`compile`].
 pub(crate) fn early_listing(ws: &Workspace<'_>) -> Option<tree::Trees> {
     let off = ws.gctx().get_env(BACKEND_ENV).is_ok_and(|v| v == "cargo");
-    (action::runner().is_some() && !off).then(|| tree::Trees::listing(ws.root()))
+    if action::runner().is_none() || off {
+        return None;
+    }
+    let ws_root = ws.root();
+    let target = ws.target_dir().as_path_unlocked().to_owned();
+    let build = ws.build_dir().as_path_unlocked().to_owned();
+    // Not one that holds source of a member rooted outside it, or lies among
+    // that member's source: an edit there must be seen.
+    let holds_source = |dir: &Path| {
+        ws.members()
+            .filter(|m| !m.root().starts_with(dir))
+            .any(|m| {
+                let mut paths = m.targets().iter().filter_map(|t| t.src_path().path());
+                paths.any(|path| {
+                    let among = path.parent().filter(|parent| *parent != m.root());
+                    path.starts_with(dir) || among.is_some_and(|among| dir.starts_with(among))
+                })
+            })
+    };
+    // Whatever `target` holds, no source is in what is bargo's own there.
+    let mut excluded = vec![target.join(PROJECTS)];
+    excluded.extend([target, build].into_iter().filter(|dir| !holds_source(dir)));
+    excluded.retain(|dir| dir.starts_with(ws_root) && dir != ws_root);
+    Some(tree::Trees::listing(ws.root(), excluded))
 }
 
 /// Whether this invocation builds with buck2.
@@ -414,13 +438,17 @@ pub(crate) fn compile<'gctx>(
     let _server = server
         .map(|server| server.start(move |msg| drop(fixes.send(msg))))
         .transpose()?;
-    // cargo's own lock is a profile's: a dev and a release build run at once.
-    // They have one buck2 project between them, so here they take turns.
-    let _project = runner.bcx.ws.target_dir().open_rw_exclusive_create(
-        PROJECT_LOCK,
-        gctx,
-        "build directory",
-    )?;
+    // Check for links before the lock: a link at `target/bargo` or at the
+    // lock file itself (from a checkout) would send writes elsewhere or cause
+    // a deadlock. One place does this check; `build` no longer calls it.
+    refuse_links(&project_dir(&runner))?;
+    // One build at a time may use a project. cargo's own lock on the profile's
+    // directory sees to that, but is shared under `-Zfine-grain-locking`.
+    // Beside the project, not in it, where buck2 reads every file: Windows
+    // lets no other program read one that is locked.
+    let lock = format!("{}.lock", runner.bcx.profiles.get_dir_name());
+    let projects = runner.bcx.ws.target_dir().join(PROJECTS);
+    let _project = projects.open_rw_exclusive_create(lock, gctx, "build directory")?;
     let built = build(&runner, &fixed, listed.unwrap_or_default());
     // What a failed build's proxies reported.
     print_fixes(&runner, &fixed)?;
@@ -592,11 +620,10 @@ fn build(
     let cache = check_cache(gctx, gctx.get_env(CACHE_ENV).unwrap_or(DEFAULT_CACHE))?;
     #[cfg(unix)]
     let sharing = sharing(gctx, cache.as_ref())?;
-    refuse_links(project)?;
     paths::create_dir_all(project)?;
     action::settle_out_dirs(&roots)?;
     // Held until no action that reads a sealed value can run.
-    let values = secret_env::Values::hold(project)?;
+    let values = secret_env::Values::hold(action::projects(project))?;
     // Digests of the packages' directories: the workspace is listed once.
     // Listed while cargo resolved, which writes the lockfile.
     let lockfile = runner.bcx.ws.lock_root();
@@ -876,6 +903,16 @@ fn build(
                 let out = out_of(name)?.out.clone();
                 out.with_context(|| format!("buck2 reported no output for `{name}`"))
             };
+            // Two concurrent `bargo doc` builds (e.g. debug and release) have
+            // separate profile locks, so both can reach this point at once.
+            // Serialise the publish step with a dotted-name lock (can never be
+            // a profile name) so they don't corrupt each other's `target/doc`.
+            let _doc_lock = runner
+                .bcx
+                .ws
+                .target_dir()
+                .join(PROJECTS)
+                .open_rw_exclusive_create(".doc.lock", gctx, "doc directory")?;
             doc::uplift(runner, &units, &docs, project, &out_of)?;
         }
         recorder.record(runner, &units, &failures)?;
@@ -2054,7 +2091,8 @@ fn export(
                     // One bargo gives every action is in the clear already.
                     let sealer = match &mut sealer {
                         Some(sealer) => sealer,
-                        None => sealer.insert(secret_env::Sealer::new(gctx, &project)?),
+                        None => sealer
+                            .insert(secret_env::Sealer::new(gctx, action::projects(&project))?),
                     };
                     sealed_env.insert(key.to_owned(), sealer.seal(key, value)?);
                 }
@@ -3023,10 +3061,13 @@ fn check_cache<'a>(gctx: &GlobalContext, address: &'a str) -> CargoResult<Option
     }))
 }
 
-/// buck2's project: in the target directory, out of the workspace's way.
+/// buck2's project: in the target directory, out of the workspace's way. One
+/// a profile, as cargo has a directory of its own for each: they build nothing
+/// in common, and buck2 runs no two builds at once whose files differ.
 fn project_dir(runner: &BuildRunner<'_, '_>) -> PathBuf {
     let target_dir = runner.bcx.ws.target_dir();
-    target_dir.as_path_unlocked().join("bargo")
+    let profile = runner.bcx.profiles.get_dir_name();
+    target_dir.as_path_unlocked().join(PROJECTS).join(profile)
 }
 
 /// Refuses a link where bargo writes its project: one that came with the
@@ -3047,6 +3088,7 @@ fn refuse_links(project: &Path) -> CargoResult<()> {
         )
     };
     for dir in [
+        action::projects(project).to_owned(),
         project.to_owned(),
         project.join(".bargo"),
         project.join(".bargo/platforms"),
