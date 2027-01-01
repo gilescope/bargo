@@ -1053,8 +1053,15 @@ fn learn_reads(
     denied: BTreeMap<String, BTreeSet<String>>,
 ) -> CargoResult<()> {
     let again = denied.iter().map(|(name, paths)| {
-        let paths = paths.iter().join("`, `");
-        format!("\n  {name}: `{paths}`")
+        let paths = paths
+            .iter()
+            .filter(|p| !p.starts_with(checkout::HOME) && !p.starts_with(checkout::CHECKOUT))
+            .join("`, `");
+        if paths.is_empty() {
+            String::new()
+        } else {
+            format!("\n  {name}: `{paths}`")
+        }
     });
     let again = again.collect::<String>();
     // Each path at `-v` only: they are all in the learned file, and a script
@@ -1093,6 +1100,7 @@ fn learn_reads(
             let names = format!("`{}` ({key}) names HOME: {how}", id.name());
             gctx.shell()
                 .verbose(|shell| shell.status("Learned", &names))?;
+            named += 1;
         }
         let new = match script {
             true => lock.learn_reads(id, paths),
