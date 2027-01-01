@@ -1082,6 +1082,18 @@ fn learn_reads(
                 .verbose(|shell| shell.status("Learned", &names))?;
             named += 1;
         }
+        let home_how = paths
+            .iter()
+            .find_map(|p| p.strip_prefix(checkout::HOME))
+            .map(|how| how.replace(action::ROOT, "."));
+        paths.retain(|p| !p.starts_with(checkout::HOME));
+        if let Some(how) = home_how
+            && lock.learn_home(id, key.clone())
+        {
+            let names = format!("`{}` ({key}) names HOME: {how}", id.name());
+            gctx.shell()
+                .verbose(|shell| shell.status("Learned", &names))?;
+        }
         let new = match script {
             true => lock.learn_reads(id, paths),
             false => lock.learn_compile_reads(id, paths),
@@ -2315,6 +2327,15 @@ fn export(
             || package_dir.is_some() && checkout::too_short(ws_root);
         if names_checkout && !script {
             reads.push(checkout::read(ws_root));
+        }
+        // HOME, for a crate whose output embeds it.
+        if lock.names_home(unit.pkg.package_id(), &crate_key(unit)) {
+            let home_str = home
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|s| s.as_str());
+            reads.push(checkout::home_read(home_str));
         }
         let package_dir = package_dir
             .map(|dir| {

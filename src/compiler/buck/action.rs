@@ -783,6 +783,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut reads = Vec::new();
     let mut tools = Vec::new();
     let mut keyed_by_checkout = false;
+    let mut keyed_by_home = false;
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
@@ -826,6 +827,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 }
                 if path == checkout::CHECKOUT {
                     keyed_by_checkout = true;
+                    continue;
+                }
+                if path == checkout::HOME {
+                    keyed_by_home = true;
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
@@ -1348,6 +1353,14 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         if let Some(how) = how {
             unlisted.push(format!("{}{how}", checkout::CHECKOUT));
         }
+        if !keyed_by_home {
+            let home_path = path_file(project, HOME_FILE).ok().and_then(|h| h.into_string().ok());
+            if let Some(home) = home_path.as_deref().filter(|h| !checkout::home_too_short(h)) {
+                if let Some(how) = checkout::home_named_by_compile(&out, home, &roots)? {
+                    unlisted.push(format!("{}{how}", checkout::HOME));
+                }
+            }
+        }
         if !unlisted.is_empty() {
             // As a script's: not kept, the command not naming them.
             let mut err = std::io::stderr().lock();
@@ -1390,6 +1403,28 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         split_pages(&out, crate_name)?;
     }
     if script {
+        if output.status.success() && !keyed_by_home {
+            if let Some(unit) = unit {
+                let home_path = path_file(project, HOME_FILE).ok().and_then(|h| h.into_string().ok());
+                if let Some(home) = home_path.as_deref().filter(|h| !checkout::home_too_short(h)) {
+                    let how = checkout::home_in_script_output(&output.stdout, home, &roots)
+                        .or_else(|| {
+                            script_out_dir.as_deref().and_then(|dir| {
+                                checkout::home_in_out_dir(Path::new(dir), home, &roots)
+                                    .ok()
+                                    .flatten()
+                            })
+                        });
+                    if let Some(how) = how {
+                        let mut err = std::io::stderr().lock();
+                        writeln!(err, "{}\t{unit}\t{}{how}", seal::UNLISTED, checkout::HOME)?;
+                        drop(err);
+                        drop_caches(&out)?;
+                        return Ok(1);
+                    }
+                }
+            }
+        }
         drop_caches(&out)?;
         unroot(&out, script_out_dir.as_deref(), &views, &roots)?;
         // The script saw absolute paths; what is saved must not name the checkout.

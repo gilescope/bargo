@@ -6841,9 +6841,10 @@ fn actions_share_the_cache_whatever_else_is_on_path() {
         .run();
 }
 
-/// HOME is not in an action's key: another user's build, or one with HOME
-/// elsewhere, shares the cache. A script still sees it, and what it reads
-/// there is learned and keyed as any read is.
+/// HOME is not in an action's key by default, so builds share the cache.
+/// A script that only reads files at HOME is keyed by those files.
+/// A script that PRINTS HOME is learned to name it: HOME is added to its key
+/// so each user's HOME gives its own cached result.
 #[cfg(unix)]
 #[cargo_test]
 fn actions_share_the_cache_whatever_home_is() {
@@ -6873,11 +6874,8 @@ fn actions_share_the_cache_whatever_home_is() {
     let a = homed("a", nonce);
     buck(&a, "build -v").run();
     let b = homed("b", nonce);
-    buck(&b, "build -v")
-        .env("HOME", &other)
-        .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
-        .run();
-    // b hits the cache from a (same source), but embeds a's HOME: should be `other`.
+    // b's build learns that `homed` names HOME, then reruns to get the right value.
+    buck(&b, "build -v").env("HOME", &other).run();
     let out_b = std::process::Command::new(b.bin("homed")).output().unwrap();
     let out_b = String::from_utf8(out_b.stdout).unwrap();
     assert_eq!(out_b.trim(), other.to_str().unwrap());

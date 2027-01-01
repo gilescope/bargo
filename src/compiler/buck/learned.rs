@@ -157,6 +157,14 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     names_checkout: BTreeSet<String>,
+    /// Which of its crates have HOME built in to their output: see
+    /// [`checkout::HOME`](super::checkout::HOME).
+    #[serde(
+        default,
+        rename = "names-home",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    names_home: BTreeSet<String>,
     /// Environment variables its crates read (`env!`, `option_env!`) that
     /// cargo does not set. Apart from `env`, as `compile_read` is from `read`.
     #[serde(
@@ -258,6 +266,7 @@ impl Learned {
                 package.check = learned.check;
                 package.compile_read = learned.compile_read;
                 package.names_checkout = learned.names_checkout;
+                package.names_home = learned.names_home;
                 package.compile_env = learned.compile_env;
             }
         }
@@ -378,6 +387,18 @@ impl Learned {
     /// Records that `id`'s crate `name` names its checkout; whether it is new.
     pub(super) fn learn_checkout(&mut self, id: PackageId, name: String) -> bool {
         let known = &mut entry(&mut self.current, &self.sources, id).names_checkout;
+        known.insert(name)
+    }
+
+    /// Whether `id`'s crate `name` is recorded to embed HOME in its output.
+    pub(super) fn names_home(&self, id: PackageId, name: &str) -> bool {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found.is_some_and(|p| p.names_home.contains(name))
+    }
+
+    /// Records that `id`'s crate `name` embeds HOME in its output; whether new.
+    pub(super) fn learn_home(&mut self, id: PackageId, name: String) -> bool {
+        let known = &mut entry(&mut self.current, &self.sources, id).names_home;
         known.insert(name)
     }
 
@@ -616,6 +637,7 @@ impl Package {
             && self.check.is_empty()
             && self.compile_read.is_empty()
             && self.names_checkout.is_empty()
+            && self.names_home.is_empty()
             && self.compile_env.is_empty()
     }
 
@@ -632,6 +654,7 @@ impl Package {
             check: keep(&self.check),
             compile_read: keep(&self.compile_read),
             names_checkout: self.names_checkout.clone(),
+            names_home: self.names_home.clone(),
             compile_env: self.compile_env.clone(),
             ..Package::default()
         }

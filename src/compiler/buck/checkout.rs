@@ -53,6 +53,127 @@ pub(super) fn too_short(root: &Path) -> bool {
     root.components().filter(named).count() < 2
 }
 
+/// Stands for HOME in a unit's `--read`s and in the record of what was
+/// learned: `@HOME@=<digest of HOME>` or `@HOME@=unset`.
+pub(super) const HOME: &str = "@HOME@";
+
+/// Whether HOME is so short (`/`, `/root`) that crates might embed it by chance.
+pub(super) fn home_too_short(home: &str) -> bool {
+    too_short(Path::new(home))
+}
+
+/// The key contribution for HOME: `@HOME@=<sha256>` or `@HOME@=unset`.
+pub(super) fn home_read(home: Option<&str>) -> String {
+    match home.filter(|h| !h.is_empty()) {
+        None => format!("{HOME}=unset"),
+        Some(h) => format!("{HOME}={}", Sha256::new().update(h.as_bytes()).finish_hex()),
+    }
+}
+
+/// Whether any dep-info in `out` embeds `home_path` in an env-dep value,
+/// without it being CARGO_HOME, RUSTUP_HOME, or the checkout.
+pub(super) fn home_named_by_compile(
+    out: &Path,
+    home_path: &str,
+    roots: &Roots,
+) -> CargoResult<Option<String>> {
+    for entry in
+        std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().and_then(|x| x.to_str()) == Some("d") {
+            let text = paths::read(&path)?;
+            if let Some(var) = home_in_dep_info(&text, home_path, &roots.project) {
+                return Ok(Some(format!("`env!` reads `{var}`")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the script's raw stdout embeds `home_path` (not as CARGO_HOME,
+/// RUSTUP_HOME, or the checkout).
+pub(super) fn home_in_script_output(stdout: &[u8], home_path: &str, roots: &Roots) -> Option<String> {
+    let at = home_in_bytes(stdout, home_path, roots.project.as_bytes())?;
+    let text = String::from_utf8_lossy(&stdout[at.saturating_sub(BEFORE)..stdout.len().min(at + AFTER)]);
+    let shown: String = text
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '.' })
+        .collect();
+    Some(format!("script output `{shown}`"))
+}
+
+/// Whether any file in `out_dir` embeds `home_path` (not as CARGO_HOME,
+/// RUSTUP_HOME, or the checkout).
+pub(super) fn home_in_out_dir(
+    out_dir: &Path,
+    home_path: &str,
+    roots: &Roots,
+) -> CargoResult<Option<String>> {
+    let project_b = roots.project.as_bytes();
+    for entry in std::fs::read_dir(out_dir)
+        .with_context(|| format!("failed to read `{}`", out_dir.display()))?
+    {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = paths::read_bytes(&path)?;
+        if let Some(at) = home_in_bytes(&bytes, home_path, project_b) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let text = String::from_utf8_lossy(
+                &bytes[at.saturating_sub(BEFORE)..bytes.len().min(at + AFTER)],
+            );
+            let shown: String = text
+                .chars()
+                .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '.' })
+                .collect();
+            return Ok(Some(format!("`{name}` in OUT_DIR holds `{shown}`")));
+        }
+    }
+    Ok(None)
+}
+
+fn home_in_dep_info<'a>(dep_info: &'a str, home: &str, project: &str) -> Option<&'a str> {
+    dep_info
+        .lines()
+        .filter_map(|l| l.strip_prefix("# env-dep:"))
+        .filter_map(|var| var.split_once('='))
+        .find(|(_, value)| home_value(value, home, project))
+        .map(|(name, _)| name)
+}
+
+/// Whether `value` embeds `home` meaningfully: not CARGO_HOME, RUSTUP_HOME,
+/// or the project directory.
+fn home_value(value: &str, home: &str, project: &str) -> bool {
+    if !value.starts_with(home) {
+        return false;
+    }
+    let rest = &value[home.len()..];
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return false;
+    }
+    !value.starts_with(project) && !rest.starts_with("/.cargo") && !rest.starts_with("/.rustup")
+}
+
+/// The first offset in `bytes` at which `home` appears not as CARGO_HOME,
+/// RUSTUP_HOME, or a sub-path of `project`.
+fn home_in_bytes(bytes: &[u8], home: &str, project: &[u8]) -> Option<usize> {
+    let home_b = home.as_bytes();
+    memmem::find_iter(bytes, home_b).find(|at| {
+        let rest = &bytes[at + home_b.len()..];
+        let sep = rest.first().copied();
+        // Must be an exact match, or a recognisable path continuation.
+        if sep.is_some_and(|b| b != b'/' && b != b'\0' && b != b'"' && b != b'\'') {
+            return false;
+        }
+        let at_start = &bytes[*at..];
+        !at_start.starts_with(project)
+            && !rest.starts_with(b"/.cargo")
+            && !rest.starts_with(b"/.rustup")
+    })
+}
+
 /// How the crate rustc wrote to `out` names the checkout, if it does: by a
 /// variable `env!` read or, if `own`, for a crate of the workspace, by what
 /// is in it, as rustc does not say what a proc macro read.
