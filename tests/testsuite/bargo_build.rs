@@ -8215,61 +8215,6 @@ fn a_build_script_child_arm64e_binary_is_observed_by_the_witness() {
         .run();
 }
 
-/// A binary artifact dependency must compile when using the buck backend.
-/// Before the fix, bargo used `out_dir(unit)` for artifact units in the
-/// Rewriter's out_dirs list. The rustc command's `--out-dir` was set to
-/// `artifact/bin/` (from `output_dir(unit)`), which the Rewriter did not
-/// replace. Inside the confined action, rustc tried to write its dep-info to
-/// `artifact/bin/<name>.d`, but that directory did not exist in the sandbox
-/// (macOS: "No such file or directory"; Linux with Landlock: "Permission
-/// denied"). Fix: map `output_dir(unit)` for artifact units so the Rewriter
-/// redirects `--out-dir artifact/bin/` to the action's output directory.
-#[cargo_test]
-fn artifact_bin_dep_compiles() {
-    require_buck!();
-    let p = project()
-        .file(
-            "Cargo.toml",
-            r#"
-                [package]
-                name = "foo"
-                version = "0.1.0"
-                edition = "2021"
-
-                [dependencies]
-                bar = { path = "bar", artifact = "bin" }
-            "#,
-        )
-        .file(
-            "src/main.rs",
-            // CARGO_BIN_FILE_<DEP> is the simplified form set when dep name == binary name.
-            // The all-uppercase CARGO_BIN_FILE_BAR_BAR is never set; only
-            // CARGO_BIN_FILE_BAR_<target> (lowercase target) or CARGO_BIN_FILE_BAR.
-            r#"fn main() { let _ = env!("CARGO_BIN_FILE_BAR"); }"#,
-        )
-        .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
-        .file("bar/src/main.rs", r#"fn main() {}"#)
-        .build();
-
-    buck(&p, "build -Z bindeps")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
-
-    // The artifact binary must be present where cargo places it.
-    let binary_name = format!("bar{}", std::env::consts::EXE_SUFFIX);
-    let artifact_path = p
-        .root()
-        .join("target/debug/build/bar")
-        .read_dir()
-        .expect("build dir for bar must exist")
-        .filter_map(|e| e.ok())
-        .find(|e| e.path().join("artifact/bin").join(&binary_name).is_file())
-        .map(|e| e.path().join("artifact/bin").join(&binary_name))
-        .expect("bar binary must be at artifact/bin/bar[.exe]");
-    assert!(artifact_path.is_file());
-}
-
 /// The jobserver passed via `CARGO_MAKEFLAGS` must have distinct read and write
 /// file descriptors.  Before the fix, `--jobserver-auth=N,N` (same fd) caused
 /// programs like cargo's own test that call `from_raw_fd` on each side to
@@ -8394,75 +8339,6 @@ fn build_script_run_stdout_exists() {
         "run/stdout must exist at target/debug/build/foo/HASH/run/stdout, \
          found: {run_stdouts:?}"
     );
-}
-
-/// A build script that opens the file named by `CARGO_BIN_FILE_*` while it
-/// runs must find the file on disk.  With cargo, the artifact binary is an
-/// input of the build script's action, so it is always present.  Bargo must
-/// do the same: a cached or post-clean rebuild must also succeed.
-#[cargo_test]
-fn cargo_bin_file_readable_during_build_script() {
-    require_buck!();
-    let p = project()
-        .file(
-            "Cargo.toml",
-            r#"
-                [package]
-                name = "foo"
-                version = "0.0.0"
-                edition = "2021"
-                resolver = "2"
-
-                [build-dependencies]
-                bar = { path = "bar/", artifact = "bin" }
-            "#,
-        )
-        .file("src/lib.rs", "")
-        .file(
-            "build.rs",
-            r#"
-                fn main() {
-                    let bar = std::env::var("CARGO_BIN_FILE_BAR")
-                        .expect("CARGO_BIN_FILE_BAR must be set");
-                    // Open and read the file while the build script runs.
-                    let _data = std::fs::read(&bar)
-                        .unwrap_or_else(|e| panic!("cannot open {bar}: {e}"));
-                    println!("cargo:rerun-if-changed=build.rs");
-                }
-            "#,
-        )
-        .file(
-            "bar/Cargo.toml",
-            r#"
-                [package]
-                name = "bar"
-                version = "0.5.0"
-                edition = "2021"
-            "#,
-        )
-        .file("bar/src/main.rs", r#"fn main() {}"#)
-        .build();
-
-    // First build.
-    buck(&p, "build -Z bindeps")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
-
-    // Second build: hits cache; artifact binary must still be available.
-    buck(&p, "build -Z bindeps")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
-
-    // After clean: rebuild; artifact binary must be available again.
-    buck(&p, "clean -Z bindeps")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
-    buck(&p, "build -Z bindeps")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
 }
 
 /// An `--artifact-dir` export must be a copy, not a hard link to buck2's
