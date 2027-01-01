@@ -8342,3 +8342,64 @@ fn lib_rlib_lands_in_target_debug() {
         "no hashed libfoo-HASH.d should appear in target/debug, found: {hashed_d:?}"
     );
 }
+
+/// A build script's stdout must be written to
+/// `target/debug/build/<pkg>/<hash>/run/stdout` after the build.
+/// Cargo's job queue creates that file; the buck2 backend must too.
+/// Test helpers and tools (e.g. `build_script_output_path`) depend on it.
+#[cargo_test]
+fn build_script_run_stdout_exists() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.0"
+                edition = "2021"
+                resolver = "2"
+
+                [build-dependencies]
+                bar = { path = "bar/", artifact = "bin" }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let bar = std::env::var("CARGO_BIN_FILE_BAR")
+                        .expect("CARGO_BIN_FILE_BAR must be set");
+                    println!("bar={bar}");
+                }
+            "#,
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.5.0"
+                edition = "2021"
+            "#,
+        )
+        .file("bar/src/main.rs", r#"fn main() {}"#)
+        .build();
+
+    buck(&p, "build -Z bindeps")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+
+    let run_stdouts: Vec<_> = p
+        .glob("target/debug/build/foo/*/run/stdout")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(
+        run_stdouts.len(),
+        1,
+        "run/stdout must exist at target/debug/build/foo/HASH/run/stdout, \
+         found: {run_stdouts:?}"
+    );
+}
