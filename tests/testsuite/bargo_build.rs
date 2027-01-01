@@ -8124,82 +8124,16 @@ fn run_bin(p: &Project, name: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// Editing files inside a nested package (a subdirectory with its own
-/// Cargo.toml) must not change the outer package's digest, so the outer
-/// package's build script does not rerun.
-///
-/// Currently fails: bargo includes nested-package files in the outer
-/// package's directory listing.
-#[cargo_test]
-fn nested_package_excluded_from_outer_digest() {
-    require_buck!();
-    // inner is nested inside outer's directory tree but is NOT a workspace
-    // member; it has its own Cargo.toml so cargo (PathSource) excludes it.
-    let p = project()
-        .file(
-            "Cargo.toml",
-            r#"
-                [package]
-                name = "outer"
-                version = "0.1.0"
-                edition = "2024"
-            "#,
-        )
-        .file(
-            "build.rs",
-            r#"
-                fn main() {
-                    // No rerun-if-changed: uses whole package (minus nested).
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_micros();
-                    println!("cargo::rustc-env=STAMP={now}");
-                }
-            "#,
-        )
-        .file(
-            "src/main.rs",
-            r#"fn main() { print!("{}", env!("STAMP")); }"#,
-        )
-        // inner is a nested package inside outer's directory tree.
-        .file(
-            "crates/inner/Cargo.toml",
-            r#"
-                [package]
-                name = "inner"
-                version = "0.1.0"
-                edition = "2024"
-            "#,
-        )
-        .file("crates/inner/src/lib.rs", "// v1\n")
-        .build();
-
-    buck(&p, "build").run();
-    let stamp_1 = run_bin(&p, "outer");
-
-    // Edit inner's source → outer's build script must NOT rerun.
-    p.change_file("crates/inner/src/lib.rs", "// v2\n");
-    buck(&p, "build").run();
-    let stamp_2 = run_bin(&p, "outer");
-    assert_eq!(
-        stamp_1, stamp_2,
-        "outer build script must not rerun when inner (nested package) changes"
-    );
-}
-
 /// When the outer package reads a file from a nested package via `include_str!`,
-/// that file must be tracked as an external read (compile_read), so an edit
+/// that file is included in the outer package's tree digest (nested-package
+/// files are in the listing), so an edit to it changes the digest and
 /// triggers the outer crate to recompile.
-///
-/// Currently fails once nested packages are excluded from outer's digest:
-/// the read is then dropped as "covered", but it won't be after the fix.
 #[cargo_test]
 fn outer_crate_reading_nested_file_rebuilds() {
     require_buck!();
     // inner is a nested package inside the workspace, but outer reads one of
-    // its files via include_str!.  After inner is excluded from outer's
-    // digest, the dep-info must track that read so outer still rebuilds.
+    // its files via include_str!.  The file is in the outer package's tree
+    // digest, so an edit triggers a recompile.
     let p = project()
         .file(
             "Cargo.toml",
@@ -8240,6 +8174,64 @@ fn outer_crate_reading_nested_file_rebuilds() {
     assert_eq!(
         out_2, "world",
         "outer must recompile when a file it include_str!'s from a nested package changes"
+    );
+}
+
+/// A build script that reads a file inside a nested workspace member must
+/// rerun when that file changes.
+///
+/// Regression: bargo excluded nested-package files from the tree digest, so
+/// the key was identical across checkouts that differed only in the nested
+/// file; the wrong cached build-script result was served.
+#[cargo_test]
+fn build_script_reading_nested_member_file_reruns_on_change() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2024"
+                [workspace]
+                members = ["sub"]
+            "#,
+        )
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let data = std::fs::read_to_string("sub/data").unwrap_or_default();
+                    println!("cargo::rustc-env=STAMP={}", data.trim());
+                }
+            "#,
+        )
+        .file("src/main.rs", r#"fn main() { print!("{}", env!("STAMP")); }"#)
+        .file(
+            "sub/Cargo.toml",
+            r#"
+                [package]
+                name = "sub"
+                version = "0.1.0"
+                edition = "2024"
+            "#,
+        )
+        .file("sub/src/lib.rs", "")
+        .file("sub/data", "one\n")
+        .build();
+
+    buck(&p, "build").run();
+    assert_eq!(run_bin(&p, "app"), "one", "first build must use sub/data");
+
+    // Edit the nested member's data file.  The tree key must change (the file
+    // is in the listing) so the build script reruns with the new content.
+    p.change_file("sub/data", "two\n");
+    buck(&p, "build").run();
+    assert_eq!(
+        run_bin(&p, "app"),
+        "two",
+        "build script must rerun when nested-member file (sub/data) changes"
     );
 }
 

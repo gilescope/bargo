@@ -572,9 +572,7 @@ fn outside_package(
         for dep in deps.split(' ').filter(|d| !d.is_empty()) {
             let dep = paths::normalize_path(&cwd.join(dep.replace('\0', " ")));
             let inside = dep.starts_with(workspace) && !dep.starts_with(project);
-            // Track files outside the package, AND files inside nested packages
-            // within the package (excluded from the package's tree digest).
-            if inside && (!dep.starts_with(package) || in_nested_package(&dep, package)) {
+            if inside && !dep.starts_with(package) {
                 found.insert(dep.to_string_lossy().into_owned());
             }
         }
@@ -582,25 +580,6 @@ fn outside_package(
     // As paths: on Windows a listed read is spelled with `/`, rustc's with `\`.
     found.retain(|path| !reads.iter().any(|read| Path::new(read) == Path::new(path)));
     Ok(found.into_iter().collect())
-}
-
-/// Whether `file` is inside a nested Cargo package that lives within `pkg_root`.
-/// Walks up from `file`'s parent toward `pkg_root`; returns true if any
-/// intermediate directory (exclusive of `pkg_root`) has a `Cargo.toml`.
-fn in_nested_package(file: &Path, pkg_root: &Path) -> bool {
-    let Some(mut dir) = file.parent() else {
-        return false;
-    };
-    while dir.starts_with(pkg_root) && dir != pkg_root {
-        if dir.join("Cargo.toml").exists() {
-            return true;
-        }
-        let Some(parent) = dir.parent() else {
-            break;
-        };
-        dir = parent;
-    }
-    false
 }
 
 /// Makes a `.dSYM` beside each executable in `out`, run in `cwd`, which the

@@ -164,34 +164,8 @@ impl Trees {
         let files = self.listed[&top].range(prefix.clone()..);
         let files = files.take_while(|(path, _)| path.starts_with(&prefix));
         let mut hash = Sha256::new();
-        // Track the active nested-package exclusion during sorted iteration.
-        // When we see `<d>/Cargo.toml` (at any depth, but not the package's own
-        // `Cargo.toml`), we start skipping all files under `<d>/`, then clear
-        // the exclusion when we exit that subtree. The sorted order ensures
-        // we never miss a nested package or apply a wrong exclusion.
-        let mut nested_excl: Option<String> = None;
         for (path, (mode, id)) in files {
-            let rel = &path[prefix.len()..]; // relative to `dir`
-            // Check whether we've exited the active nested-package subtree.
-            if let Some(ref excl) = nested_excl {
-                if !rel.starts_with(excl.as_str()) {
-                    nested_excl = None;
-                }
-            }
-            // Detect a new nested-package root: `<d>/Cargo.toml` where `d` is
-            // non-empty (the package's own `Cargo.toml` has no `/` prefix).
-            if nested_excl.is_none() {
-                if let Some(d) = rel.strip_suffix("/Cargo.toml") {
-                    if !d.is_empty() {
-                        nested_excl = Some(format!("{d}/"));
-                        continue; // skip this Cargo.toml
-                    }
-                }
-            }
-            if nested_excl.is_some() {
-                continue;
-            }
-            hash.update(rel.as_bytes()).update(b"\0");
+            hash.update(path[prefix.len()..].as_bytes()).update(b"\0");
             hash.update(mode.as_bytes()).update(b"\0");
             hash.update(id.as_bytes()).update(b"\0");
         }
@@ -574,11 +548,13 @@ mod tests {
         assert_eq!(early.identity(&sub).unwrap(), late.identity(&sub).unwrap());
     }
 
-    /// The parent listing (workspace root) can serve per-package digests:
-    /// files under a nested package are excluded from the parent's digest and
-    /// from sibling packages, but included in the nested package's own digest.
+    /// One listing at the workspace root serves per-package digests: the digest
+    /// of a member package is the same whether computed from the shared workspace
+    /// listing or from a fresh listing of that member alone, and also matches
+    /// a fresh listing of the same files copied to another directory (verifying
+    /// content-based, not path-based, hashing).
     #[test]
-    fn parent_listing_derives_per_package_digests() {
+    fn shared_listing_digest_matches_copy_in_fresh_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
         std::fs::create_dir_all(ws.join("util/src")).unwrap();
@@ -589,32 +565,38 @@ mod tests {
         std::fs::write(ws.join("app/Cargo.toml"), "[package]\n").unwrap();
         std::fs::write(ws.join("app/src/main.rs"), "fn main() {}").unwrap();
 
-        // One listing at the workspace root serves all three digests.
+        // Digest from a shared (workspace-root) listing.
         let mut shared = Trees::default();
-        shared.identity(ws).unwrap(); // triggers workspace listing
-        let ws_digest = shared.identity(ws).unwrap();
-        let util_digest = shared.identity(&ws.join("util")).unwrap();
-        let app_digest = shared.identity(&ws.join("app")).unwrap();
+        let util_from_shared = shared.identity(&ws.join("util")).unwrap();
+        let app_from_shared = shared.identity(&ws.join("app")).unwrap();
 
-        // Each matches a fresh independent listing.
+        // Same digest from a fresh independent listing of each member.
         let mut alone = Trees::default();
-        assert_eq!(alone.identity(ws).unwrap(), ws_digest);
-        assert_eq!(alone.identity(&ws.join("util")).unwrap(), util_digest);
-        assert_eq!(alone.identity(&ws.join("app")).unwrap(), app_digest);
+        let util_alone = alone.identity(&ws.join("util")).unwrap();
+        let app_alone = alone.identity(&ws.join("app")).unwrap();
+        assert_eq!(util_from_shared, util_alone, "shared listing must match fresh");
+        assert_eq!(app_from_shared, app_alone, "shared listing must match fresh");
 
-        // Workspace digest does not include nested-package files.
-        assert_ne!(ws_digest, util_digest);
-        assert_ne!(ws_digest, app_digest);
+        // Copy util/ to a completely different path and verify the hash matches:
+        // tree digests are content-based, not path-based.
+        let copy = tempfile::tempdir().unwrap();
+        let util_copy = copy.path().join("util_copy");
+        std::fs::create_dir_all(util_copy.join("src")).unwrap();
+        std::fs::write(util_copy.join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(util_copy.join("src/lib.rs"), "pub fn a() {}").unwrap();
+        let copy_digest = Trees::default().identity(&util_copy).unwrap();
+        assert_eq!(
+            util_alone, copy_digest,
+            "digest must not depend on absolute path"
+        );
 
-        // Editing util/src/lib.rs changes only util's digest, not app's.
+        // Editing util/src/lib.rs changes util's digest but not app's.
         std::fs::write(ws.join("util/src/lib.rs"), "pub fn b() {}").unwrap();
         let mut updated = Trees::default();
-        let ws2 = updated.identity(ws).unwrap();
         let util2 = updated.identity(&ws.join("util")).unwrap();
         let app2 = updated.identity(&ws.join("app")).unwrap();
-        assert_ne!(util_digest, util2, "util digest must change");
-        assert_eq!(app_digest, app2, "app digest must not change");
-        assert_eq!(ws_digest, ws2, "workspace digest must not change (util is nested)");
+        assert_ne!(util_from_shared, util2, "util digest must change on edit");
+        assert_eq!(app_from_shared, app2, "app digest must not change on util edit");
     }
 
     /// A file written while the listing is made, as cargo writes its

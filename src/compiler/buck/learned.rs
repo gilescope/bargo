@@ -47,7 +47,8 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
-/// Of [`FILE`] and [`RECORD`]; what another wrote is not read.
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 3: a search
+/// of PATH is learned as the tool it looked for, not each place it looked.
 const VERSION: u32 = 3;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.

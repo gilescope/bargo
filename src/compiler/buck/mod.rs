@@ -247,8 +247,8 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    diagnostics. Before, `option_env!` of one that was set gave `None`.
 /// 16. A project is a directory further down, which on macOS a linked file's
 ///    names for its objects say (`target/bargo/debug`).
-/// 17. Nested packages excluded from tree keys; `outside_package` tracks files
-///    inside nested packages so their reads key the dep-info action.
+/// 17. One git listing per workspace serves per-package tree digests; nested-package
+///    files stay in the listing (reads unobserved without a witness).
 const EPOCH: u32 = 17;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
@@ -1605,6 +1605,7 @@ fn parse_script_output(
     )
 }
 
+/// Makes a build script's parsed output available to the units that use it.
 fn record_script_output(runner: &BuildRunner<'_, '_>, unit: &Unit, output: BuildOutput) {
     let metadata = runner.get_run_build_script_metadata(unit);
     let mut outputs = runner.build_script_outputs.lock().unwrap();
@@ -2228,17 +2229,17 @@ fn export(
         // Watched where there is a witness; denied (`strict`) on macOS.
         let can = !WITNESS.is_empty() || seal == "strict";
         let sealed = script && can && seal != "off";
-        let pkg_root = unit.pkg.root();
-        let ws_root = runner.bcx.ws.root();
         let mut reads = Vec::new();
         let downloaded = downloaded(gctx, &unit.pkg);
         if !downloaded {
-            let dir_key = match pkg_root.strip_prefix(ws_root) {
+            let dir = unit.pkg.root();
+            let at = trees.identity(dir)?;
+            let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
                 Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
                 Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
-                Err(_) => utf8(pkg_root)?.to_owned(),
+                Err(_) => utf8(dir)?.to_owned(),
             };
-            reads.push(format!("{dir_key}={}", trees.identity(pkg_root)?));
+            reads.push(format!("{dir}={at}"));
         }
         if sealed {
             reads.extend(above.iter().cloned());
