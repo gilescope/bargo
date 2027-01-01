@@ -1356,7 +1356,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         if !keyed_by_home {
             let home_path = path_file(project, HOME_FILE).ok().and_then(|h| h.into_string().ok());
             if let Some(home) = home_path.as_deref().filter(|h| !checkout::home_too_short(h)) {
-                if let Some(how) = checkout::home_named_by_compile(&out, home, &roots)? {
+                if let Some(how) = checkout::home_named_by_compile(&out, home, &roots, package.is_some())? {
                     unlisted.push(format!("{}{how}", checkout::HOME));
                 }
             }

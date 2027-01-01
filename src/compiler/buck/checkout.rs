@@ -70,22 +70,37 @@ pub(super) fn home_read(home: Option<&str>) -> String {
     }
 }
 
-/// Whether any dep-info in `out` embeds `home_path` in an env-dep value,
-/// without it being CARGO_HOME, RUSTUP_HOME, or the checkout.
+/// Whether any output in `out` embeds `home_path`: dep-info for all crates
+/// (catches `env!`/`option_env!`); binary scan for workspace crates (`own`).
 pub(super) fn home_named_by_compile(
     out: &Path,
     home_path: &str,
     roots: &Roots,
+    own: bool,
 ) -> CargoResult<Option<String>> {
+    let project_b = roots.project.as_bytes();
+    let mut outputs = Vec::new();
     for entry in
         std::fs::read_dir(out).with_context(|| format!("failed to read `{}`", out.display()))?
     {
         let path = entry?.path();
-        if path.extension().and_then(|x| x.to_str()) == Some("d") {
+        let ext = path.extension().and_then(|x| x.to_str());
+        if ext == Some("d") {
             let text = paths::read(&path)?;
             if let Some(var) = home_in_dep_info(&text, home_path, &roots.project) {
                 return Ok(Some(format!("`env!` reads `{var}`")));
             }
+        } else if path.is_file() && !ext.is_some_and(|x| BESIDE.contains(&x)) {
+            outputs.push(path);
+        }
+    }
+    for path in outputs.iter().filter(|_| own) {
+        let file = paths::open(path)?;
+        if let Some(text) = home_in_stream(file, home_path, project_b)
+            .with_context(|| format!("failed to read `{}`", path.display()))?
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            return Ok(Some(format!("`{name}` holds `{text}`")));
         }
     }
     Ok(None)
@@ -134,6 +149,40 @@ pub(super) fn home_in_out_dir(
     Ok(None)
 }
 
+fn home_in_stream(mut file: impl Read, home: &str, project: &[u8]) -> std::io::Result<Option<String>> {
+    let longest = home.len().max(project.len());
+    let mut text = Vec::new();
+    loop {
+        let read = (&mut file).take(CHUNK as u64).read_to_end(&mut text)?;
+        if read == 0 {
+            return Ok(home_in_bytes_up_to(&text, home, project, text.len())
+                .map(|at| around(&text, at)));
+        }
+        let whole = text.len().saturating_sub(longest);
+        if let Some(at) = home_in_bytes_up_to(&text, home, project, whole) {
+            return Ok(Some(around(&text, at)));
+        }
+        text.drain(..whole);
+    }
+}
+
+fn home_in_bytes_up_to(bytes: &[u8], home: &str, project: &[u8], end: usize) -> Option<usize> {
+    let home_b = home.as_bytes();
+    memmem::find_iter(bytes, home_b)
+        .take_while(|at| *at < end)
+        .find(|at| {
+            let rest = &bytes[at + home_b.len()..];
+            let sep = rest.first().copied();
+            if sep.is_some_and(|b| b != b'/' && b != b'\0' && b != b'"' && b != b'\'') {
+                return false;
+            }
+            let at_start = &bytes[*at..];
+            !at_start.starts_with(project)
+                && !rest.starts_with(b"/.cargo")
+                && !rest.starts_with(b"/.rustup")
+        })
+}
+
 fn home_in_dep_info<'a>(dep_info: &'a str, home: &str, project: &str) -> Option<&'a str> {
     dep_info
         .lines()
@@ -159,19 +208,7 @@ fn home_value(value: &str, home: &str, project: &str) -> bool {
 /// The first offset in `bytes` at which `home` appears not as CARGO_HOME,
 /// RUSTUP_HOME, or a sub-path of `project`.
 fn home_in_bytes(bytes: &[u8], home: &str, project: &[u8]) -> Option<usize> {
-    let home_b = home.as_bytes();
-    memmem::find_iter(bytes, home_b).find(|at| {
-        let rest = &bytes[at + home_b.len()..];
-        let sep = rest.first().copied();
-        // Must be an exact match, or a recognisable path continuation.
-        if sep.is_some_and(|b| b != b'/' && b != b'\0' && b != b'"' && b != b'\'') {
-            return false;
-        }
-        let at_start = &bytes[*at..];
-        !at_start.starts_with(project)
-            && !rest.starts_with(b"/.cargo")
-            && !rest.starts_with(b"/.rustup")
-    })
+    home_in_bytes_up_to(bytes, home, project, bytes.len())
 }
 
 /// How the crate rustc wrote to `out` names the checkout, if it does: by a
