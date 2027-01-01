@@ -8207,7 +8207,10 @@ fn build_script_reading_nested_member_file_reruns_on_change() {
                 }
             "#,
         )
-        .file("src/main.rs", r#"fn main() { print!("{}", env!("STAMP")); }"#)
+        .file(
+            "src/main.rs",
+            r#"fn main() { print!("{}", env!("STAMP")); }"#,
+        )
         .file(
             "sub/Cargo.toml",
             r#"

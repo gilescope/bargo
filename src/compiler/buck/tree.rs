@@ -574,8 +574,14 @@ mod tests {
         let mut alone = Trees::default();
         let util_alone = alone.identity(&ws.join("util")).unwrap();
         let app_alone = alone.identity(&ws.join("app")).unwrap();
-        assert_eq!(util_from_shared, util_alone, "shared listing must match fresh");
-        assert_eq!(app_from_shared, app_alone, "shared listing must match fresh");
+        assert_eq!(
+            util_from_shared, util_alone,
+            "shared listing must match fresh"
+        );
+        assert_eq!(
+            app_from_shared, app_alone,
+            "shared listing must match fresh"
+        );
 
         // Copy util/ to a completely different path and verify the hash matches:
         // tree digests are content-based, not path-based.
@@ -596,7 +602,10 @@ mod tests {
         let util2 = updated.identity(&ws.join("util")).unwrap();
         let app2 = updated.identity(&ws.join("app")).unwrap();
         assert_ne!(util_from_shared, util2, "util digest must change on edit");
-        assert_eq!(app_from_shared, app2, "app digest must not change on util edit");
+        assert_eq!(
+            app_from_shared, app2,
+            "app digest must not change on util edit"
+        );
     }
 
     /// A file written while the listing is made, as cargo writes its
