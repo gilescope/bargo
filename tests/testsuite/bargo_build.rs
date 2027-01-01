@@ -8304,6 +8304,44 @@ fn build_script_reading_nested_member_file_differs_across_checkouts() {
     );
 }
 
+/// A build script that declares `rerun-if-changed=build.rs` must not be
+/// recompiled when a source file it did not name changes.  Editing
+/// `src/only_bin.rs` (used only by the binary, not by `build.rs`) must leave
+/// `build_script_build` as a cache hit.
+///
+/// Red against the whole-package tree key: the compilation action key includes
+/// the entire package directory, so any edit invalidates it.
+#[cargo_test]
+fn build_script_not_recompiled_for_undeclared_file_edit() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", "[package]\nname=\"big\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "build.rs",
+            "fn main() { println!(\"cargo::rerun-if-changed=build.rs\"); }",
+        )
+        .file("src/lib.rs", "pub fn f() -> u32 { 1 }")
+        .file(
+            "src/main.rs",
+            "mod only_bin; fn main() { println!(\"{}\", big::f() + only_bin::g()); }",
+        )
+        .file("src/only_bin.rs", "pub fn g() -> u32 { 1 }")
+        .build();
+    // First build: all four actions run (build_script_build, build_script run,
+    // lib, bin).
+    buck(&p, "build").run();
+    // Edit a file only the binary uses - build.rs does not name it.
+    p.change_file("src/only_bin.rs", "pub fn g() -> u32 { 2 }");
+    // build_script_build must be a cache hit: build.rs did not change.
+    // When dirty the compilation shows "Running `rustc ... --crate-name
+    // build_script_build ...`".  The build-script execution shows a different
+    // "Running `/path/to/build_script_build`" line; the distinguishing text is
+    // `--crate-name build_script_build` which only the compilation emits.
+    buck(&p, "build -v")
+        .with_stderr_does_not_contain("[..]--crate-name build_script_build[..]")
+        .run();
+}
+
 /// The fat (arm64 + arm64e) witness loads into arm64e Apple programs spawned
 /// by a build script and observes the files they read.
 ///
