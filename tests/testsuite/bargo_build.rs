@@ -8403,3 +8403,72 @@ fn build_script_run_stdout_exists() {
          found: {run_stdouts:?}"
     );
 }
+
+/// A build script that opens the file named by `CARGO_BIN_FILE_*` while it
+/// runs must find the file on disk.  With cargo, the artifact binary is an
+/// input of the build script's action, so it is always present.  Bargo must
+/// do the same: a cached or post-clean rebuild must also succeed.
+#[cargo_test]
+fn cargo_bin_file_readable_during_build_script() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.0"
+                edition = "2021"
+                resolver = "2"
+
+                [build-dependencies]
+                bar = { path = "bar/", artifact = "bin" }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let bar = std::env::var("CARGO_BIN_FILE_BAR")
+                        .expect("CARGO_BIN_FILE_BAR must be set");
+                    // Open and read the file while the build script runs.
+                    let _data = std::fs::read(&bar)
+                        .unwrap_or_else(|e| panic!("cannot open {bar}: {e}"));
+                    println!("cargo:rerun-if-changed=build.rs");
+                }
+            "#,
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.5.0"
+                edition = "2021"
+            "#,
+        )
+        .file("bar/src/main.rs", r#"fn main() {}"#)
+        .build();
+
+    // First build.
+    buck(&p, "build -Z bindeps")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+
+    // Second build: hits cache; artifact binary must still be available.
+    buck(&p, "build -Z bindeps")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+
+    // After clean: rebuild; artifact binary must be available again.
+    buck(&p, "clean -Z bindeps")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+    buck(&p, "build -Z bindeps")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["bindeps"])
+        .run();
+}
