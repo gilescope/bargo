@@ -247,7 +247,10 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    diagnostics. Before, `option_env!` of one that was set gave `None`.
 /// 16. A project is a directory further down, which on macOS a linked file's
 ///    names for its objects say (`target/bargo/debug`).
-const EPOCH: u32 = 16;
+/// 17. Build scripts that declare `rerun-if-changed` are keyed on those paths
+///    rather than the whole package; nested packages excluded from tree keys.
+/// 18. `outside_package` tracks files inside nested packages (dep-info fix).
+const EPOCH: u32 = 18;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -700,6 +703,12 @@ fn build(
     let verifying = verify::wanted(gctx)?;
     let recorder = timing::Recorder::start(runner, project)?;
     let unconfined = unconfined::packages(gctx, units.values().map(|u| u.pkg.package_id()))?;
+    // A unique nonce per invocation: makes a declared-but-missing path's
+    // action key differ every build so the script always reruns.
+    let nonce_path = project.join(".bargo/build-nonce");
+    let nonce = hex::encode(rand::random::<[u8; 16]>());
+    paths::create_dir_all(nonce_path.parent().unwrap())?;
+    paths::write(&nonce_path, &nonce)?;
     // Units that were fresh: up to date before this build.
     let reported;
     loop {
@@ -712,6 +721,7 @@ fn build(
             &mut trees,
             &docs,
             &unconfined,
+            &nonce,
         )?;
         // Shared with the thread finding priorities, not copied for it.
         let graph = Arc::new(graph);
@@ -819,6 +829,16 @@ fn build(
             if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
+            // If the script's declarations changed, update them now so the
+            // next export() uses the new key. This creates a cache entry under
+            // the new key, so that the following build (with unchanged declared
+            // files) is a cache hit even though the declarations shifted.
+            let new_declared = normalize_declarations(&parsed.rerun_if_changed, unit.pkg.root());
+            let id_now = unit.pkg.package_id();
+            if &new_declared != lock.declarations(id_now) {
+                lock.set_declarations(id_now, new_declared);
+                again = true;
+            }
             scripts.push((name, unit, project.join(out), parsed));
         }
         // A crate that read a variable without being given it: see `EPOCH` 15.
@@ -898,6 +918,13 @@ fn build(
                 let msg = upstream::build_output_message(&parsed, &out_dir, package_id);
                 writeln!(gctx.shell().out(), "{msg}")?;
             }
+            let id = unit.pkg.package_id();
+            let pkg_root = unit.pkg.root();
+            // Declarations are set during the script-parsing loop above;
+            // call again here to handle the stable-declarations case where we
+            // did not loop (set_declarations is idempotent for unchanged sets).
+            let declared = normalize_declarations(&parsed.rerun_if_changed, pkg_root);
+            lock.set_declarations(id, declared);
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
         }
@@ -1604,6 +1631,25 @@ fn parse_script_output(
 }
 
 /// Makes a build script's parsed output available to the units that use it.
+/// Converts `rerun-if-changed` paths to absolute strings for storage in
+/// `learned.rs`. Relative paths are resolved against the package root.
+fn normalize_declarations(
+    paths: &[PathBuf],
+    pkg_root: &Path,
+) -> std::collections::BTreeSet<String> {
+    paths
+        .iter()
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                pkg_root.join(p)
+            };
+            abs.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
 fn record_script_output(runner: &BuildRunner<'_, '_>, unit: &Unit, output: BuildOutput) {
     let metadata = runner.get_run_build_script_metadata(unit);
     let mut outputs = runner.build_script_outputs.lock().unwrap();
@@ -1779,6 +1825,7 @@ fn export(
     trees: &mut tree::Trees,
     docs: &doc::Plan<'_>,
     unconfined: &BTreeSet<PackageId>,
+    nonce: &str,
 ) -> CargoResult<Value> {
     let gctx = runner.bcx.gctx;
     let root = utf8(runner.bcx.ws.root())?;
@@ -2227,17 +2274,44 @@ fn export(
         // Watched where there is a witness; denied (`strict`) on macOS.
         let can = !WITNESS.is_empty() || seal == "strict";
         let sealed = script && can && seal != "off";
+        let pkg_root = unit.pkg.root();
+        let ws_root = runner.bcx.ws.root();
+        let id = unit.pkg.package_id();
+        let declarations = lock.declarations(id);
+        // True when the declared-files key replaces the whole-package tree key.
+        let use_declared_key = script && can && !declarations.is_empty();
         let mut reads = Vec::new();
         let downloaded = downloaded(gctx, &unit.pkg);
         if !downloaded {
-            let dir = unit.pkg.root();
-            let at = trees.identity(dir)?;
-            let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
-                Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
-                Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
-                Err(_) => utf8(dir)?.to_owned(),
-            };
-            reads.push(format!("{dir}={at}"));
+            // For a sealing-capable script whose declarations are known, key on
+            // the declared paths rather than the whole package directory.
+            if use_declared_key {
+                for abs_str in declarations {
+                    let abs = Path::new(abs_str.as_str());
+                    // Key name: relative to package or workspace so two
+                    // checkouts at different paths share cache entries.
+                    let key_name = if let Ok(rel) = abs.strip_prefix(pkg_root) {
+                        format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/"))
+                    } else if let Ok(rel) = abs.strip_prefix(ws_root) {
+                        format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/"))
+                    } else {
+                        abs_str.clone()
+                    };
+                    let at = match std::fs::metadata(abs) {
+                        Err(_) => format!("MISSING:{nonce}"),
+                        Ok(m) if m.is_dir() => trees.identity(abs)?,
+                        Ok(_) => identity(abs)?,
+                    };
+                    reads.push(format!("{key_name}={at}"));
+                }
+            } else {
+                let dir_key = match pkg_root.strip_prefix(ws_root) {
+                    Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
+                    Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
+                    Err(_) => utf8(pkg_root)?.to_owned(),
+                };
+                reads.push(format!("{dir_key}={}", trees.identity(pkg_root)?));
+            }
         }
         if sealed {
             reads.extend(above.iter().cloned());
@@ -2272,6 +2346,19 @@ fn export(
             env.extend(home.iter().map(|home| ("HOME".to_owned(), home.clone())));
         }
         for path in lock.reads(unit.pkg.package_id()).filter(|_| sealed) {
+            // For a declaring script, inside-package witnessed reads are
+            // already covered by the declared-files key; skip them here so
+            // they can't reintroduce a former declared path into the key.
+            if use_declared_key {
+                let resolved = if Path::new(path.as_ref()).is_absolute() {
+                    PathBuf::from(path.as_ref())
+                } else {
+                    ws_root.join(path.as_ref())
+                };
+                if resolved.starts_with(pkg_root) {
+                    continue;
+                }
+            }
             let (mark, path) = match seal::checked(&path) {
                 Some(bare) => (seal::CHECKED.to_string(), bare.to_owned()),
                 None => (String::new(), path.into_owned()),

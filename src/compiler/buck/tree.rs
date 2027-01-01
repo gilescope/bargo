@@ -139,7 +139,10 @@ impl Trees {
             None => true,
             Some((top, rel)) => {
                 let under_excl = self.excluded.iter().any(|ex| dir.starts_with(ex));
-                !rel.is_empty() && (under_excl || skipped(top, rel))
+                // A subdirectory with its own Cargo.toml is a nested package:
+                // the parent listing skips it entirely, so it needs its own listing.
+                let nested_pkg = !rel.is_empty() && dir.join("Cargo.toml").exists();
+                !rel.is_empty() && (under_excl || skipped(top, rel) || nested_pkg)
             }
         };
         let top = if needs_own {
@@ -228,7 +231,11 @@ fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<S
             // naming an untracked subdir of target/ as the walk root).
             let path_excluded =
                 e.file_type().is_dir() && excluded.iter().any(|ex| e.path().starts_with(ex));
-            !name_skipped && !cachedir_tag && !system && !path_excluded
+            // A subdirectory with its own Cargo.toml is a nested package:
+            // exclude it, as cargo's PathSource does. The root itself is kept.
+            let nested_pkg =
+                !package && e.file_type().is_dir() && e.path().join("Cargo.toml").exists();
+            !name_skipped && !cachedir_tag && !system && !path_excluded && !nested_pkg
         });
     for entry in entries {
         // Gone since it was named, as a directory made under one name and
@@ -385,6 +392,29 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
                 .iter()
                 .any(|ex| ex.starts_with(dir) && dir.join(path).starts_with(ex))
     });
+    // Exclude files under subdirectories that are themselves nested packages
+    // (they have their own Cargo.toml). Matches what walk() does for untracked files.
+    let nested_roots: Vec<String> = files
+        .keys()
+        .filter(|path| {
+            let p = std::path::Path::new(path.as_str());
+            p.file_name() == Some(std::ffi::OsStr::new("Cargo.toml"))
+                && p.parent()
+                    .is_some_and(|parent| !parent.as_os_str().is_empty())
+        })
+        .filter_map(|path| {
+            std::path::Path::new(path.as_str())
+                .parent()
+                .map(|p| format!("{}/", p.display()))
+        })
+        .collect();
+    if !nested_roots.is_empty() {
+        files.retain(|path, _| {
+            !nested_roots
+                .iter()
+                .any(|root| path.starts_with(root.as_str()))
+        });
+    }
     Ok(Some(files))
 }
 
