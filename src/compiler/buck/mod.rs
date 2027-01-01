@@ -805,8 +805,8 @@ fn build(
             // Paths in `OUT_DIR` go to cargo's copy of it, any other path to
             // this checkout.
             let out_dir = runner.files().out_dir(unit);
-            let stdout = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
-            let stdout = action::load_stdout(&stdout, &out_dir, &roots)?;
+            let stdout_raw = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
+            let stdout = action::load_stdout(&stdout_raw, &out_dir, &roots)?;
             let parsed = parse_script_output(runner, unit, &stdout, &out_dir)?;
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
@@ -814,7 +814,7 @@ fn build(
             if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
-            scripts.push((name, unit, project.join(out), parsed));
+            scripts.push((name, unit, project.join(out), parsed, stdout));
         }
         // A crate that read a variable without being given it: see `EPOCH` 15.
         for name in all.iter().copied() {
@@ -866,7 +866,7 @@ fn build(
                 root_outputs.insert(name, project.join(out));
             }
         }
-        for (_, unit, out, parsed) in scripts {
+        for (_, unit, out, parsed, stdout) in scripts {
             if json {
                 let out_dir = runner.files().out_dir(unit);
                 let package_id = unit.pkg.package_id();
@@ -875,6 +875,11 @@ fn build(
             }
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
+            // Write the build script's stdout to cargo's standard run/stdout
+            // location so test helpers and tools that read it can find it.
+            let run_dir = runner.files().build_script_run_dir(unit);
+            paths::create_dir_all(&run_dir)?;
+            paths::write_atomic(run_dir.join("stdout"), &stdout)?;
         }
         if let Some((name, failure)) = failures.iter().find(|(n, _)| !units.contains_key(*n)) {
             // A merge action, which no unit of cargo's stands for.
@@ -3480,6 +3485,24 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 copy_dir(&dsym, &beside)?;
             } else {
                 // A link, as cargo makes: 1.101 cannot replace a directory.
+                paths::link_or_copy(dsym_of(&output.path), &beside)?;
+            }
+        }
+        // `--artifact-dir` (`-Zunstable-options`): copy to the user-specified
+        // export directory, matching cargo's standard uplift behaviour.
+        if let Some(export) = &output.export_path {
+            if let Some(parent) = export.parent() {
+                paths::create_dir_all(parent)?;
+            }
+            paths::link_or_copy(&built, export)?;
+            let dsym = dsym_of(&built);
+            if dsym.is_dir() {
+                let beside = dsym_of(export);
+                if beside.is_symlink() {
+                    paths::remove_file(&beside)?;
+                } else if beside.is_dir() {
+                    paths::remove_dir_all(&beside)?;
+                }
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
