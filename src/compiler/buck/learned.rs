@@ -46,10 +46,11 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
-/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 5: each
-/// RECORD entry and each checkout file carry the HOME they were learned
-/// under; a different HOME ignores the entry entirely (no path rewriting).
-const VERSION: u32 = 5;
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 6: HOME is
+/// `Option<String>`: `None` for builds without HOME set, `Some(path)` for
+/// builds with HOME set. An entry or file is used only when its HOME
+/// matches the current build's exactly, including None == None.
+const VERSION: u32 = 6;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -76,8 +77,8 @@ pub(super) struct Learned {
     /// The commit checked out, as `git_head` names it.
     commit: String,
     marker: PathBuf,
-    /// The user's HOME directory, exactly as `$HOME` is set (or empty if unset).
-    home: String,
+    /// The user's HOME directory: `None` if `$HOME` was unset, `Some(path)` if set.
+    home: Option<String>,
 }
 
 /// [`FILE`].
@@ -85,10 +86,10 @@ pub(super) struct Learned {
 struct Contents {
     #[serde(default)]
     version: u32,
-    /// The HOME directory when this file was written; facts only apply under
-    /// the same HOME.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    home: String,
+    /// The HOME when this file was written; `None` if HOME was unset.
+    /// Facts only apply under the exact same HOME (including None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<String>,
     /// Versions of the tools the facts below were learned with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tools: BTreeMap<String, String>,
@@ -111,9 +112,10 @@ struct Entry {
     /// as what a script reads outside its package can differ by commit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     at: String,
-    /// The HOME when this entry was learned; only used under the same HOME.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    home: String,
+    /// The HOME when this entry was learned; `None` if HOME was unset.
+    /// Only used under the exact same HOME (including None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<String>,
     #[serde(flatten)]
     package: Package,
 }
@@ -188,10 +190,12 @@ impl Learned {
         let cargo_home = gctx.cargo_home();
         let home = gctx
             .get_env_os("HOME")
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // A file written under a different HOME is not ours: treat it as empty.
-        let loaded = if !loaded.home.is_empty() && loaded.home != home {
+            .map(|v| v.to_string_lossy().into_owned());
+        // A file written under a different HOME (including the absence of HOME)
+        // is not ours: treat it as empty. None != Some(path) catches the case
+        // where a build without HOME wrote the file, which the old String
+        // representation (empty = unset) let through.
+        let loaded = if loaded.home != home {
             tracing::debug!(
                 "{} was learned under a different HOME: not read",
                 path.display()
@@ -470,16 +474,7 @@ impl Learned {
                 home: self.home.clone(),
                 package: package.clone(),
             });
-            let kept = entries
-                .iter()
-                .filter(|e| e.package.same_id(package))
-                .count();
-            let mut excess = kept.saturating_sub(PER_PACKAGE);
-            entries.retain(|e| {
-                let drop = excess > 0 && e.package.same_id(package);
-                excess -= usize::from(drop);
-                !drop
-            });
+            trim_entries(entries, package, &self.home);
         }
         record.version = VERSION;
         let text = toml::to_string(&record).context("failed to serialize learned reads")?;
@@ -490,6 +485,21 @@ impl Learned {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(())
     }
+}
+
+/// Drops oldest entries for `package` at `home` beyond [`PER_PACKAGE`].
+/// Other homes' entries are never dropped: each home has its own quota.
+fn trim_entries(entries: &mut Vec<Entry>, package: &Package, home: &Option<String>) {
+    let kept = entries
+        .iter()
+        .filter(|e| e.package.same_id(package) && &e.home == home)
+        .count();
+    let mut excess = kept.saturating_sub(PER_PACKAGE);
+    entries.retain(|e| {
+        let drop = excess > 0 && e.package.same_id(package) && &e.home == home;
+        excess -= usize::from(drop);
+        !drop
+    });
 }
 
 /// `reads` with every path in the repository as the repository: whatever a
@@ -665,62 +675,63 @@ mod tests {
         assert_eq!(collapsed, expected.iter().map(|s| s.to_string()).collect());
     }
 
-    #[test]
-    fn contents_with_different_home_is_treated_as_empty() {
-        // A file written under /h1 must not be used when HOME=/h2.
-        let loaded = Contents {
-            version: VERSION,
-            home: "/h1".to_owned(),
-            packages: vec![Package {
-                name: "foo".to_owned(),
-                version: "0.1.0".to_owned(),
-                ..Package::default()
-            }],
-            ..Contents::default()
-        };
-        // Same home: not filtered.
-        assert!(!loaded.home.is_empty());
-        assert_eq!(&loaded.home, "/h1");
-        // Different home: should be treated as empty (the caller in load() does this).
-        let empty = if loaded.home != "/h2" {
-            Contents::default()
-        } else {
-            loaded.clone()
-        };
-        assert!(empty.packages.is_empty());
+    fn pkg(name: &str, source: &str) -> Package {
+        Package {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            source: source.to_owned(),
+            ..Package::default()
+        }
+    }
+
+    fn entry(home: Option<&str>, pkg: Package) -> Entry {
+        Entry {
+            at: String::new(),
+            home: home.map(str::to_owned),
+            package: pkg,
+        }
     }
 
     #[test]
-    fn entry_home_filters_seed_candidates() {
-        // seed() must only use entries whose home matches the current user's.
-        let entry_h1 = Entry {
-            at: String::new(),
-            home: "/h1".to_owned(),
-            package: Package {
-                name: "pkg".to_owned(),
-                version: "0.1.0".to_owned(),
-                source: "src".to_owned(),
-                ..Package::default()
-            },
-        };
-        let entry_h2 = Entry {
-            at: String::new(),
-            home: "/h2".to_owned(),
-            package: Package {
-                name: "pkg".to_owned(),
-                version: "0.1.0".to_owned(),
-                source: "src".to_owned(),
-                ..Package::default()
-            },
-        };
-        let entries = [&entry_h1, &entry_h2];
-        // Filtering to h1 gives only entry_h1.
-        let for_h1: Vec<_> = entries.iter().filter(|e| e.home == "/h1").collect();
-        assert_eq!(for_h1.len(), 1);
-        assert_eq!(for_h1[0].home, "/h1");
-        // Filtering to h2 gives only entry_h2.
-        let for_h2: Vec<_> = entries.iter().filter(|e| e.home == "/h2").collect();
-        assert_eq!(for_h2.len(), 1);
-        assert_eq!(for_h2[0].home, "/h2");
+    fn trim_entries_keeps_other_home_s_entries_when_full() {
+        // h2's entry must survive even when h1 fills and overflows PER_PACKAGE.
+        let h1 = Some("/h1".to_owned());
+        let h2 = Some("/h2".to_owned());
+        let p = pkg("p", "src");
+        let h2_entry = entry(Some("/h2"), pkg("p", "src-h2"));
+        let mut entries: Vec<Entry> = vec![h2_entry]; // oldest entry: from h2
+        for i in 0..PER_PACKAGE {
+            entries.push(entry(Some("/h1"), pkg("p", &format!("src-h1-{i}"))));
+        }
+        // h1 now has PER_PACKAGE entries; add one more to trigger the trim.
+        entries.push(entry(Some("/h1"), pkg("p", "src-h1-new")));
+        trim_entries(&mut entries, &p, &h1);
+        let h1_count = entries.iter().filter(|e| e.home == h1).count();
+        let h2_count = entries.iter().filter(|e| e.home == h2).count();
+        assert_eq!(h1_count, PER_PACKAGE, "h1 entries must be trimmed to PER_PACKAGE");
+        assert_eq!(h2_count, 1, "h2 entry must not be evicted");
+    }
+
+    #[test]
+    fn trim_entries_unset_home_is_independent_of_set_home() {
+        // An entry learned with HOME unset (None) counts only against the
+        // None quota, not against any Some(path) quota.
+        let none_home: Option<String> = None;
+        let h1 = Some("/h1".to_owned());
+        let p = pkg("q", "src");
+        let mut entries: Vec<Entry> = Vec::new();
+        for i in 0..PER_PACKAGE {
+            entries.push(entry(None, pkg("q", &format!("src-none-{i}"))));
+        }
+        entries.push(entry(None, pkg("q", "src-none-new")));
+        // Trim the None quota; h1 entries must be unaffected.
+        for i in 0..3 {
+            entries.push(entry(Some("/h1"), pkg("q", &format!("src-h1-{i}"))));
+        }
+        trim_entries(&mut entries, &p, &none_home);
+        let none_count = entries.iter().filter(|e| e.home.is_none()).count();
+        let h1_count = entries.iter().filter(|e| e.home == h1).count();
+        assert_eq!(none_count, PER_PACKAGE);
+        assert_eq!(h1_count, 3, "h1 entries must be unaffected by None trim");
     }
 }

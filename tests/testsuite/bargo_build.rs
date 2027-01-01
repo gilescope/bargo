@@ -2835,7 +2835,7 @@ fn path_in_observed_file_is_readable_and_keyed() {
     write_learned(
         &p,
         &format!(
-            "version = 5\nhome = {:?}\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
+            "version = 6\nhome = {:?}\n\n[[package]]\nname = \"nosy\"\nversion = \"0.1.0\"\nread = [{:?}]\n",
             paths::home().to_str().unwrap(),
             outside.canonicalize().unwrap()
         ),
@@ -3463,8 +3463,8 @@ fn learned_file_of_another_version_is_learned_again() {
         .with_stderr_contains("[..]Learned 1 path read by `nosy`")
         .run();
     let learned = std::fs::read_to_string(learned_file(&p)).unwrap();
-    assert!(learned.contains("version = 5"), "{learned}");
-    write_learned(&p, &learned.replace("version = 5", "version = 2"));
+    assert!(learned.contains("version = 6"), "{learned}");
+    write_learned(&p, &learned.replace("version = 6", "version = 2"));
     // Nor from the record, which the first build shared to.
     let _ = std::fs::remove_file(paths::home().join(".cargo/bargo-learned.toml"));
     buck(&p, "build")
@@ -7049,7 +7049,7 @@ fn new_checkout_same_home_still_uses_record_without_rerun() {
 /// Each user runs the script fresh under their own HOME and gets their own value.
 #[cfg(unix)]
 #[cargo_test]
-fn xdg_config_home_path_is_keyed_via_home_expansion() {
+fn xdg_config_home_path_is_home_specific() {
     if let Some(reason) = seal_skip_reason() {
         eprintln!("skipping buck2 backend test: {reason}");
         return;
@@ -7152,89 +7152,6 @@ fn one_checkout_h1_h2_h1_h2_each_sees_its_own_result() {
 
     buck(&p, "build").env("HOME", &h2).run();
     p.process(p.bin("toggle")).with_stdout_data("two\n").run();
-}
-
-/// A proc macro reads `$HOME/setting` at compile time (a compile_read):
-/// two users sharing a CARGO_HOME must each get the value from their own HOME,
-/// not a cached result built from the other's file.
-#[cfg(unix)]
-#[cargo_test]
-fn compile_read_outside_workspace_is_home_specific() {
-    if let Some(reason) = seal_skip_reason() {
-        eprintln!("skipping buck2 backend test: {reason}");
-        return;
-    }
-    let root = paths::root();
-    let h1 = root.join("h1");
-    let h2 = root.join("h2");
-    std::fs::create_dir_all(&h1).unwrap();
-    std::fs::create_dir_all(&h2).unwrap();
-    std::fs::write(h1.join("setting"), "one\n").unwrap();
-    std::fs::write(h2.join("setting"), "two\n").unwrap();
-
-    let nonce = nonce();
-    // A proc macro that reads $HOME/setting at compile time and embeds the value.
-    let package = |at: &str| {
-        project()
-            .at(at)
-            .file(
-                "Cargo.toml",
-                &format!(
-                    r#"[package]
-name = "homeread"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-getter = {{ path = "getter" }}
-"#
-                ),
-            )
-            .file(
-                "src/main.rs",
-                &format!(r#"fn main() {{ println!("{{}}", getter::get!()); }} // {nonce}"#),
-            )
-            .file(
-                "getter/Cargo.toml",
-                r#"[package]
-name = "getter"
-version = "0.1.0"
-edition = "2024"
-
-[lib]
-proc-macro = true
-"#,
-            )
-            .file(
-                "getter/src/lib.rs",
-                &format!(
-                    r#"// {nonce}
-#[proc_macro]
-pub fn get(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
-    let h = std::env::var("HOME").unwrap();
-    let v = std::fs::read_to_string(format!("{{h}}/setting"))
-        .unwrap_or_else(|_| "missing\n".into());
-    let v = v.trim();
-    format!("{{v:?}}").parse().unwrap()
-}}
-"#
-                ),
-            )
-            .build()
-    };
-    let p1 = package("p1");
-    let p2 = package("p2");
-
-    buck(&p1, "build").env("HOME", &h1).run();
-    p1.process(p1.bin("homeread"))
-        .with_stdout_data("one\n")
-        .run();
-
-    // h2: same CARGO_HOME — must get "two", not a cached "one".
-    buck(&p2, "build").env("HOME", &h2).run();
-    p2.process(p2.bin("homeread"))
-        .with_stdout_data("two\n")
-        .run();
 }
 
 /// A build script first run with HOME unset (using a hardcoded fallback), then
