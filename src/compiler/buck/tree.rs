@@ -139,10 +139,7 @@ impl Trees {
             None => true,
             Some((top, rel)) => {
                 let under_excl = self.excluded.iter().any(|ex| dir.starts_with(ex));
-                // A subdirectory with its own Cargo.toml is a nested package:
-                // the parent listing skips it entirely, so it needs its own listing.
-                let nested_pkg = !rel.is_empty() && dir.join("Cargo.toml").exists();
-                !rel.is_empty() && (under_excl || skipped(top, rel) || nested_pkg)
+                !rel.is_empty() && (under_excl || skipped(top, rel))
             }
         };
         let top = if needs_own {
@@ -167,8 +164,34 @@ impl Trees {
         let files = self.listed[&top].range(prefix.clone()..);
         let files = files.take_while(|(path, _)| path.starts_with(&prefix));
         let mut hash = Sha256::new();
+        // Track the active nested-package exclusion during sorted iteration.
+        // When we see `<d>/Cargo.toml` (at any depth, but not the package's own
+        // `Cargo.toml`), we start skipping all files under `<d>/`, then clear
+        // the exclusion when we exit that subtree. The sorted order ensures
+        // we never miss a nested package or apply a wrong exclusion.
+        let mut nested_excl: Option<String> = None;
         for (path, (mode, id)) in files {
-            hash.update(path[prefix.len()..].as_bytes()).update(b"\0");
+            let rel = &path[prefix.len()..]; // relative to `dir`
+            // Check whether we've exited the active nested-package subtree.
+            if let Some(ref excl) = nested_excl {
+                if !rel.starts_with(excl.as_str()) {
+                    nested_excl = None;
+                }
+            }
+            // Detect a new nested-package root: `<d>/Cargo.toml` where `d` is
+            // non-empty (the package's own `Cargo.toml` has no `/` prefix).
+            if nested_excl.is_none() {
+                if let Some(d) = rel.strip_suffix("/Cargo.toml") {
+                    if !d.is_empty() {
+                        nested_excl = Some(format!("{d}/"));
+                        continue; // skip this Cargo.toml
+                    }
+                }
+            }
+            if nested_excl.is_some() {
+                continue;
+            }
+            hash.update(rel.as_bytes()).update(b"\0");
             hash.update(mode.as_bytes()).update(b"\0");
             hash.update(id.as_bytes()).update(b"\0");
         }
@@ -231,11 +254,7 @@ fn walk(dir: &Path, under: &str, excluded: &[PathBuf]) -> CargoResult<BTreeMap<S
             // naming an untracked subdir of target/ as the walk root).
             let path_excluded =
                 e.file_type().is_dir() && excluded.iter().any(|ex| e.path().starts_with(ex));
-            // A subdirectory with its own Cargo.toml is a nested package:
-            // exclude it, as cargo's PathSource does. The root itself is kept.
-            let nested_pkg =
-                !package && e.file_type().is_dir() && e.path().join("Cargo.toml").exists();
-            !name_skipped && !cachedir_tag && !system && !path_excluded && !nested_pkg
+            !name_skipped && !cachedir_tag && !system && !path_excluded
         });
     for entry in entries {
         // Gone since it was named, as a directory made under one name and
@@ -392,29 +411,6 @@ fn from_git(dir: &Path, excluded: &[PathBuf]) -> CargoResult<Option<BTreeMap<Str
                 .iter()
                 .any(|ex| ex.starts_with(dir) && dir.join(path).starts_with(ex))
     });
-    // Exclude files under subdirectories that are themselves nested packages
-    // (they have their own Cargo.toml). Matches what walk() does for untracked files.
-    let nested_roots: Vec<String> = files
-        .keys()
-        .filter(|path| {
-            let p = std::path::Path::new(path.as_str());
-            p.file_name() == Some(std::ffi::OsStr::new("Cargo.toml"))
-                && p.parent()
-                    .is_some_and(|parent| !parent.as_os_str().is_empty())
-        })
-        .filter_map(|path| {
-            std::path::Path::new(path.as_str())
-                .parent()
-                .map(|p| format!("{}/", p.display()))
-        })
-        .collect();
-    if !nested_roots.is_empty() {
-        files.retain(|path, _| {
-            !nested_roots
-                .iter()
-                .any(|root| path.starts_with(root.as_str()))
-        });
-    }
     Ok(Some(files))
 }
 
@@ -576,6 +572,49 @@ mod tests {
         assert_eq!(early.identity(top).unwrap(), late.identity(top).unwrap());
         let sub = top.join("sub");
         assert_eq!(early.identity(&sub).unwrap(), late.identity(&sub).unwrap());
+    }
+
+    /// The parent listing (workspace root) can serve per-package digests:
+    /// files under a nested package are excluded from the parent's digest and
+    /// from sibling packages, but included in the nested package's own digest.
+    #[test]
+    fn parent_listing_derives_per_package_digests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("util/src")).unwrap();
+        std::fs::create_dir_all(ws.join("app/src")).unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(ws.join("util/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(ws.join("util/src/lib.rs"), "pub fn a() {}").unwrap();
+        std::fs::write(ws.join("app/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(ws.join("app/src/main.rs"), "fn main() {}").unwrap();
+
+        // One listing at the workspace root serves all three digests.
+        let mut shared = Trees::default();
+        shared.identity(ws).unwrap(); // triggers workspace listing
+        let ws_digest = shared.identity(ws).unwrap();
+        let util_digest = shared.identity(&ws.join("util")).unwrap();
+        let app_digest = shared.identity(&ws.join("app")).unwrap();
+
+        // Each matches a fresh independent listing.
+        let mut alone = Trees::default();
+        assert_eq!(alone.identity(ws).unwrap(), ws_digest);
+        assert_eq!(alone.identity(&ws.join("util")).unwrap(), util_digest);
+        assert_eq!(alone.identity(&ws.join("app")).unwrap(), app_digest);
+
+        // Workspace digest does not include nested-package files.
+        assert_ne!(ws_digest, util_digest);
+        assert_ne!(ws_digest, app_digest);
+
+        // Editing util/src/lib.rs changes only util's digest, not app's.
+        std::fs::write(ws.join("util/src/lib.rs"), "pub fn b() {}").unwrap();
+        let mut updated = Trees::default();
+        let ws2 = updated.identity(ws).unwrap();
+        let util2 = updated.identity(&ws.join("util")).unwrap();
+        let app2 = updated.identity(&ws.join("app")).unwrap();
+        assert_ne!(util_digest, util2, "util digest must change");
+        assert_eq!(app_digest, app2, "app digest must not change");
+        assert_eq!(ws_digest, ws2, "workspace digest must not change (util is nested)");
     }
 
     /// A file written while the listing is made, as cargo writes its

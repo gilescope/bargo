@@ -47,9 +47,8 @@ const FILE: &str = ".bargo/learned.toml";
 const RECORD: &str = "bargo-learned.toml";
 /// Names the commit whose facts this checkout last put in [`RECORD`].
 const SHARED: &str = ".bargo/learned-commit";
-/// Of [`FILE`] and [`RECORD`]; what another wrote is not read. 4: a build
-/// script's `rerun-if-changed` declarations are recorded as `declared`.
-const VERSION: u32 = 4;
+/// Of [`FILE`] and [`RECORD`]; what another wrote is not read.
+const VERSION: u32 = 3;
 /// Entries kept in [`RECORD`] for each package name and version, the oldest
 /// dropped first.
 const PER_PACKAGE: usize = 16;
@@ -154,10 +153,6 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     compile_env: BTreeSet<String>,
-    /// Paths the script declared with `rerun-if-changed` on its last run,
-    /// normalized to absolute. Empty means none declared (use whole-package key).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    declared: BTreeSet<String>,
 }
 
 impl Learned {
@@ -318,24 +313,6 @@ impl Learned {
             }
         }
         new
-    }
-
-    /// Paths the build script for `id` declared with `rerun-if-changed` on its
-    /// last run (absolute). Empty → no declarations → use whole-package key.
-    pub(super) fn declarations(&self, id: PackageId) -> &BTreeSet<String> {
-        static EMPTY: BTreeSet<String> = BTreeSet::new();
-        self.current
-            .packages
-            .iter()
-            .find(|p| p.is(id))
-            .map(|p| &p.declared)
-            .unwrap_or(&EMPTY)
-    }
-
-    /// Replaces the declared-path set for `id` with `paths`. Calling this
-    /// after each script run keeps only the most recent declarations.
-    pub(super) fn set_declarations(&mut self, id: PackageId, paths: BTreeSet<String>) {
-        entry(&mut self.current, &self.sources, id).declared = paths;
     }
 
     /// Files outside the package recorded for `id`'s crates.
@@ -597,7 +574,6 @@ impl Package {
             && self.compile_read.is_empty()
             && self.names_checkout.is_empty()
             && self.compile_env.is_empty()
-            && self.declared.is_empty()
     }
 
     /// What of it holds for a package of another source: its variables,
