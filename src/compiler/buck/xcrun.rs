@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use cargo_util::paths;
 
+use crate::util::flock;
 use crate::{CargoResult, GlobalContext};
 
 /// The [`state`] the cache was last filled in, in the project's `.bargo`.
@@ -39,10 +40,12 @@ pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()
     // emits a warning when another process holds it. The lock is a speed-up:
     // if it cannot be had within a few seconds (or opened at all), proceed
     // without it rather than hanging or failing.
-    // Use CARGO_HOME rather than TMPDIR: TMPDIR is world-writable on Linux
-    // and a pre-placed FIFO there can block `open` before the deadline runs.
-    // CARGO_HOME is mode-700 by default, so only this user can name files.
-    let lock_path = gctx.cargo_home().as_path_unlocked().join("bargo-xcrun.fill-lock");
+    // In CARGO_HOME, where only this user writes: a FIFO of someone else's in
+    // a shared temporary directory would block `open` past the deadline.
+    let lock_path = gctx
+        .cargo_home()
+        .as_path_unlocked()
+        .join("bargo-xcrun.fill-lock");
     let _lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -52,7 +55,7 @@ pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()
         .and_then(|f| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                match f.try_lock() {
+                match flock::try_lock_exclusive(&f) {
                     // Lock acquired.
                     Ok(()) => return Some(f),
                     // Another process holds it; retry until the deadline.

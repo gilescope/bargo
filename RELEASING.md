@@ -7,7 +7,7 @@ bargo releases track Rust releases: one release every six weeks, versioned
   for a week. If a critical bug turns up, ship `-rc.2`; otherwise proceed.
 - **v1.N.0** - the final release.
 
-The next release is **v1.102.0**, around 4 February 2027.
+The first release is **v1.101.0**; **v1.102.0** follows around 4 February 2027.
 
 ## The branch `rust-1.N.0`
 

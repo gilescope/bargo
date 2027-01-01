@@ -8357,7 +8357,10 @@ fn artifact_dir_export_is_a_copy_not_a_hard_link() {
         .build();
 
     let export = p.root().join("out");
-    let cmd = format!("build -Zunstable-options --artifact-dir={}", export.display());
+    let cmd = format!(
+        "build -Zunstable-options --artifact-dir={}",
+        export.display()
+    );
     buck(&p, &cmd)
         .env("BARGO_CACHE_ADDRESS", "off")
         .masquerade_as_nightly_cargo(&["artifact-dir"])
@@ -8376,8 +8379,7 @@ fn artifact_dir_export_is_a_copy_not_a_hard_link() {
         use std::os::unix::fs::MetadataExt;
         let nlink = std::fs::metadata(&exported).unwrap().nlink();
         assert_eq!(
-            nlink,
-            1,
+            nlink, 1,
             "exported binary must be a copy (nlink 1), not a hard link to \
              buck2's output (nlink was {nlink})"
         );
@@ -8408,9 +8410,7 @@ fn build_script_run_stdout_not_rewritten_on_noop() {
         )
         .build();
 
-    buck(&p, "build")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .run();
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
 
     let stdout_path = p
         .glob("target/debug/build/noop/*/run/stdout")
@@ -8425,17 +8425,14 @@ fn build_script_run_stdout_not_rewritten_on_noop() {
     };
 
     // Second build: same inputs, cache hit, no real re-run.
-    buck(&p, "build")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .run();
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let ino_after = std::fs::metadata(&stdout_path).unwrap().ino();
         assert_eq!(
-            ino_before,
-            ino_after,
+            ino_before, ino_after,
             "run/stdout inode must not change on a no-op build"
         );
     }
