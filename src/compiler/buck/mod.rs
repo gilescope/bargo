@@ -3506,77 +3506,7 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
-        // Cargo writes a `.d` dep-info file beside each uplifted artifact.
-        // The buck2 backend skips cargo's fingerprint/depinfo system, so
-        // generate it here from rustc's own dep-info in the action output.
-        if let Some(ref hardlink) = output.hardlink {
-            if matches!(output.flavor, FileFlavor::Linkable | FileFlavor::Normal) {
-                uplift_dep_info(runner, unit, out, file_name, hardlink)?;
-            }
-        }
     }
-    Ok(())
-}
-
-/// Writes a cargo-compatible `.d` dep-info beside an uplifted artifact.
-///
-/// rustc writes `{crate_name}-{hash}.d` in the action output directory.
-/// Source paths in that file are relative to the workspace root (the
-/// `--remap-path-prefix` in the action strips the checkout prefix).
-/// This function resolves them and writes `{artifact}.d` beside the uplifted file.
-fn uplift_dep_info(
-    runner: &BuildRunner<'_, '_>,
-    unit: &Unit,
-    out: &Path,
-    out_file_name: &std::ffi::OsStr,
-    hardlink: &Path,
-) -> CargoResult<()> {
-    let crate_name = unit.target.crate_name();
-    let meta = runner.files().metadata(unit);
-    let dep_info_name = match meta.c_extra_filename() {
-        Some(hash) => format!("{crate_name}-{hash}.d"),
-        None => format!("{crate_name}.d"),
-    };
-    let built_dep_info = out.join(&dep_info_name);
-    if !built_dep_info.is_file() {
-        return Ok(());
-    }
-    let raw = paths::read(&built_dep_info)?;
-    let out_file_str = out_file_name.to_string_lossy();
-    // Find the entry for this output file, which may look like:
-    // "@BARGO_PROJECT@/.../libfoo-HASH.rlib: src/lib.rs src/module.rs"
-    let ws_root = runner.bcx.ws.root();
-    let mut sources: Vec<PathBuf> = Vec::new();
-    for line in raw.lines() {
-        if !line.contains(out_file_str.as_ref()) {
-            continue;
-        }
-        let Some((_, after)) = line.split_once(": ") else {
-            continue;
-        };
-        for src in after.split_whitespace() {
-            sources.push(ws_root.join(src));
-        }
-        break;
-    }
-    if sources.is_empty() {
-        // Fall back to the declared source file; keeps the .d present.
-        if let Some(p) = unit.target.src_path().path() {
-            sources.push(p.to_path_buf());
-        }
-    }
-    let dep_info_dst = hardlink.with_extension("d");
-    let mut content = hardlink.display().to_string();
-    content.push(':');
-    for src in &sources {
-        content.push(' ');
-        content.push_str(&src.display().to_string().replace(' ', "\\ "));
-    }
-    content.push('\n');
-    if let Some(parent) = dep_info_dst.parent() {
-        paths::create_dir_all(parent)?;
-    }
-    paths::write_atomic(&dep_info_dst, content.as_bytes())?;
     Ok(())
 }
 

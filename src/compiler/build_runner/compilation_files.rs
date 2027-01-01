@@ -708,6 +708,10 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             let hardlink = self.uplift_to(unit, &file_type, &path);
             let export_path = if unit.target.is_custom_build() {
                 None
+            } else if file_type.crate_type == Some(CrateType::Rlib) {
+                // rlibs are uplifted to target/debug but never exported to
+                // --artifact-dir: cargo's own test (rlib_with_debug) confirms this.
+                None
             } else {
                 self.export_dir.as_ref().and_then(|export_dir| {
                     hardlink

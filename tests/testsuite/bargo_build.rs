@@ -8300,12 +8300,15 @@ fn jobserver_distinct_fds() {
     buck(&p, "check -j2").run();
 }
 
-/// A lib crate's `.rlib` and `.d` must land in `target/debug` (the top-level
+/// A lib crate's `.rlib` must land in `target/debug` (the top-level
 /// directory, not only in `target/debug/deps`), matching cargo's layout.
 /// Makefiles, C projects linking a staticlib, and copy steps all read from
 /// that path.  Before the fix, bargo skipped uplifting root rlibs.
 ///
-/// Red: target/debug contains no libfoo.rlib and no libfoo.d.
+/// Note: `libfoo.d` dep-info is handled by the giles-cargo-parity branch
+/// (output_depinfo) and is not tested here.
+///
+/// Red: target/debug contains no libfoo.rlib.
 #[cargo_test]
 fn lib_rlib_lands_in_target_debug() {
     require_buck!();
@@ -8325,21 +8328,6 @@ fn lib_rlib_lands_in_target_debug() {
         std::fs::read_dir(&debug)
             .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>())
             .unwrap_or_default()
-    );
-    assert!(
-        debug.join("libfoo.d").is_file(),
-        "libfoo.d must be in target/debug"
-    );
-    // Cargo puts no hash-named .d beside the hash-less one.
-    let hashed_d: Vec<_> = std::fs::read_dir(&debug)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("libfoo-") && n.ends_with(".d"))
-        .collect();
-    assert!(
-        hashed_d.is_empty(),
-        "no hashed libfoo-HASH.d should appear in target/debug, found: {hashed_d:?}"
     );
 }
 
