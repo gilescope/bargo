@@ -8219,6 +8219,7 @@ fn a_build_script_child_arm64e_binary_is_observed_by_the_witness() {
 /// file descriptors.  Before the fix, `--jobserver-auth=N,N` (same fd) caused
 /// programs like cargo's own test that call `from_raw_fd` on each side to
 /// close the same fd twice and abort ("IO Safety violation").
+#[cfg(unix)]
 #[cargo_test]
 fn jobserver_distinct_fds() {
     require_buck!();
@@ -8304,7 +8305,9 @@ fn build_script_run_stdout_exists() {
     // `OUT_DIR` as cargo names it, not a directory of buck2's.
     let out_dir = stdout.parent().unwrap().with_file_name("out");
     let text = std::fs::read_to_string(stdout).unwrap();
-    assert_eq!(text, format!("out={}\n", out_dir.display()));
+    // As paths: on Windows cargo writes this one with both `/` and `\`.
+    let named = text.strip_prefix("out=").unwrap().trim_end();
+    assert_eq!(Path::new(named), out_dir);
 }
 
 /// An `--artifact-dir` export must be a copy, not a hard link to buck2's
