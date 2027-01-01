@@ -151,30 +151,26 @@ build stays yours:
 ## Exactly as cargo
 
 `BARGO_BACKEND=cargo` builds with cargo's own job queue: no buck2, no
-shared cache, no confinement, and the same files in the same places - use
-it to tell whether a problem is bargo's. It does not keep any bargo
-feature; machine job sharing and caching do not apply.
+shared cache, no confinement, and the same files in the same places. Use
+it to tell whether a problem is bargo's.
 
-On the buck2 backend, bargo differs from cargo on purpose in the following,
-and each can be set back. Even all of them together are not the cargo
-backend: build scripts still run from buck2's output directory, PATH is
-restricted to the tools found at startup, and results come from bargo's
-unit graph, not cargo's job queue.
+On the buck2 backend, bargo differs from cargo on purpose in these, and
+each can be set back. Even all of them together are not the cargo backend:
+build scripts still run from buck2's output directory.
 
 | bargo | As cargo does | Set |
 | ----- | ------------- | --- |
 | Build scripts and proc macros run confined | They run as you, with full file-system access | `BARGO_CONFINE=off` |
 | Your crates are incremental in release builds too | Only in dev builds | `CARGO_PROFILE_RELEASE_INCREMENTAL=false` |
 | Your libraries' `.rlib` files stay in buck2's output | Copied to `target/debug/deps/` | `BARGO_UPLIFT_RLIBS=on` |
+| Actions get a narrowed PATH | They get your shell's PATH | `BARGO_ACTION_PATH=inherit` |
 | All your builds share the machine's cores | Each takes its own `-j` | `BARGO_MACHINE_JOBS=off` |
 | Results come from a cache all your checkouts share | Each `target` builds its own | `BARGO_CACHE_ADDRESS=off` |
 
-The `.rlib` files stay in buck2's output by default to save time in a
-second checkout: without the cache the checkout would re-download and
-re-copy every library, which can be hundreds of megabytes. On APFS the
-copies are clones and share their blocks, so they cost no extra disk
-space; on Linux without reflinks they are real copies. Cargo's nightly
-has stopped making the copies too
+The `.rlib` files stay in buck2's output by default to save time.
+With the copies turned on, a second checkout fetches every library from
+the shared cache even though nothing reads them from there. Cargo's
+nightly has stopped making the copies too
 ([rust-lang/cargo#17278](https://github.com/rust-lang/cargo/issues/17278)).
 
 `BARGO_UPLIFT_RLIBS=on` copies the `.rlib` to `target/debug/deps/`, where
