@@ -8459,3 +8459,103 @@ fn cargo_bin_file_readable_during_build_script() {
         .masquerade_as_nightly_cargo(&["bindeps"])
         .run();
 }
+
+/// An `--artifact-dir` export must be a copy, not a hard link to buck2's
+/// cached output.  A hard link means that in-place operations (strip,
+/// codesign) on the export silently change the cached result and the file
+/// in `target/debug`.
+///
+/// Red: `paths::link_or_copy` produces a hard link (nlink > 1) on a
+/// single-filesystem build.
+#[cargo_test]
+fn artifact_dir_export_is_a_copy_not_a_hard_link() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/main.rs", r#"fn main() {}"#)
+        .build();
+
+    let export = p.root().join("out");
+    let cmd = format!("build -Zunstable-options --artifact-dir={}", export.display());
+    buck(&p, &cmd)
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["artifact-dir"])
+        .run();
+
+    let ext = std::env::consts::EXE_SUFFIX;
+    let exported = export.join(format!("foo{ext}"));
+    assert!(
+        exported.is_file(),
+        "exported binary must exist at {}",
+        exported.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let nlink = std::fs::metadata(&exported).unwrap().nlink();
+        assert_eq!(
+            nlink,
+            1,
+            "exported binary must be a copy (nlink 1), not a hard link to \
+             buck2's output (nlink was {nlink})"
+        );
+    }
+}
+
+/// A no-op build must not rewrite run/stdout: the file's inode must be
+/// stable so that mtime-based tools don't think the script ran again.
+///
+/// Red: `write_atomic` is unconditional; the inode changes on every build.
+#[cargo_test]
+fn build_script_run_stdout_not_rewritten_on_noop() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "noop"
+                version = "0.1.0"
+                edition = "2021"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-cfg=built"); }"#,
+        )
+        .build();
+
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+
+    let stdout_path = p
+        .glob("target/debug/build/noop/*/run/stdout")
+        .filter_map(Result::ok)
+        .next()
+        .expect("run/stdout must exist after first build");
+
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&stdout_path).unwrap().ino()
+    };
+
+    // Second build: same inputs, cache hit, no real re-run.
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .run();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino_after = std::fs::metadata(&stdout_path).unwrap().ino();
+        assert_eq!(
+            ino_before,
+            ino_after,
+            "run/stdout inode must not change on a no-op build"
+        );
+    }
+}
