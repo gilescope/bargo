@@ -9,30 +9,21 @@ bargo releases track Rust releases: one release every six weeks, versioned
 
 The next release is **v1.102.0**, around 4 February 2027.
 
-## Branch setup (new release: `rust-1.N.0`)
+## The branch `rust-1.N.0`
 
-The release branch is cut from the last commit on cargo's `rust-1.N.0` branch,
-not from bargo's `master`. Find that commit by looking for `version = "0.(N+1).0"`
-in `Cargo.toml` history:
-
-```sh
-# In this repo, the commit where Cargo.toml first has version = "0.(N+1).0":
-git log --oneline --follow -- Cargo.toml \
-  | while read sha msg; do
-      v=$(git show "$sha:Cargo.toml" | grep -m1 "^version")
-      echo "$sha $v $msg"
-    done | grep '"0.(N+1).0"'
-```
-
-For bargo 1.101 that commit is `6b5fa4792` (cargo version `0.102.0`).
-bargo's own changes are then rebased or cherry-picked on top.
+It starts from cargo's own branch of that name, so that bargo 1.N is cargo 1.N
+and not what `master` has by then, which is a version or more ahead. For a
+release candidate and for the final release, take cargo's tip again: fixes
+still land there.
 
 ```sh
-git switch -c rust-1.N.0 6b5fa4792  # replace with the right commit
-# bring in bargo's changes from master as needed
+git fetch https://github.com/rust-lang/cargo rust-1.N.0
+git switch -c rust-1.N.0 FETCH_HEAD
 ```
 
-All release commits go on this branch; never release from `master`.
+Then bring in what bargo adds: the difference between `master` and the cargo
+commit that `master` was last merged with, as one commit, with conflicts
+settled in favour of cargo 1.N. All release commits go on this branch.
 
 ## Checklist for each release (rc or final)
 
@@ -43,15 +34,12 @@ All release commits go on this branch; never release from `master`.
    how to check the download. For an rc, brief notes are fine.
 
 3. **Set `RUST_VERSION`** in `.github/workflows/release-bargo.yml` to the
-   Rust toolchain used to compile this release (stable, ≥ MSRV and ≤ this
-   version).
+   stable Rust that compiles this release, no older than bargo's MSRV.
 
 4. **Rehearse** (dry run, no tag, no release):
 
    ```sh
-   export GH_TOKEN="$(gh auth token --user gilescope)"
-   perl -e 'alarm 50; exec @ARGV' \
-     gh workflow run release-bargo.yml --ref rust-1.N.0
+   gh workflow run release-bargo.yml --ref rust-1.N.0
    ```
 
    Check that all five platform builds pass and the `try` job succeeds.
@@ -60,7 +48,7 @@ All release commits go on this branch; never release from `master`.
 
    ```sh
    git tag v1.N.0-rc.1   # or v1.N.0 for the final
-   # push: coordinator only
+   git push origin v1.N.0-rc.1
    ```
 
    The workflow builds, runs `try`, packs archives with `SHA256SUMS`, and
@@ -74,24 +62,15 @@ All release commits go on this branch; never release from `master`.
 
 ## Platforms
 
-| Platform                     | Build runner           | Try runner             | Archive   |
-| ---------------------------- | ---------------------- | ---------------------- | --------- |
-| Linux x86\_64 (glibc 2.35+) | ubuntu-22.04           | ubuntu-latest          | `.tar.gz` |
-| Linux aarch64 (glibc 2.35+) | ubuntu-22.04-arm       | ubuntu-24.04-arm       | `.tar.gz` |
-| macOS aarch64                | macos-26               | macos-26               | `.tar.gz` |
-| Windows x86\_64              | windows-latest         | windows-latest         | `.zip`    |
-| Windows aarch64              | windows-11-arm         | windows-11-arm         | `.zip`    |
+`release-bargo.yml` lists them. The Linux programs are built on the oldest
+Ubuntu there is a runner for, as they need its glibc (2.35) or a later one: do
+not build them by hand on a newer system.
 
 ## Verifying a build
 
-Archives produced by the same build from the same source tree and
-`SOURCE_DATE_EPOCH` are byte-for-byte identical. Users rebuilding from source
-at a different path will see binaries that differ in `ENGINESDIR`/`MODULESDIR`
-strings embedded by `openssl-sys`; this is cosmetic and not fixable without
-patching that crate.
-
-What was tested: two local builds of the same commit at the same path are
-bit-identical. Builds at different paths differ only in those two strings.
+Two builds of one commit in the same directory on one Mac were identical, byte
+for byte. In another directory they differ: `openssl-sys` writes its build
+directory into the program. Two runs on GitHub were not compared yet.
 
 To verify that GitHub built what is claimed:
 

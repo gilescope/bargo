@@ -14,9 +14,8 @@ It aims for a trifecta over vanilla `cargo`:
 
 ## Install
 
-bargo uses your Rust toolchain. With rustup, it must have a default toolchain
-set (`rustup default stable`). With a system rustc (Homebrew, NixOS), bargo
-builds as cargo does.
+bargo uses the Rust toolchain you have: [rustup]'s, with a default set
+(`rustup default stable`), or any `rustc` on your PATH.
 
 bargo needs three more programs. Without the last two it still works, but builds
 as `cargo` does, and says so.
@@ -37,8 +36,7 @@ as `cargo` does, and says so.
 2. **buck2,** also on your PATH, from [buck2's releases]. bargo is tested with
    `2026-12-01`: buck2 promises no compatibility between its releases, so take
    that one. Its archives are `.zst`-compressed; you need `zstd` to unpack them
-   (`brew install zstd`, `apt install zstd`, or the GitHub release page has a
-   link to a GUI download).
+   (`brew install zstd`, `apt install zstd`).
 3. **A cache server** on this machine, which all your builds share:
    [bazbuck-local], left running. `BARGO_CACHE_ADDRESS` names another
    ([bazel-remote], or any REAPI server), and `off` does without: then builds
