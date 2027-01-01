@@ -173,6 +173,50 @@ impl Trees {
         self.digests.insert(dir.to_owned(), digest.clone());
         Ok(digest)
     }
+
+    /// The digest of one file from the listing.  Changes only when `file`
+    /// changes; edits to other files in the same package are invisible.
+    /// Used for the build-script compilation action key: compiling build.rs
+    /// depends on build.rs alone, not on the rest of the package.
+    pub(super) fn file_identity(&mut self, file: &Path) -> CargoResult<String> {
+        self.finish_listing()?;
+        // Reuse the innermost listing that already covers `file`; load one
+        // from the file's parent when none does.
+        let top = self
+            .listed
+            .iter()
+            .filter(|(top, _)| file.starts_with(top.as_path()))
+            .max_by_key(|(top, _)| top.as_os_str().len())
+            .map(|(top, _)| top.clone());
+        let top = match top {
+            Some(top) => top,
+            None => {
+                let dir = file
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or(file);
+                if !self.listed.contains_key(dir) {
+                    let local_excl: Vec<PathBuf> = self
+                        .excluded
+                        .iter()
+                        .filter(|ex| ex.starts_with(dir) && *ex != dir)
+                        .cloned()
+                        .collect();
+                    self.listed.insert(dir.to_owned(), list(dir, &local_excl)?);
+                }
+                dir.to_owned()
+            }
+        };
+        let rel = file.strip_prefix(&top).expect("`top` holds `file`");
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let mut hash = Sha256::new();
+        if let Some((mode, id)) = self.listed[&top].get(&*rel) {
+            hash.update(mode.as_bytes()).update(b"\0");
+            hash.update(id.as_bytes()).update(b"\0");
+        }
+        // An absent file hashes as empty, so deletion triggers a cache miss.
+        Ok(format!("file-{}", hash.finish_hex()))
+    }
 }
 
 /// Every file under `dir`, by git where it can.

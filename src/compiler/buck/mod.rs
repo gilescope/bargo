@@ -2233,13 +2233,23 @@ fn export(
         let downloaded = downloaded(gctx, &unit.pkg);
         if !downloaded {
             let dir = unit.pkg.root();
-            let at = trees.identity(dir)?;
-            let dir = match dir.strip_prefix(runner.bcx.ws.root()) {
+            // A build-script compilation action (build_script_build) only reads
+            // the build script source file, not the rest of the package.  Key
+            // it on just that file so that editing src/*.rs does not invalidate
+            // it when the build script declared its inputs with rerun-if-changed.
+            let compile_build_script = !script && !doc && unit.target.is_custom_build();
+            let (path, at) =
+                if compile_build_script && let Some(src) = unit.target.src_path().path() {
+                    (src, trees.file_identity(src)?)
+                } else {
+                    (dir, trees.identity(dir)?)
+                };
+            let rel_path = match path.strip_prefix(runner.bcx.ws.root()) {
                 Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
                 Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
-                Err(_) => utf8(dir)?.to_owned(),
+                Err(_) => utf8(path)?.to_owned(),
             };
-            reads.push(format!("{dir}={at}"));
+            reads.push(format!("{rel_path}={at}"));
         }
         if sealed {
             reads.extend(above.iter().cloned());
