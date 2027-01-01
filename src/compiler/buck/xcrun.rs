@@ -22,9 +22,31 @@ const NAMED: [&str; 2] = ["DEVELOPER_DIR", "SDKROOT"];
 /// last did. Runs unconfined, so only the system's own programs, and as the
 /// shell alone says: a `DEVELOPER_DIR` of the project's `[env]` would name a
 /// program of the project's to run.
+///
+/// `xcrun` writes a shared sqlite database (`xcrun_db`) in the user's temp
+/// directory. Concurrent bargo builds can race to write it and each one that
+/// loses emits "couldn't create cache file", which the confined linker then
+/// sees as a warning. Serialise fills with an exclusive file lock so that only
+/// one build populates the cache at a time; any later build re-checks and
+/// finds the answers already there.
 pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()> {
     let filled = project.join(FILLED);
     let now = state(gctx);
+    if std::fs::read_to_string(&filled).is_ok_and(|then| then == now) {
+        return Ok(());
+    }
+    // Serialise concurrent fills: xcrun_db is a shared sqlite file and xcrun
+    // emits a warning when another process holds it.
+    let lock_path = std::env::temp_dir().join("xcrun_db.bargo-fill-lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap_or_else(|_| std::fs::File::create(&lock_path).unwrap());
+    // Block until the previous bargo has finished filling the cache.
+    let _ = lock_file.lock();
+    // After acquiring the lock, re-check: a parallel build may have filled it.
     if std::fs::read_to_string(&filled).is_ok_and(|then| then == now) {
         return Ok(());
     }
