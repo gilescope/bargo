@@ -1,0 +1,22 @@
+# The crates bargo adds to cargo's. The rest come with each merge of
+# rust-lang/cargo, and bumping them here would only make those merges conflict.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    # Naming the branch keeps these options off security updates, which still
+    # cover every crate in Cargo.lock.
+    target-branch: master
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-name: crc32fast
+      - dependency-name: find-msvc-tools
+      - dependency-name: landlock
+      - dependency-name: mimalloc
+      - dependency-name: rustix
+    groups:
+      bargo:
+        patterns: ["*"]
