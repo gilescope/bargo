@@ -173,7 +173,9 @@ fn home_in_bytes_up_to(bytes: &[u8], home: &str, project: &[u8], end: usize) -> 
         .find(|at| {
             let rest = &bytes[at + home_b.len()..];
             let sep = rest.first().copied();
-            if sep.is_some_and(|b| b != b'/' && b != b'\0' && b != b'"' && b != b'\'') {
+            if sep.is_some_and(|b| {
+                !matches!(b, b'/' | b'\0' | b'"' | b'\'' | b'\n' | b'\r' | b' ' | b'\t')
+            }) {
                 return false;
             }
             let at_start = &bytes[*at..];
