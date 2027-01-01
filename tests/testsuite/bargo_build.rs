@@ -8280,65 +8280,31 @@ fn lib_rlib_lands_in_target_debug_when_opted_in() {
     );
 }
 
-/// A build script's stdout must be written to
-/// `target/debug/build/<pkg>/<hash>/run/stdout` after the build.
-/// Cargo's job queue creates that file; the buck2 backend must too.
-/// Test helpers and tools (e.g. `build_script_output_path`) depend on it.
+/// A build script's output is where cargo puts it, for tools that read it.
 #[cargo_test]
 fn build_script_run_stdout_exists() {
     require_buck!();
     let p = project()
-        .file(
-            "Cargo.toml",
-            r#"
-                [package]
-                name = "foo"
-                version = "0.0.0"
-                edition = "2021"
-                resolver = "2"
-
-                [build-dependencies]
-                bar = { path = "bar/", artifact = "bin" }
-            "#,
-        )
         .file("src/lib.rs", "")
         .file(
             "build.rs",
-            r#"
-                fn main() {
-                    let bar = std::env::var("CARGO_BIN_FILE_BAR")
-                        .expect("CARGO_BIN_FILE_BAR must be set");
-                    println!("bar={bar}");
-                }
-            "#,
+            r#"fn main() { println!("out={}", std::env::var("OUT_DIR").unwrap()); }"#,
         )
-        .file(
-            "bar/Cargo.toml",
-            r#"
-                [package]
-                name = "bar"
-                version = "0.5.0"
-                edition = "2021"
-            "#,
-        )
-        .file("bar/src/main.rs", r#"fn main() {}"#)
         .build();
 
-    buck(&p, "build -Z bindeps")
-        .env("BARGO_CACHE_ADDRESS", "off")
-        .masquerade_as_nightly_cargo(&["bindeps"])
-        .run();
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
 
-    let run_stdouts: Vec<_> = p
+    let stdout = p
         .glob("target/debug/build/foo/*/run/stdout")
         .filter_map(Result::ok)
-        .collect();
-    assert_eq!(
-        run_stdouts.len(),
-        1,
-        "run/stdout must exist at target/debug/build/foo/HASH/run/stdout, \
-         found: {run_stdouts:?}"
-    );
+        .collect::<Vec<_>>();
+    let [stdout] = stdout.as_slice() else {
+        panic!("one `run/stdout` was expected, found {stdout:?}");
+    };
+    // `OUT_DIR` as cargo names it, not a directory of buck2's.
+    let out_dir = stdout.parent().unwrap().with_file_name("out");
+    let text = std::fs::read_to_string(stdout).unwrap();
+    assert_eq!(text, format!("out={}\n", out_dir.display()));
 }
 
 /// An `--artifact-dir` export must be a copy, not a hard link to buck2's
