@@ -262,10 +262,6 @@ const MACHINE_DIR: &str = "bargo-builds";
 /// Set to `keep` to keep the object files rustc leaves beside a library on
 /// macOS. Dropped by default: nothing reads them (see [`AppleDebugInfo`]).
 const LIB_OBJECTS_ENV: &str = "BARGO_LIB_OBJECTS";
-/// Set to `on` to copy a workspace library's rlib to cargo's build directory,
-/// as cargo does. Off by default: nothing reads that copy, and on a cache hit
-/// it is the only reason to download the library (6 GB for one crate seen).
-const UPLIFT_RLIBS_ENV: &str = "BARGO_UPLIFT_RLIBS";
 /// Suffix of the name of a library's metadata-only action.
 const META: &str = "-meta";
 const GENERATION: &str = "generation-";
@@ -666,20 +662,13 @@ fn build(
     // `--extern` and `-L dependency=` naming those paths.
     let doctest_deps = doctest_libraries(runner);
     let json = runner.bcx.build_config.emit_json();
-    let uplift_rlibs = gctx.get_env(UPLIFT_RLIBS_ENV).is_ok_and(|v| v == "on");
     let mut uplifted: BTreeSet<&str> = BTreeSet::new();
     for name in all.iter().copied() {
         let unit = units[name];
         // cargo copies a binary or dylib into the target directory whatever
         // asked for it, such as an integration test that runs the binary.
         let copied = runner.outputs(unit)?.iter().any(|o| o.hardlink.is_some());
-        // A library that is an rlib alone is read only by the units that
-        // depend on it, which take it from buck2.
-        let rlib = unit.target.is_lib()
-            && !unit.target.kind().requires_upstream_objects()
-            && !unit.mode.is_any_test()
-            && !unit.mode.is_check();
-        let root = runner.bcx.roots.contains(unit) && (uplift_rlibs || !rlib);
+        let root = runner.bcx.roots.contains(unit);
         // JSON readers load proc-macros from the files they are told of,
         // as rust-analyzer does.
         let loaded = json && unit.target.proc_macro();
@@ -3494,7 +3483,77 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
             }
         }
+        // Cargo writes a `.d` dep-info file beside each uplifted artifact.
+        // The buck2 backend skips cargo's fingerprint/depinfo system, so
+        // generate it here from rustc's own dep-info in the action output.
+        if let Some(ref hardlink) = output.hardlink {
+            if matches!(output.flavor, FileFlavor::Linkable | FileFlavor::Normal) {
+                uplift_dep_info(runner, unit, out, file_name, hardlink)?;
+            }
+        }
     }
+    Ok(())
+}
+
+/// Writes a cargo-compatible `.d` dep-info beside an uplifted artifact.
+///
+/// rustc writes `{crate_name}-{hash}.d` in the action output directory.
+/// Source paths in that file are relative to the workspace root (the
+/// `--remap-path-prefix` in the action strips the checkout prefix).
+/// This function resolves them and writes `{artifact}.d` beside the uplifted file.
+fn uplift_dep_info(
+    runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    out: &Path,
+    out_file_name: &std::ffi::OsStr,
+    hardlink: &Path,
+) -> CargoResult<()> {
+    let crate_name = unit.target.crate_name();
+    let meta = runner.files().metadata(unit);
+    let dep_info_name = match meta.c_extra_filename() {
+        Some(hash) => format!("{crate_name}-{hash}.d"),
+        None => format!("{crate_name}.d"),
+    };
+    let built_dep_info = out.join(&dep_info_name);
+    if !built_dep_info.is_file() {
+        return Ok(());
+    }
+    let raw = paths::read(&built_dep_info)?;
+    let out_file_str = out_file_name.to_string_lossy();
+    // Find the entry for this output file, which may look like:
+    // "@BARGO_PROJECT@/.../libfoo-HASH.rlib: src/lib.rs src/module.rs"
+    let ws_root = runner.bcx.ws.root();
+    let mut sources: Vec<PathBuf> = Vec::new();
+    for line in raw.lines() {
+        if !line.contains(out_file_str.as_ref()) {
+            continue;
+        }
+        let Some((_, after)) = line.split_once(": ") else {
+            continue;
+        };
+        for src in after.split_whitespace() {
+            sources.push(ws_root.join(src));
+        }
+        break;
+    }
+    if sources.is_empty() {
+        // Fall back to the declared source file; keeps the .d present.
+        if let Some(p) = unit.target.src_path().path() {
+            sources.push(p.to_path_buf());
+        }
+    }
+    let dep_info_dst = hardlink.with_extension("d");
+    let mut content = hardlink.display().to_string();
+    content.push(':');
+    for src in &sources {
+        content.push(' ');
+        content.push_str(&src.display().to_string().replace(' ', "\\ "));
+    }
+    content.push('\n');
+    if let Some(parent) = dep_info_dst.parent() {
+        paths::create_dir_all(parent)?;
+    }
+    paths::write_atomic(&dep_info_dst, content.as_bytes())?;
     Ok(())
 }
 

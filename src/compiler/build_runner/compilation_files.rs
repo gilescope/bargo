@@ -473,13 +473,14 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             return None;
         }
 
-        // rlibs are intermediate artifacts.
-        // They are unusable without rlibs of their dependencies,
-        // which are never uplifted.
-        // Their contents are also an implementation detail of rustc as of as of 2026-11.
-        //
-        // See https://github.com/rust-lang/cargo/issues/17278
-        if file_type.crate_type == Some(CrateType::Rlib) && !features::is_stop_rlib_uplift_opt_out()
+        // Cargo 1.103 stopped uplifting rlibs to target/debug by default
+        // (https://github.com/rust-lang/cargo/issues/17278).
+        // bargo targets stable cargo (1.100 / 1.101) where root rlibs are
+        // uplifted; Makefiles and C projects rely on target/debug/libfoo.rlib.
+        // Non-root rlibs (transitive deps) are still kept compiler-internal.
+        if file_type.crate_type == Some(CrateType::Rlib)
+            && !features::is_stop_rlib_uplift_opt_out()
+            && !self.roots.contains(unit)
         {
             return None;
         }
