@@ -39,7 +39,10 @@ pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()
     // emits a warning when another process holds it. The lock is a speed-up:
     // if it cannot be had within a few seconds (or opened at all), proceed
     // without it rather than hanging or failing.
-    let lock_path = std::env::temp_dir().join("xcrun_db.bargo-fill-lock");
+    // Use CARGO_HOME rather than TMPDIR: TMPDIR is world-writable on Linux
+    // and a pre-placed FIFO there can block `open` before the deadline runs.
+    // CARGO_HOME is mode-700 by default, so only this user can name files.
+    let lock_path = gctx.cargo_home().as_path_unlocked().join("bargo-xcrun.fill-lock");
     let _lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)

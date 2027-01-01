@@ -8257,16 +8257,17 @@ fn artifact_bin_dep_compiles() {
         .run();
 
     // The artifact binary must be present where cargo places it.
-    let artifact_dir = p
+    let binary_name = format!("bar{}", std::env::consts::EXE_SUFFIX);
+    let artifact_path = p
         .root()
         .join("target/debug/build/bar")
         .read_dir()
         .expect("build dir for bar must exist")
         .filter_map(|e| e.ok())
-        .find(|e| e.path().join("artifact/bin/bar").is_file())
-        .map(|e| e.path().join("artifact/bin/bar"))
-        .expect("bar binary must be at artifact/bin/bar");
-    assert!(artifact_dir.is_file());
+        .find(|e| e.path().join("artifact/bin").join(&binary_name).is_file())
+        .map(|e| e.path().join("artifact/bin").join(&binary_name))
+        .expect("bar binary must be at artifact/bin/bar[.exe]");
+    assert!(artifact_path.is_file());
 }
 
 /// The jobserver passed via `CARGO_MAKEFLAGS` must have distinct read and write
@@ -8283,15 +8284,19 @@ fn jobserver_distinct_fds() {
                 fn main() {
                     let flags = std::env::var("CARGO_MAKEFLAGS")
                         .expect("CARGO_MAKEFLAGS must be set by bargo");
-                    for arg in flags.split_whitespace() {
-                        if let Some(auth) = arg.strip_prefix("--jobserver-auth=") {
-                            if let Some((r, w)) = auth.split_once(',') {
-                                let r: i32 = r.parse().expect("r must be an integer");
-                                let w: i32 = w.parse().expect("w must be an integer");
-                                assert_ne!(r, w, "read fd ({r}) and write fd ({w}) must differ");
-                            }
-                        }
-                    }
+                    // --jobserver-auth must be present, not just silently
+                    // absent: the test must fail if bargo omits it.
+                    let auth = flags
+                        .split_whitespace()
+                        .find_map(|arg| arg.strip_prefix("--jobserver-auth="))
+                        .expect("--jobserver-auth must be present in CARGO_MAKEFLAGS");
+                    let (r, w) = auth.split_once(',')
+                        .expect("--jobserver-auth must be R,W");
+                    let r: i32 = r.parse().expect("r must be an integer");
+                    let w: i32 = w.parse().expect("w must be an integer");
+                    assert!(r >= 0, "read fd must be non-negative");
+                    assert!(w >= 0, "write fd must be non-negative");
+                    assert_ne!(r, w, "read fd ({r}) and write fd ({w}) must differ");
                 }
             "#,
         )

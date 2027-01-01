@@ -888,9 +888,15 @@ fn build(
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
             // Write the build script's stdout to cargo's standard run/stdout
             // location so test helpers and tools that read it can find it.
+            // Only rewrite when the content changed: avoids mtime/inode
+            // changes on no-op builds, which mtime-based tools would
+            // misread as a script re-run.
             let run_dir = runner.files().build_script_run_dir(unit);
             paths::create_dir_all(&run_dir)?;
-            paths::write_atomic(run_dir.join("stdout"), &stdout)?;
+            let stdout_path = run_dir.join("stdout");
+            if !std::fs::read(&stdout_path).is_ok_and(|existing| existing == stdout) {
+                paths::write_atomic(&stdout_path, &stdout)?;
+            }
         }
         if let Some((name, failure)) = failures.iter().find(|(n, _)| !units.contains_key(*n)) {
             // A merge action, which no unit of cargo's stands for.
@@ -3459,6 +3465,12 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::create_dir_all(dst.parent().expect("an output is in a directory"))?;
                 paths::write_atomic(dst, &content)?;
             }
+            if let Some(export) = &output.export_path {
+                if let Some(parent) = export.parent() {
+                    paths::create_dir_all(parent)?;
+                }
+                paths::write_atomic(export, &content)?;
+            }
             continue;
         }
         let Some(file_name) = output.path.file_name() else {
@@ -3500,21 +3512,30 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             }
         }
         // `--artifact-dir` (`-Zunstable-options`): copy to the user-specified
-        // export directory, matching cargo's standard uplift behaviour.
+        // export directory.  Copy from the already-uplifted `output.path`
+        // rather than from `built` (buck2's output): a hard link to `built`
+        // means an in-place strip or codesign on the export changes the
+        // cached result for everyone.
         if let Some(export) = &output.export_path {
             if let Some(parent) = export.parent() {
                 paths::create_dir_all(parent)?;
             }
-            paths::link_or_copy(&built, export)?;
-            let dsym = dsym_of(&built);
+            if export.exists() {
+                paths::remove_file(export)?;
+            }
+            paths::copy(&output.path, export)?;
+            // Remove any obsolete dSYM beside the export first, whether or
+            // not a new one replaces it (avoids dangling links after a
+            // rebuild without debug info).
+            let beside = dsym_of(export);
+            if beside.is_symlink() {
+                paths::remove_file(&beside)?;
+            } else if beside.is_dir() {
+                paths::remove_dir_all(&beside)?;
+            }
+            let dsym = dsym_of(&output.path);
             if dsym.is_dir() {
-                let beside = dsym_of(export);
-                if beside.is_symlink() {
-                    paths::remove_file(&beside)?;
-                } else if beside.is_dir() {
-                    paths::remove_dir_all(&beside)?;
-                }
-                paths::link_or_copy(dsym_of(&output.path), &beside)?;
+                paths::link_or_copy(&dsym, &beside)?;
             }
         }
     }
