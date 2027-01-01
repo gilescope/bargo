@@ -747,12 +747,11 @@ fn no_op_build_does_not_look_for_outputs_to_share() {
     assert_eq!(looked, again, "buck-out was walked again after a no-op");
 }
 
-/// cargo copies a workspace library's rlib into `target/debug`.
-/// bargo does the same to match stable cargo (1.100/1.101) behaviour so
-/// that Makefiles, `pkg-config` and copy steps that read `target/debug/*.rlib`
-/// work without extra flags.
+/// cargo copies a workspace library's rlib into `target/debug`, where
+/// nothing reads it. On a cache hit that copy is the only reason to download
+/// it, so bargo does not make one unless `BARGO_UPLIFT_RLIBS=on`.
 #[cargo_test]
-fn a_workspace_root_rlib_is_uplifted_to_target_debug() {
+fn a_workspace_rlib_is_not_uplifted_unless_asked() {
     require_buck!();
     let answer = (nonce() % 1_000_000_000).to_string();
     let rlibs = |p: &Project, dir: &str| -> Vec<std::path::PathBuf> {
@@ -764,15 +763,32 @@ fn a_workspace_root_rlib_is_uplifted_to_target_debug() {
             .collect()
     };
     let a = workspace("a", &answer).build();
-    buck(&a, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+    buck(&a, "build").run();
     assert!(
-        !rlibs(&a, "target/debug").is_empty(),
-        "libutil.rlib must be in target/debug to match stable cargo"
+        rlibs(&a, "target/debug").is_empty(),
+        "uplifted: {:?}",
+        rlibs(&a, "target/debug")
     );
-    // The app must run correctly, proving the link used the uplifted rlib.
-    a.process(a.bin("app"))
+
+    // From the cache: the library is not downloaded at all.
+    let b = workspace("b", &answer).build();
+    buck(&b, "build -v")
+        .with_stderr_contains("[..]Commands: 2 (cached: 2, remote: 0, local: 0)[..]")
+        .run();
+    assert!(
+        rlibs(&b, "target").is_empty(),
+        "downloaded: {:?}",
+        rlibs(&b, "target")
+    );
+    b.process(b.bin("app"))
         .with_stdout_data(format!("answer {answer}\n"))
         .run();
+
+    buck(&b, "build").env("BARGO_UPLIFT_RLIBS", "on").run();
+    assert!(
+        !rlibs(&b, "target/debug").is_empty(),
+        "not uplifted when asked"
+    );
 }
 
 #[cargo_test]
@@ -8284,35 +8300,33 @@ fn jobserver_distinct_fds() {
     buck(&p, "check -j2").run();
 }
 
-/// A lib crate's `.rlib` must land in `target/debug` (the top-level
-/// directory, not only in `target/debug/deps`), matching cargo's layout.
-/// Makefiles, C projects linking a staticlib, and copy steps all read from
-/// that path.  Before the fix, bargo skipped uplifting root rlibs.
+/// With `BARGO_UPLIFT_RLIBS=on`, a lib crate's `.rlib` must appear under
+/// `target/debug` (in `deps/` at minimum) so that linkers and tools that scan
+/// the directory tree can find it.
 ///
-/// Note: `libfoo.d` dep-info is handled by the giles-cargo-parity branch
-/// (output_depinfo) and is not tested here.
-///
-/// Red: target/debug contains no libfoo.rlib.
+/// Red: no rlib under target/debug at all even with the opt-in env var.
 #[cargo_test]
-fn lib_rlib_lands_in_target_debug() {
+fn lib_rlib_lands_in_target_debug_when_opted_in() {
     require_buck!();
     let p = project()
         .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
         .file("src/lib.rs", "pub fn f() -> u32 { 42 }")
         .build();
 
-    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("BARGO_UPLIFT_RLIBS", "on")
+        .run();
 
-    let debug = p.root().join("target/debug");
+    let rlibs: Vec<_> = walkdir::WalkDir::new(p.root().join("target/debug"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect();
     assert!(
-        debug.join("libfoo.rlib").is_file(),
-        "libfoo.rlib must be in target/debug, found: {:?}",
-        std::fs::read_dir(&debug)
-            .map(|d| d
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name())
-                .collect::<Vec<_>>())
-            .unwrap_or_default()
+        !rlibs.is_empty(),
+        "libfoo.rlib must appear under target/debug with BARGO_UPLIFT_RLIBS=on"
     );
 }
 

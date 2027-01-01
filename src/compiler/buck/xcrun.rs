@@ -36,17 +36,35 @@ pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()
         return Ok(());
     }
     // Serialise concurrent fills: xcrun_db is a shared sqlite file and xcrun
-    // emits a warning when another process holds it.
+    // emits a warning when another process holds it. The lock is a speed-up:
+    // if it cannot be had within a few seconds (or opened at all), proceed
+    // without it rather than hanging or failing.
     let lock_path = std::env::temp_dir().join("xcrun_db.bargo-fill-lock");
-    let lock_file = std::fs::OpenOptions::new()
+    let _lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
-        .unwrap_or_else(|_| std::fs::File::create(&lock_path).unwrap());
-    // Block until the previous bargo has finished filling the cache.
-    let _ = lock_file.lock();
-    // After acquiring the lock, re-check: a parallel build may have filled it.
+        .ok()
+        .and_then(|f| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match f.try_lock() {
+                    // Lock acquired.
+                    Ok(()) => return Some(f),
+                    // Another process holds it; retry until the deadline.
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    // Deadline passed or OS error: proceed without the lock.
+                    Err(_) => return None,
+                }
+            }
+        });
+    // After acquiring (or giving up on) the lock, re-check: a parallel build
+    // may have already filled the cache.
     if std::fs::read_to_string(&filled).is_ok_and(|then| then == now) {
         return Ok(());
     }
