@@ -8238,6 +8238,72 @@ fn build_script_reading_nested_member_file_reruns_on_change() {
     );
 }
 
+/// Regression: bargo excluded nested-package files from the tree digest, so
+/// two checkouts that differed only in a nested member's file got the same
+/// digest and the wrong cached build-script result was served from one to
+/// the other.
+///
+/// Red against 7f85d3164 (`nested_excl` skipped all `sub/*` from the root
+/// package's digest, making the action key identical across checkouts).
+#[cargo_test]
+fn build_script_reading_nested_member_file_differs_across_checkouts() {
+    require_buck!();
+
+    let manifest = r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2024"
+        [workspace]
+        members = ["sub"]
+    "#;
+    let build_rs = r#"
+        fn main() {
+            let data = std::fs::read_to_string("sub/data").unwrap_or_default();
+            println!("cargo::rustc-env=STAMP={}", data.trim());
+        }
+    "#;
+    let main_rs = r#"fn main() { print!("{}", env!("STAMP")); }"#;
+    let sub_toml = r#"
+        [package]
+        name = "sub"
+        version = "0.1.0"
+        edition = "2024"
+    "#;
+
+    // Build checkout `b` (sub/data = "two") first so its result enters the cache.
+    let b = project()
+        .at("b")
+        .file("Cargo.toml", manifest)
+        .file("build.rs", build_rs)
+        .file("src/main.rs", main_rs)
+        .file("sub/Cargo.toml", sub_toml)
+        .file("sub/src/lib.rs", "")
+        .file("sub/data", "two\n")
+        .build();
+    buck(&b, "build").run();
+    assert_eq!(run_bin(&b, "app"), "two", "checkout b must print two");
+
+    // Checkout `a` has sub/data = "one"; its tree digest differs from b's
+    // (sub/data is in the listing), so the build script must not receive b's
+    // cached result and must print "one", not "two".
+    let a = project()
+        .at("a")
+        .file("Cargo.toml", manifest)
+        .file("build.rs", build_rs)
+        .file("src/main.rs", main_rs)
+        .file("sub/Cargo.toml", sub_toml)
+        .file("sub/src/lib.rs", "")
+        .file("sub/data", "one\n")
+        .build();
+    buck(&a, "build").run();
+    assert_eq!(
+        run_bin(&a, "app"),
+        "one",
+        "checkout a must not receive checkout b's cached build-script result",
+    );
+}
+
 /// The fat (arm64 + arm64e) witness loads into arm64e Apple programs spawned
 /// by a build script and observes the files they read.
 ///
