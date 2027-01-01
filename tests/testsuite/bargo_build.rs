@@ -6877,6 +6877,10 @@ fn actions_share_the_cache_whatever_home_is() {
         .env("HOME", &other)
         .with_stderr_contains("[..]Commands: [..] local: 0)[..]")
         .run();
+    // b hits the cache from a (same source), but embeds a's HOME: should be `other`.
+    let out_b = std::process::Command::new(b.bin("homed")).output().unwrap();
+    let out_b = String::from_utf8(out_b.stdout).unwrap();
+    assert_eq!(out_b.trim(), other.to_str().unwrap());
     let c = homed("c", nonce + 1);
     buck(&c, "build").env("HOME", &other).run();
     let out = std::process::Command::new(c.bin("homed")).output().unwrap();
@@ -7230,6 +7234,79 @@ pub fn get(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
     buck(&p2, "build").env("HOME", &h2).run();
     p2.process(p2.bin("homeread"))
         .with_stdout_data("two\n")
+        .run();
+}
+
+/// A build script first run with HOME unset (using a hardcoded fallback), then
+/// run with HOME set: the second build must re-run under the real HOME and give
+/// its own result, not serve a result learned without any HOME.
+#[cfg(unix)]
+#[cargo_test]
+fn home_unset_then_set_each_gives_its_own_result() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "from-h1\n").unwrap();
+    std::fs::write(h2.join("setting"), "from-h2\n").unwrap();
+
+    let nonce = nonce();
+    let fallback = h1.to_str().unwrap();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("unsetme", "0.1.0"))
+        .file(
+            "build.rs",
+            &format!(
+                r#"fn main() {{ // {nonce}
+                    let h = std::env::var("HOME").unwrap_or_else(|_| {fallback:?}.into());
+                    let v = std::fs::read_to_string(format!("{{h}}/setting"))
+                        .unwrap_or_default();
+                    println!("cargo::rustc-env=S={{}}", v.trim());
+                }}"#
+            ),
+        )
+        .file(
+            "src/main.rs",
+            &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+        )
+        .build();
+
+    // Build 1: HOME unset → fallback h1 → "from-h1".
+    // Rustup needs RUSTUP_HOME and the active toolchain set explicitly so it
+    // can still find rustc when HOME is missing.
+    let real_home = std::env::var("HOME").unwrap_or_default();
+    let rustup_home = std::env::var("RUSTUP_HOME")
+        .unwrap_or_else(|_| format!("{real_home}/.rustup"));
+    let active_toolchain = std::str::from_utf8(
+        &std::process::Command::new("rustup")
+            .args(["show", "active-toolchain"])
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default(),
+    )
+    .unwrap_or("")
+    .split_whitespace()
+    .next()
+    .unwrap_or("stable")
+    .to_owned();
+    buck(&p, "build")
+        .env_remove("HOME")
+        .env("RUSTUP_HOME", &rustup_home)
+        .env("RUSTUP_TOOLCHAIN", &active_toolchain)
+        .run();
+    p.process(p.bin("unsetme"))
+        .with_stdout_data("from-h1\n")
+        .run();
+
+    // Build 2: HOME=h2 → must get "from-h2", not the cached result learned without HOME.
+    buck(&p, "build").env("HOME", &h2).run();
+    p.process(p.bin("unsetme"))
+        .with_stdout_data("from-h2\n")
         .run();
 }
 
