@@ -148,6 +148,40 @@ build stays yours:
 * On macOS a program kept in its checkout has no `.dSYM`: a debugger reads
   its objects in `target/bargo`, as it does with `cargo`.
 
+## Exactly as cargo
+
+`BARGO_BACKEND=cargo` builds with cargo's own job queue: no buck2, no
+shared cache, no confinement, and the same files in the same places - use
+it to tell whether a problem is bargo's. It does not keep any bargo
+feature; machine job sharing and caching do not apply.
+
+On the buck2 backend, bargo differs from cargo on purpose in the following,
+and each can be set back. Even all of them together are not the cargo
+backend: build scripts still run from buck2's output directory, PATH is
+restricted to the tools found at startup, and results come from bargo's
+unit graph, not cargo's job queue.
+
+| bargo | As cargo does | Set |
+| ----- | ------------- | --- |
+| Build scripts and proc macros run confined | They run as you, with full file-system access | `BARGO_CONFINE=off` |
+| Your crates are incremental in release builds too | Only in dev builds | `CARGO_PROFILE_RELEASE_INCREMENTAL=false` |
+| Your libraries' `.rlib` files stay in buck2's output | Copied to `target/debug/deps/` | `BARGO_UPLIFT_RLIBS=on` |
+| All your builds share the machine's cores | Each takes its own `-j` | `BARGO_MACHINE_JOBS=off` |
+| Results come from a cache all your checkouts share | Each `target` builds its own | `BARGO_CACHE_ADDRESS=off` |
+
+The `.rlib` files stay in buck2's output by default to save time in a
+second checkout: without the cache the checkout would re-download and
+re-copy every library, which can be hundreds of megabytes. On APFS the
+copies are clones and share their blocks, so they cost no extra disk
+space; on Linux without reflinks they are real copies. Cargo's nightly
+has stopped making the copies too
+([rust-lang/cargo#17278](https://github.com/rust-lang/cargo/issues/17278)).
+
+`BARGO_UPLIFT_RLIBS=on` copies the `.rlib` to `target/debug/deps/`, where
+linkers and `-L target/debug/deps` find it. On cargo up to 1.101 the copy
+also landed at `target/debug/libfoo.rlib`; bargo does not create that
+path.
+
 ## Several builds at once
 
 A build alone has a job per core, or its `-j`. All your builds that run at
