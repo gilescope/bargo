@@ -14,20 +14,29 @@ It aims for a trifecta over vanilla `cargo`:
 
 ## Install
 
-bargo needs three programs. Without the last two it still works, but builds as
-`cargo` does, and says so.
+bargo uses the Rust toolchain you have: [rustup]'s, with a default set
+(`rustup default stable`), or any `rustc` on your PATH.
+
+bargo needs three more programs. Without the last two it still works, but builds
+as `cargo` does, and says so.
 
 1. **bargo.** Download the archive for your platform from [Releases], check it,
    and put `bargo` on your PATH, in `~/.cargo/bin` for one:
 
    ```sh
    sha256sum --check --ignore-missing SHA256SUMS # macOS: shasum -a 256
-   gh attestation verify bargo-*.tar.gz -R gilescope/bargo # where it was built
+   # optional: gh attestation verify bargo-*.tar.gz -R gilescope/bargo
    ```
+
+   On macOS, extract the archive with `tar -xzf bargo-*.tar.gz` in Terminal:
+   that strips any quarantine attribute. Unpacking with Finder or Archive Utility
+   may leave the binary quarantined; if macOS refuses to run it,
+   `xattr -d com.apple.quarantine bargo`.
 
 2. **buck2,** also on your PATH, from [buck2's releases]. bargo is tested with
    `2026-12-01`: buck2 promises no compatibility between its releases, so take
-   that one.
+   that one. Its archives are `.zst`-compressed; you need `zstd` to unpack them
+   (`brew install zstd`, `apt install zstd`).
 3. **A cache server** on this machine, which all your builds share:
    [bazbuck-local], left running. `BARGO_CACHE_ADDRESS` names another
    ([bazel-remote], or any REAPI server), and `off` does without: then builds
@@ -47,6 +56,7 @@ On NixOS it is tried by hand, not by CI, and needs `programs.nix-ld.enable`, as
 other programs built elsewhere do.
 
 [Releases]: https://github.com/gilescope/bargo/releases
+[rustup]: https://rustup.rs
 [buck2's releases]: https://github.com/facebook/buck2/releases/tag/2026-12-01
 [bazbuck-local]: https://github.com/gilescope/bazbuck-local
 [bazel-remote]: https://github.com/buchgr/bazel-remote
