@@ -8422,6 +8422,49 @@ fn main() {
         .run();
 }
 
+/// When a file that `build.rs` includes via `include_str!` is deleted while
+/// `build.rs` itself is unchanged, the build must fail, not serve a stale
+/// cached result.  The dep-info key sees the absent file's hash change (to
+/// empty) and produces a cache miss, causing rustc to run and fail.
+///
+/// Red against the build.rs-only key: the compilation action key holds only
+/// `build.rs`, whose hash is unchanged, so the deletion is a cache hit and
+/// the binary silently keeps the old embedded text.
+#[cargo_test]
+fn build_fails_when_include_str_file_is_deleted() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
+        .file(
+            "build.rs",
+            r#"const T: &str = include_str!("build_support/text.txt");
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build_support");
+    println!("cargo::rustc-env=GOT=text={}", T.trim());
+}"#,
+        )
+        .file("build_support/text.txt", "one")
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("GOT")); }"#,
+        )
+        .build();
+    // First build: establishes dep-info with [build.rs, text.txt].
+    buck(&p, "build").run();
+    // Delete text.txt - build.rs still references it.
+    std::fs::remove_file(p.root().join("build_support/text.txt")).unwrap();
+    // MUST fail: text.txt is missing.  With only build.rs in the key the
+    // deletion is a cache hit and the binary silently keeps "text=one".
+    buck(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[..]couldn't read `build_support/text.txt`[..]")
+        .run();
+}
+
 /// The fat (arm64 + arm64e) witness loads into arm64e Apple programs spawned
 /// by a build script and observes the files they read.
 ///
