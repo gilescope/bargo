@@ -1692,7 +1692,9 @@ fn build_script_srcs(
             let dep_str = dep.replace('\0', " ");
             let dep_path = Path::new(&dep_str);
             let dep = if dep_path.is_relative() {
-                paths::normalize_path(&pkg_root.join(dep_path))
+                // `-Zroot-dir=@BARGO_ROOT@` makes dep-info paths relative to the workspace
+                // root, not to pkg_root.
+                paths::normalize_path(&ws_root.join(dep_path))
             } else {
                 paths::normalize_path(dep_path)
             };
@@ -2410,13 +2412,11 @@ fn export(
                     lock.build_script_srcs(pkg_id).map(|s| s.to_owned()).collect();
                 if !compile_srcs.is_empty() {
                     let digest = srcs_digest(&compile_srcs, ws_root, &mut *trees);
-                    eprintln!("bss: pkg={} srcs={:?} digest={} stored={:?}", pkg_id, compile_srcs, digest, lock.build_script_compile_key(pkg_id, &digest));
                     match lock.build_script_compile_key(pkg_id, &digest) {
                         Some(stored) => stored.to_owned(),
                         None => at,
                     }
                 } else {
-                    eprintln!("bss: pkg={} no compile_srcs yet", pkg_id);
                     at
                 }
             } else if script {
