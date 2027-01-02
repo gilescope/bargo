@@ -727,18 +727,13 @@ fn build(
         // the saved stderr is enough, so on a cache hit their libraries stay
         // in the cache unless an action that runs here needs them.
         let full = |name: &str| {
-            units
-                .get(name)
-                .is_none_or(|u| {
-                    // Build script execution and doc units need full output.
-                    // Build script compilation (build_script_build) also needs
-                    // the full output so the main process can read its dep-info
-                    // and narrow the action key to the specific files it used.
-                    u.mode.is_run_custom_build()
-                        || u.mode.is_doc()
-                        || u.target.is_custom_build()
-                })
-                || uplifted.contains(name)
+            units.get(name).is_none_or(|u| {
+                // Build script execution and doc units need full output.
+                // Build script compilation (build_script_build) also needs
+                // the full output so the main process can read its dep-info
+                // and narrow the action key to the specific files it used.
+                u.mode.is_run_custom_build() || u.mode.is_doc() || u.target.is_custom_build()
+            }) || uplifted.contains(name)
                 || verifying
         };
         // The units that failed, by name.
@@ -864,7 +859,10 @@ fn build(
             if unit.mode.is_run_custom_build() || !unit.target.is_custom_build() {
                 continue;
             }
-            let Some(Outputs { out: Some(out_rel), .. }) = outputs.get(name) else {
+            let Some(Outputs {
+                out: Some(out_rel), ..
+            }) = outputs.get(name)
+            else {
                 continue;
             };
             let out_dir = project.join(out_rel);

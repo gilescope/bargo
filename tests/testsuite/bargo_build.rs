@@ -8315,7 +8315,10 @@ fn build_script_reading_nested_member_file_differs_across_checkouts() {
 fn build_script_not_recompiled_for_undeclared_file_edit() {
     require_buck!();
     let p = project()
-        .file("Cargo.toml", "[package]\nname=\"big\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"big\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
         .file(
             "build.rs",
             "fn main() { println!(\"cargo::rerun-if-changed=build.rs\"); }",
@@ -8352,7 +8355,10 @@ fn build_script_not_recompiled_for_undeclared_file_edit() {
 fn build_script_recompiled_when_helper_mod_changes() {
     require_buck!();
     let p = project()
-        .file("Cargo.toml", "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
         .file(
             "build.rs",
             r#"#[path = "build_support/helper.rs"] mod helper;
@@ -8363,7 +8369,10 @@ fn main() {
 }"#,
         )
         .file("build_support/helper.rs", "pub fn v() -> u32 { 1 }")
-        .file("src/main.rs", r#"fn main() { println!("{}", env!("GOT")); }"#)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("GOT")); }"#,
+        )
         .build();
     // First build: establishes dep-info in learned.toml.
     buck(&p, "build").run();
@@ -8384,7 +8393,10 @@ fn main() {
 fn build_script_recompiled_when_include_str_file_changes() {
     require_buck!();
     let p = project()
-        .file("Cargo.toml", "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+        )
         .file(
             "build.rs",
             r#"const T: &str = include_str!("build_support/text.txt");
@@ -8395,7 +8407,10 @@ fn main() {
 }"#,
         )
         .file("build_support/text.txt", "one")
-        .file("src/main.rs", r#"fn main() { println!("{}", env!("GOT")); }"#)
+        .file(
+            "src/main.rs",
+            r#"fn main() { println!("{}", env!("GOT")); }"#,
+        )
         .build();
     // First build: establishes dep-info in learned.toml.
     buck(&p, "build").run();
