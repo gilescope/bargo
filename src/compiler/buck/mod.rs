@@ -858,9 +858,9 @@ fn build(
                         let exec_srcs_vec: Vec<String> = exec_srcs.iter().cloned().collect();
                         let digest = srcs_digest(&exec_srcs_vec, ws_root, &mut trees);
                         let identity = trees.identity(pkg_root)?;
-                        if lock.learn_bsr(pkg_id, exec_srcs, digest, identity) {
-                            again = true;
-                        }
+                        // No again=true: stored identity is used on the NEXT build,
+                        // not the current one; triggering another round is wasted work.
+                        lock.learn_bsr(pkg_id, exec_srcs, digest, identity);
                     }
                 }
             }
@@ -927,9 +927,9 @@ fn build(
             let srcs_vec: Vec<String> = srcs.iter().cloned().collect();
             let digest = srcs_digest(&srcs_vec, ws_root, &mut trees);
             let identity = trees.identity(pkg_root)?;
-            if lock.learn_bss(pkg_id, srcs, digest, identity) {
-                again = true;
-            }
+            // No again=true: stored identity is used on the NEXT build,
+            // not the current one; triggering another round is wasted work.
+            lock.learn_bss(pkg_id, srcs, digest, identity);
         }
         // A failed script given a variable it lacked is run again; a failure
         // that is not about the environment fails again, as it would have.
@@ -2410,11 +2410,13 @@ fn export(
                     lock.build_script_srcs(pkg_id).map(|s| s.to_owned()).collect();
                 if !compile_srcs.is_empty() {
                     let digest = srcs_digest(&compile_srcs, ws_root, &mut *trees);
+                    eprintln!("bss: pkg={} srcs={:?} digest={} stored={:?}", pkg_id, compile_srcs, digest, lock.build_script_compile_key(pkg_id, &digest));
                     match lock.build_script_compile_key(pkg_id, &digest) {
                         Some(stored) => stored.to_owned(),
                         None => at,
                     }
                 } else {
+                    eprintln!("bss: pkg={} no compile_srcs yet", pkg_id);
                     at
                 }
             } else if script {
