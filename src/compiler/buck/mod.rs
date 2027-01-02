@@ -247,7 +247,9 @@ const WITNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libbargo_witnes
 ///    diagnostics. Before, `option_env!` of one that was set gave `None`.
 /// 16. A project is a directory further down, which on macOS a linked file's
 ///    names for its objects say (`target/bargo/debug`).
-const EPOCH: u32 = 16;
+/// 17. HOME is in every build script's action key; any HOME-derived output is
+///    keyed correctly without scanning stdout or OUT_DIR.
+const EPOCH: u32 = 17;
 /// Starts the name of the target that identifies a unit graph.
 /// `on`, the default, compiles a library's dependents before its code
 /// generation ends, as cargo does (see [`handoff`]); `off` waits for it.
@@ -868,7 +870,8 @@ fn build(
             if uplifted.contains(name) {
                 let out = out_of(name)?.out.as_ref();
                 let out = out.with_context(|| format!("buck2 reported no output for `{name}`"))?;
-                root_outputs.insert(name, project.join(out));
+                let abs_out = project.join(out);
+                root_outputs.insert(name, abs_out);
             }
         }
         for (_, unit, out, parsed) in scripts {
@@ -1976,6 +1979,35 @@ fn export(
     let primary = runner.bcx.build_config.primary_unit_rustc.as_ref();
     let fix_ports = primary.map(fix_ports).unwrap_or_default();
     let unset = runner.bcx.profiles.incremental_is_unset();
+    // Crates that can run a proc macro at compile time: any with a proc-macro
+    // crate in their transitive dependency closure. That includes crates that
+    // re-export proc macros: the calling crate loads the macro dylib even if
+    // the re-exporting library does not. HOME goes into their key by rule,
+    // so any proc-macro expansion that reads HOME produces the correct result
+    // for each home without output scanning. Build scripts use the same rule
+    // unconditionally (box 17); this extends it to compiles.
+    let proc_macro_users: BTreeSet<&Unit> = {
+        // Seed with the proc-macro targets themselves.
+        let mut marked: BTreeSet<&Unit> = runner
+            .bcx
+            .unit_graph
+            .keys()
+            .filter(|u| u.target.proc_macro())
+            .collect();
+        // Saturate: mark a unit whose direct deps include a marked unit.
+        loop {
+            let prev = marked.len();
+            for (unit, deps) in &runner.bcx.unit_graph {
+                if !marked.contains(unit) && deps.iter().any(|d| marked.contains(&d.unit)) {
+                    marked.insert(unit);
+                }
+            }
+            if marked.len() == prev {
+                break;
+            }
+        }
+        marked
+    };
     let mut exported = Vec::new();
     for name in known {
         let unit = units[*name];
@@ -2336,14 +2368,24 @@ fn export(
         if names_checkout && !script {
             reads.push(checkout::read(ws_root));
         }
-        // HOME, for a crate whose output embeds it.
-        if lock.names_home(unit.pkg.package_id(), &crate_key(unit)) {
-            let home_str = home
-                .as_ref()
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|s| s.as_str());
+        // HOME: always in the key for build scripts (any HOME-derived output is
+        // automatically correct per-home); only for compiles whose output was
+        // learned to embed it.
+        let home_str = home
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str());
+        let home_in_key = script
+            || proc_macro_users.contains(unit)
+            || lock.names_home(unit.pkg.package_id(), &crate_key(unit));
+        if home_in_key {
             reads.push(checkout::home_read(home_str));
+            // Incremental state is not invalidated when HOME changes: a
+            // compile that saw HOME=h2 leaves state that reuses h2's proc
+            // macro result on the next HOME=h1 run. Disable incremental for
+            // home-keyed units so each build starts clean.
+            state = false;
         }
         let package_dir = package_dir
             .map(|dir| {

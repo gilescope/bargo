@@ -29,7 +29,16 @@ def _resolve(parts, deps):
     return cmd_args(resolved, delimiter = "")
 
 def _unit_impl(ctx: AnalysisContext) -> list[Provider]:
-    out = ctx.actions.declare_output("out", dir = True)
+    # When HOME is in the action key, each HOME value gets its own output
+    # directory.  Two HOME values map to the same buck2 target (same name,
+    # same config), so without this they would share one output directory and
+    # K2_app's run would overwrite K1_app's output, leaving buck2's local
+    # materializer unable to re-run K1_app on the next HOME=h1 build.
+    home_sha = "0"
+    for read in ctx.attrs.reads:
+        if read.startswith("@HOME@="):
+            home_sha = read[len("@HOME@="):]
+    out = ctx.actions.declare_output("out-" + home_sha, dir = True)
     # What the tool wrote to stderr. A separate output, so that asking for
     # it does not download `out` when the action is a cache hit.
     stderr = ctx.actions.declare_output("stderr")

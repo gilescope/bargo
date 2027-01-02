@@ -65,6 +65,9 @@ pub(super) const RUSTC_FILE: &str = ".bargo/rustc";
 /// The shell's HOME, which actions are given but not keyed by. Not an
 /// input, as [`PATH_FILE`] is not.
 pub(super) const HOME_FILE: &str = ".bargo/home";
+/// Written into each home-keyed compile output directory so bargo can detect
+/// when buck2's local cache served output from a different HOME's run.
+pub(super) const HOME_STAMP: &str = ".bargo-home-sha";
 /// Stands for a search of the shell's PATH in a unit's `--read`s: `@PATH@/cc`
 /// is the `cc` found there, linked into the action's own PATH and keyed by
 /// its content, wherever it was found (`rustc` by its toolchain's version).
@@ -784,6 +787,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
     let mut tools = Vec::new();
     let mut keyed_by_checkout = false;
     let mut keyed_by_home = false;
+    let mut home_sha = String::new();
     let mut env: Vec<(String, String)> = Vec::new();
     let mut plan: Option<Plan> = None;
     let mut script_outputs = Vec::new();
@@ -818,7 +822,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 // What is at the path follows the `=`. It is only here to be
                 // part of the command, and so of the action's cache key.
                 let read = args.next().context("--read needs PATH=IDENTITY")?;
-                let (path, _) = read
+                let (path, identity) = read
                     .rsplit_once('=')
                     .context("--read needs PATH=IDENTITY")?;
                 if let Some(name) = tool_name(path) {
@@ -831,6 +835,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
                 }
                 if path == checkout::HOME {
                     keyed_by_home = true;
+                    home_sha = identity.to_owned();
                     continue;
                 }
                 // `../` reaches above the workspace: as the witness reports it.
@@ -1277,6 +1282,20 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         timing();
         // Its diagnostics are the full action's to show and save.
         write(&stderr, b"")?;
+        // Pipelined metadata: dep-info name check for non-proc-macro crates.
+        if !keyed_by_home && checkout::home_named_in_dep_info(&out)? {
+            let mut err = std::io::stderr().lock();
+            if let Some(unit) = &unit {
+                writeln!(
+                    err,
+                    "{}\t{unit}\t{}env! reads HOME",
+                    seal::UNLISTED,
+                    checkout::HOME
+                )?;
+            }
+            drop(err);
+            return Ok(1);
+        }
         return Ok(0);
     };
     let denied = |text: &[u8]| {
@@ -1353,13 +1372,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         if let Some(how) = how {
             unlisted.push(format!("{}{how}", checkout::CHECKOUT));
         }
-        if !keyed_by_home {
-            let home_path = path_file(project, HOME_FILE).ok().and_then(|h| h.into_string().ok());
-            if let Some(home) = home_path.as_deref().filter(|h| !checkout::home_too_short(h)) {
-                if let Some(how) = checkout::home_named_by_compile(&out, home, &roots, package.is_some())? {
-                    unlisted.push(format!("{}{how}", checkout::HOME));
-                }
-            }
+        // Dep-info name check: catches env!("HOME") / option_env!("HOME") for
+        // non-proc-macro crates (proc-macro users are already keyed by rule).
+        if !keyed_by_home && checkout::home_named_in_dep_info(&out)? {
+            unlisted.push(format!("{}env! reads HOME", checkout::HOME));
         }
         if !unlisted.is_empty() {
             // As a script's: not kept, the command not naming them.
@@ -1376,6 +1392,21 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         }
     }
     unroot_dep_info(&out, &roots)?;
+    // For proc-macro users keyed by HOME, inject HOME into dep-info so
+    // cargo's fingerprinting re-runs the compile when the user's home changes.
+    // Proc macros read HOME at expansion time; rustc does not track this.
+    if keyed_by_home && !script && output.status.success() {
+        if let Some(home) = path_file(project, HOME_FILE)
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .filter(|h| !h.is_empty())
+        {
+            inject_home_dep_info(&out, &home)?;
+        }
+        // Stamp lets bargo detect when buck2's local cache served output
+        // from a different HOME run (same target, different action key).
+        paths::write(out.join(HOME_STAMP), home_sha.as_bytes())?;
+    }
     if let Some(state) = state.as_ref().filter(|_| output.status.success()) {
         incremental::settle_names(&out)?;
         state.keep()?;
@@ -1403,28 +1434,6 @@ pub fn main(args: impl Iterator<Item = OsString>) -> CargoResult<i32> {
         split_pages(&out, crate_name)?;
     }
     if script {
-        if output.status.success() && !keyed_by_home {
-            if let Some(unit) = unit {
-                let home_path = path_file(project, HOME_FILE).ok().and_then(|h| h.into_string().ok());
-                if let Some(home) = home_path.as_deref().filter(|h| !checkout::home_too_short(h)) {
-                    let how = checkout::home_in_script_output(&output.stdout, home, &roots)
-                        .or_else(|| {
-                            script_out_dir.as_deref().and_then(|dir| {
-                                checkout::home_in_out_dir(Path::new(dir), home, &roots)
-                                    .ok()
-                                    .flatten()
-                            })
-                        });
-                    if let Some(how) = how {
-                        let mut err = std::io::stderr().lock();
-                        writeln!(err, "{}\t{unit}\t{}{how}", seal::UNLISTED, checkout::HOME)?;
-                        drop(err);
-                        drop_caches(&out)?;
-                        return Ok(1);
-                    }
-                }
-            }
-        }
         drop_caches(&out)?;
         unroot(&out, script_out_dir.as_deref(), &views, &roots)?;
         // The script saw absolute paths; what is saved must not name the checkout.
@@ -2089,6 +2098,24 @@ fn unroot(
         if roots.named_in(text) {
             let text = utf8_in_utf8_out(without_views(text.as_bytes(), views));
             paths::write(entry.path(), unroot_text(&text, out_dir, roots))?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends `# env-dep: HOME=<home>` to every dep-info file in `out`.
+///
+/// Cargo reads env-dep lines to fingerprint a compile unit. Proc macros read
+/// HOME at expansion time but rustc does not track this, so we inject it here
+/// so that a change of HOME triggers a recompile.
+fn inject_home_dep_info(out: &Path, home: &str) -> CargoResult<()> {
+    use std::io::Write as _;
+    let line = format!("# env-dep: HOME={home}\n");
+    for entry in std::fs::read_dir(out)? {
+        let path = entry?.path();
+        if path.extension().and_then(|x| x.to_str()) == Some("d") && path.is_file() {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+            file.write_all(line.as_bytes())?;
         }
     }
     Ok(())

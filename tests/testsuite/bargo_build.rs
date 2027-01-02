@@ -6841,10 +6841,8 @@ fn actions_share_the_cache_whatever_else_is_on_path() {
         .run();
 }
 
-/// HOME is not in an action's key by default, so builds share the cache.
-/// A script that only reads files at HOME is keyed by those files.
-/// A script that PRINTS HOME is learned to name it: HOME is added to its key
-/// so each user's HOME gives its own cached result.
+/// HOME is in every build script's key. A script that PRINTS HOME runs once
+/// per new HOME value and gives each user its own cached result.
 #[cfg(unix)]
 #[cargo_test]
 fn actions_share_the_cache_whatever_home_is() {
@@ -6874,7 +6872,7 @@ fn actions_share_the_cache_whatever_home_is() {
     let a = homed("a", nonce);
     buck(&a, "build -v").run();
     let b = homed("b", nonce);
-    // b's build learns that `homed` names HOME, then reruns to get the right value.
+    // b's build re-runs the script (HOME is in its action key) and gets its own value.
     buck(&b, "build -v").env("HOME", &other).run();
     let out_b = std::process::Command::new(b.bin("homed")).output().unwrap();
     let out_b = String::from_utf8(out_b.stdout).unwrap();
@@ -7195,8 +7193,8 @@ fn home_unset_then_set_each_gives_its_own_result() {
     // Rustup needs RUSTUP_HOME and the active toolchain set explicitly so it
     // can still find rustc when HOME is missing.
     let real_home = std::env::var("HOME").unwrap_or_default();
-    let rustup_home = std::env::var("RUSTUP_HOME")
-        .unwrap_or_else(|_| format!("{real_home}/.rustup"));
+    let rustup_home =
+        std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{real_home}/.rustup"));
     let active_toolchain = std::str::from_utf8(
         &std::process::Command::new("rustup")
             .args(["show", "active-toolchain"])
@@ -7222,6 +7220,148 @@ fn home_unset_then_set_each_gives_its_own_result() {
     buck(&p, "build").env("HOME", &h2).run();
     p.process(p.bin("unsetme"))
         .with_stdout_data("from-h2\n")
+        .run();
+}
+
+/// A build script derives a value from HOME directly as an env var (no file
+/// read, so the witness cannot observe it). HOME must be in the script's
+/// action key or a second home gets h1's stale cached output.
+#[cfg(unix)]
+#[cargo_test]
+fn script_env_home_gives_each_home_its_result() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+
+    let nonce = nonce();
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("envhome", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(
+                    r#"fn main() {{ // {nonce}
+                        let h = std::env::var("HOME").unwrap_or_default();
+                        let base = h.rsplit('/').next().unwrap_or("?");
+                        println!("cargo::rustc-env=HBASE={{base}}");
+                    }}"#
+                ),
+            )
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", env!("HBASE")); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    let p2 = package("p2");
+
+    buck(&p1, "build").env("HOME", &h1).run();
+    p1.process(p1.bin("envhome")).with_stdout_data("h1\n").run();
+
+    // Each home must run its own script (HOME in key) and get its own value.
+    buck(&p2, "build").env("HOME", &h2).run();
+    p2.process(p2.bin("envhome")).with_stdout_data("h2\n").run();
+}
+
+/// A script that reads HOME but produces constant output: with HOME in the
+/// script's action key, the script runs once per new home. The compile after
+/// it must still be a cache hit because the script's output is unchanged.
+#[cfg(unix)]
+#[cargo_test]
+fn script_reading_home_compile_shares_across_homes() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h1 = root.join("h1");
+    let h2 = root.join("h2");
+    // Both home dirs have the same config value so script output is identical.
+    std::fs::create_dir_all(&h1).unwrap();
+    std::fs::create_dir_all(&h2).unwrap();
+    std::fs::write(h1.join("setting"), "same\n").unwrap();
+    std::fs::write(h2.join("setting"), "same\n").unwrap();
+
+    let nonce = nonce();
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("homeread", "0.1.0"))
+            .file(
+                "build.rs",
+                &format!(
+                    r#"fn main() {{ // {nonce}
+                        let h = std::env::var("HOME").unwrap_or_default();
+                        // Read a file at HOME but do not emit its path.
+                        let _ = std::fs::read_to_string(format!("{{h}}/setting"));
+                        println!("cargo::rustc-env=S=same");
+                    }}"#
+                ),
+            )
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("{{}}", env!("S")); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    let p2 = package("p2");
+
+    buck(&p1, "build -v").env("HOME", &h1).run();
+    p1.process(p1.bin("homeread"))
+        .with_stdout_data("same\n")
+        .run();
+
+    // Second home: script runs once (HOME in key → cache miss); compile is cached
+    // because both homes' scripts produce identical output.
+    buck(&p2, "build -v")
+        .env("HOME", &h2)
+        .with_stderr_contains("[..]Commands: 2 (cached: 1, remote: 0, local: 1)[..]")
+        .run();
+    p2.process(p2.bin("homeread"))
+        .with_stdout_data("same\n")
+        .run();
+}
+
+/// A plain crate with no build script is completely HOME-independent.
+/// A second home must get a full cache hit (local: 0) for its compile.
+#[cfg(unix)]
+#[cargo_test]
+fn plain_crate_is_always_cached_across_homes() {
+    if let Some(reason) = seal_skip_reason() {
+        eprintln!("skipping buck2 backend test: {reason}");
+        return;
+    }
+    let root = paths::root();
+    let h2 = root.join("h2");
+    std::fs::create_dir_all(&h2).unwrap();
+    let nonce = nonce();
+    let package = |at: &str| {
+        project()
+            .at(at)
+            .file("Cargo.toml", &basic_manifest("plain", "0.1.0"))
+            .file(
+                "src/main.rs",
+                &format!(r#"fn main() {{ println!("plain"); }} // {nonce}"#),
+            )
+            .build()
+    };
+    let p1 = package("p1");
+    // Build with default HOME first.
+    buck(&p1, "build -v").run();
+    let p2 = package("p2");
+    // Second home must be a full cache hit (compile has no HOME dependency).
+    buck(&p2, "build -v")
+        .env("HOME", &h2)
+        .with_stderr_contains("[..]Commands: 1 (cached: 1, remote: 0, local: 0)[..]")
         .run();
 }
 
@@ -7726,7 +7866,7 @@ fn verify_names_a_result_that_is_out_of_date() {
     verified(&p)
         .with_status(101)
         .with_stderr_contains("[..]built again without the cache, 1 unit differs[..]")
-        .with_stderr_contains("[..]build script[..]`out/[..]`[..]")
+        .with_stderr_contains("[..]build script[..]`out[..]`[..]")
         .run();
 }
 
@@ -7836,7 +7976,8 @@ fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String,
         let entry = entry.unwrap();
         let file = entry.path().strip_prefix(&made).unwrap();
         let file = file.to_str().unwrap().to_owned();
-        if entry.file_type().is_file() && file.contains("/out/") {
+        // Output dirs are now named "out-<home-sha>" or "out-0" for non-home-keyed units.
+        if entry.file_type().is_file() && file.contains("/out") {
             let bytes = std::fs::read(entry.path()).unwrap();
             let digest = cargo_util::Sha256::new().update(&bytes).finish_hex();
             linked.insert(file, digest);
@@ -7844,7 +7985,8 @@ fn linked_in(name: &str, target_dir: &str) -> std::collections::BTreeMap<String,
     }
     let count = |end: &str| linked.keys().filter(|file| file.ends_with(end)).count();
     assert_eq!(count(".dylib"), 2, "{linked:?}");
-    assert_eq!(count("/out/build_script_build"), 2, "{linked:?}");
+    // Build script compilation is not home-keyed so its output dir is "out-0".
+    assert_eq!(count("/out-0/build_script_build"), 2, "{linked:?}");
     linked
 }
 

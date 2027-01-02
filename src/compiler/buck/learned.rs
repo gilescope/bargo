@@ -51,9 +51,11 @@ const SHARED: &str = ".bargo/learned-commit";
 /// builds with HOME set. An entry or file is used only when its HOME
 /// matches the current build's exactly, including None == None.
 const VERSION: u32 = 6;
-/// Entries kept in [`RECORD`] for each package name and version, the oldest
-/// dropped first.
+/// Entries kept in [`RECORD`] for each package, per HOME, the oldest dropped first.
 const PER_PACKAGE: usize = 16;
+/// Global cap across all homes for one package: prevents unbounded growth when
+/// many ephemeral HOME values are used with a shared CARGO_HOME.
+const TOTAL_PER_PACKAGE: usize = PER_PACKAGE * 4;
 const FILE_HEADER: &str = "# What this checkout's build scripts and crates were learned to read.\n\
                            # Written by bargo; safe to delete.\n";
 const RECORD_HEADER: &str = "# What build scripts and crates were learned to read, by source.\n\
@@ -509,8 +511,10 @@ impl Learned {
 }
 
 /// Drops oldest entries for `package` at `home` beyond [`PER_PACKAGE`].
-/// Other homes' entries are never dropped: each home has its own quota.
+/// Also drops the oldest entries across ALL homes beyond [`TOTAL_PER_PACKAGE`]
+/// to prevent unbounded growth with many ephemeral HOME directories.
 fn trim_entries(entries: &mut Vec<Entry>, package: &Package, home: &Option<String>) {
+    // Per-home quota.
     let kept = entries
         .iter()
         .filter(|e| e.package.same_id(package) && &e.home == home)
@@ -518,6 +522,17 @@ fn trim_entries(entries: &mut Vec<Entry>, package: &Package, home: &Option<Strin
     let mut excess = kept.saturating_sub(PER_PACKAGE);
     entries.retain(|e| {
         let drop = excess > 0 && e.package.same_id(package) && &e.home == home;
+        excess -= usize::from(drop);
+        !drop
+    });
+    // Global quota across all homes.
+    let total = entries
+        .iter()
+        .filter(|e| e.package.same_id(package))
+        .count();
+    let mut excess = total.saturating_sub(TOTAL_PER_PACKAGE);
+    entries.retain(|e| {
+        let drop = excess > 0 && e.package.same_id(package);
         excess -= usize::from(drop);
         !drop
     });
@@ -731,7 +746,10 @@ mod tests {
         trim_entries(&mut entries, &p, &h1);
         let h1_count = entries.iter().filter(|e| e.home == h1).count();
         let h2_count = entries.iter().filter(|e| e.home == h2).count();
-        assert_eq!(h1_count, PER_PACKAGE, "h1 entries must be trimmed to PER_PACKAGE");
+        assert_eq!(
+            h1_count, PER_PACKAGE,
+            "h1 entries must be trimmed to PER_PACKAGE"
+        );
         assert_eq!(h2_count, 1, "h2 entry must not be evicted");
     }
 
