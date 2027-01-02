@@ -8214,3 +8214,195 @@ fn a_build_script_child_arm64e_binary_is_observed_by_the_witness() {
         .with_stdout_data("fourth\n")
         .run();
 }
+
+/// The jobserver passed via `CARGO_MAKEFLAGS` must have distinct read and write
+/// file descriptors.  Before the fix, `--jobserver-auth=N,N` (same fd) caused
+/// programs like cargo's own test that call `from_raw_fd` on each side to
+/// close the same fd twice and abort ("IO Safety violation").
+#[cfg(unix)]
+#[cargo_test]
+fn jobserver_distinct_fds() {
+    require_buck!();
+    let p = project()
+        .file(
+            "build.rs",
+            r#"
+                fn main() {
+                    let flags = std::env::var("CARGO_MAKEFLAGS")
+                        .expect("CARGO_MAKEFLAGS must be set by bargo");
+                    // --jobserver-auth must be present, not just silently
+                    // absent: the test must fail if bargo omits it.
+                    let auth = flags
+                        .split_whitespace()
+                        .find_map(|arg| arg.strip_prefix("--jobserver-auth="))
+                        .expect("--jobserver-auth must be present in CARGO_MAKEFLAGS");
+                    let (r, w) = auth.split_once(',')
+                        .expect("--jobserver-auth must be R,W");
+                    let r: i32 = r.parse().expect("r must be an integer");
+                    let w: i32 = w.parse().expect("w must be an integer");
+                    assert!(r >= 0, "read fd must be non-negative");
+                    assert!(w >= 0, "write fd must be non-negative");
+                    assert_ne!(r, w, "read fd ({r}) and write fd ({w}) must differ");
+                }
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+    buck(&p, "check -j2").run();
+}
+
+/// With `BARGO_UPLIFT_RLIBS=on`, a lib crate's `.rlib` must appear under
+/// `target/debug` (in `deps/` at minimum) so that linkers and tools that scan
+/// the directory tree can find it.
+///
+/// Red: no rlib under target/debug at all even with the opt-in env var.
+#[cargo_test]
+fn lib_rlib_lands_in_target_debug_when_opted_in() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", "pub fn f() -> u32 { 42 }")
+        .build();
+
+    buck(&p, "build")
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .env("BARGO_UPLIFT_RLIBS", "on")
+        .run();
+
+    let rlibs: Vec<_> = walkdir::WalkDir::new(p.root().join("target/debug"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rlib"))
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    assert!(
+        !rlibs.is_empty(),
+        "libfoo.rlib must appear under target/debug with BARGO_UPLIFT_RLIBS=on"
+    );
+}
+
+/// A build script's output is where cargo puts it, for tools that read it.
+#[cargo_test]
+fn build_script_run_stdout_exists() {
+    require_buck!();
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("out={}", std::env::var("OUT_DIR").unwrap()); }"#,
+        )
+        .build();
+
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+
+    let stdout = p
+        .glob("target/debug/build/foo/*/run/stdout")
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    let [stdout] = stdout.as_slice() else {
+        panic!("one `run/stdout` was expected, found {stdout:?}");
+    };
+    // `OUT_DIR` as cargo names it, not a directory of buck2's.
+    let out_dir = stdout.parent().unwrap().with_file_name("out");
+    let text = std::fs::read_to_string(stdout).unwrap();
+    // As paths: on Windows cargo writes this one with both `/` and `\`.
+    let named = text.strip_prefix("out=").unwrap().trim_end();
+    assert_eq!(Path::new(named), out_dir);
+}
+
+/// An `--artifact-dir` export must be a copy, not a hard link to buck2's
+/// cached output.  A hard link means that in-place operations (strip,
+/// codesign) on the export silently change the cached result and the file
+/// in `target/debug`.
+///
+/// Red: `paths::link_or_copy` produces a hard link (nlink > 1) on a
+/// single-filesystem build.
+#[cargo_test]
+fn artifact_dir_export_is_a_copy_not_a_hard_link() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/main.rs", r#"fn main() {}"#)
+        .build();
+
+    let export = p.root().join("out");
+    let cmd = format!(
+        "build -Zunstable-options --artifact-dir={}",
+        export.display()
+    );
+    buck(&p, &cmd)
+        .env("BARGO_CACHE_ADDRESS", "off")
+        .masquerade_as_nightly_cargo(&["artifact-dir"])
+        .run();
+
+    let ext = std::env::consts::EXE_SUFFIX;
+    let exported = export.join(format!("foo{ext}"));
+    assert!(
+        exported.is_file(),
+        "exported binary must exist at {}",
+        exported.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let nlink = std::fs::metadata(&exported).unwrap().nlink();
+        assert_eq!(
+            nlink, 1,
+            "exported binary must be a copy (nlink 1), not a hard link to \
+             buck2's output (nlink was {nlink})"
+        );
+    }
+}
+
+/// A no-op build must not rewrite run/stdout: the file's inode must be
+/// stable so that mtime-based tools don't think the script ran again.
+///
+/// Red: `write_atomic` is unconditional; the inode changes on every build.
+#[cargo_test]
+fn build_script_run_stdout_not_rewritten_on_noop() {
+    require_buck!();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "noop"
+                version = "0.1.0"
+                edition = "2021"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo:rustc-cfg=built"); }"#,
+        )
+        .build();
+
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+
+    let stdout_path = p
+        .glob("target/debug/build/noop/*/run/stdout")
+        .filter_map(Result::ok)
+        .next()
+        .expect("run/stdout must exist after first build");
+
+    #[cfg(unix)]
+    let ino_before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&stdout_path).unwrap().ino()
+    };
+
+    // Second build: same inputs, cache hit, no real re-run.
+    buck(&p, "build").env("BARGO_CACHE_ADDRESS", "off").run();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino_after = std::fs::metadata(&stdout_path).unwrap().ino();
+        assert_eq!(
+            ino_before, ino_after,
+            "run/stdout inode must not change on a no-op build"
+        );
+    }
+}

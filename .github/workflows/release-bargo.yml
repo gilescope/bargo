@@ -2,7 +2,8 @@
 # checksums on a draft GitHub release, which a person then publishes.
 #
 # To release, on the branch `rust-1.N.0`: write `.github/release-notes.md`, set
-# RUST_VERSION, then push the tag `v1.N.0`. `gh workflow run release-bargo.yml
+# RUST_VERSION, then push the tag `v1.N.0-rc.1`, a pre-release to try on real
+# projects, and `v1.N.0` once one holds up. `gh workflow run release-bargo.yml
 # --ref <branch>` does all but the release.
 
 name: Release bargo
@@ -34,7 +35,7 @@ jobs:
         # it was built with, or a later one.
         - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
         - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-        - { target: aarch64-apple-darwin, os: macos-15 }
+        - { target: aarch64-apple-darwin, os: macos-26 }
         - { target: x86_64-pc-windows-msvc, os: windows-latest }
         - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     name: Build ${{ matrix.target }}
@@ -55,13 +56,18 @@ jobs:
         CFG_RELEASE_CHANNEL: stable
         # Else the runner's zlib is linked, where it has the headers.
         LIBZ_SYS_STATIC: 1
+        # Else C parts (OpenSSL) pick up the host SDK's minimum OS, which
+        # on macOS 26 is 26.x; aarch64-apple-darwin runs on macOS 11+.
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
     - name: Check the version
       if: github.ref_type == 'tag'
       run: |
         set -euo pipefail
         version=$("target/release/bargo$EXE" --version)
         echo "$version"
-        [[ "$version" == "cargo ${GITHUB_REF_NAME#v} "* ]] || {
+        # A candidate `v1.N.0-rc.1` is cargo 1.N.0 as well.
+        tag=${GITHUB_REF_NAME#v}
+        [[ "$version" == "cargo ${tag%-rc.*} "* ]] || {
           echo "::error::the tag $GITHUB_REF_NAME is on sources of another version"
           exit 1
         }
@@ -95,7 +101,7 @@ jobs:
         include:
         - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
         - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-        - { target: aarch64-apple-darwin, os: macos-15 }
+        - { target: aarch64-apple-darwin, os: macos-26 }
         - { target: x86_64-pc-windows-msvc, os: windows-latest }
         - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     name: Try ${{ matrix.target }}
@@ -186,8 +192,16 @@ jobs:
       with:
         subject-path: release/bargo-*
     # A draft: nobody sees it until a person publishes it.
+    # A re-run deletes a draft and starts over; a published release stops it.
     - run: |
-        gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+        if gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null \
+            | grep -q true; then
+          gh release delete "$GITHUB_REF_NAME" --yes
+        fi
+        # Never shown as the latest release.
+        candidate=()
+        [[ "$GITHUB_REF_NAME" != *-* ]] || candidate=(--prerelease)
+        gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${candidate[@]}" \
           --title "bargo $GITHUB_REF_NAME" --notes-file .github/release-notes.md release/*
       env:
         GH_TOKEN: ${{ github.token }}

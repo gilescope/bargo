@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use cargo_util::paths;
 
+use crate::util::flock;
 use crate::{CargoResult, GlobalContext};
 
 /// The [`state`] the cache was last filled in, in the project's `.bargo`.
@@ -22,9 +23,54 @@ const NAMED: [&str; 2] = ["DEVELOPER_DIR", "SDKROOT"];
 /// last did. Runs unconfined, so only the system's own programs, and as the
 /// shell alone says: a `DEVELOPER_DIR` of the project's `[env]` would name a
 /// program of the project's to run.
+///
+/// `xcrun` writes a shared sqlite database (`xcrun_db`) in the user's temp
+/// directory. Concurrent bargo builds can race to write it and each one that
+/// loses emits "couldn't create cache file", which the confined linker then
+/// sees as a warning. Serialise fills with an exclusive file lock so that only
+/// one build populates the cache at a time; any later build re-checks and
+/// finds the answers already there.
 pub(super) fn fill_cache(gctx: &GlobalContext, project: &Path) -> CargoResult<()> {
     let filled = project.join(FILLED);
     let now = state(gctx);
+    if std::fs::read_to_string(&filled).is_ok_and(|then| then == now) {
+        return Ok(());
+    }
+    // Serialise concurrent fills: xcrun_db is a shared sqlite file and xcrun
+    // emits a warning when another process holds it. The lock is a speed-up:
+    // if it cannot be had within a few seconds (or opened at all), proceed
+    // without it rather than hanging or failing.
+    // In CARGO_HOME, where only this user writes: a FIFO of someone else's in
+    // a shared temporary directory would block `open` past the deadline.
+    let lock_path = gctx
+        .cargo_home()
+        .as_path_unlocked()
+        .join("bargo-xcrun.fill-lock");
+    let _lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .ok()
+        .and_then(|f| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match flock::try_lock_exclusive(&f) {
+                    // Lock acquired.
+                    Ok(()) => return Some(f),
+                    // Another process holds it; retry until the deadline.
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    // Deadline passed or OS error: proceed without the lock.
+                    Err(_) => return None,
+                }
+            }
+        });
+    // After acquiring (or giving up on) the lock, re-check: a parallel build
+    // may have already filled the cache.
     if std::fs::read_to_string(&filled).is_ok_and(|then| then == now) {
         return Ok(());
     }

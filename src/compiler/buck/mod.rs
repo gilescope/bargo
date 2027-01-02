@@ -810,8 +810,8 @@ fn build(
             // Paths in `OUT_DIR` go to cargo's copy of it, any other path to
             // this checkout.
             let out_dir = runner.files().out_dir(unit);
-            let stdout = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
-            let stdout = action::load_stdout(&stdout, &out_dir, &roots)?;
+            let stdout_raw = paths::read_bytes(&project.join(out).join(action::SCRIPT_STDOUT))?;
+            let stdout = action::load_stdout(&stdout_raw, &out_dir, &roots)?;
             let parsed = parse_script_output(runner, unit, &stdout, &out_dir)?;
             // A variable the script reads but was not given changes its result:
             // run it again now that the variable is part of its command.
@@ -819,7 +819,7 @@ fn build(
             if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
-            scripts.push((name, unit, project.join(out), parsed));
+            scripts.push((name, unit, project.join(out), parsed, stdout));
         }
         // A crate that read a variable without being given it: see `EPOCH` 15.
         for name in all.iter().copied() {
@@ -871,7 +871,7 @@ fn build(
                 root_outputs.insert(name, project.join(out));
             }
         }
-        for (_, unit, out, parsed) in scripts {
+        for (_, unit, out, parsed, stdout) in scripts {
             if json {
                 let out_dir = runner.files().out_dir(unit);
                 let package_id = unit.pkg.package_id();
@@ -880,6 +880,17 @@ fn build(
             }
             record_script_output(runner, unit, parsed);
             link_out_dir(runner, unit, &out.join(action::SCRIPT_OUT_DIR))?;
+            // Write the build script's stdout to cargo's standard run/stdout
+            // location so test helpers and tools that read it can find it.
+            // Only rewrite when the content changed: avoids mtime/inode
+            // changes on no-op builds, which mtime-based tools would
+            // misread as a script re-run.
+            let run_dir = runner.files().build_script_run_dir(unit);
+            paths::create_dir_all(&run_dir)?;
+            let stdout_path = run_dir.join("stdout");
+            if !std::fs::read(&stdout_path).is_ok_and(|existing| existing == stdout) {
+                paths::write_atomic(&stdout_path, &stdout)?;
+            }
         }
         if let Some((name, failure)) = failures.iter().find(|(n, _)| !units.contains_key(*n)) {
             // A merge action, which no unit of cargo's stands for.
@@ -3439,6 +3450,12 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
                 paths::create_dir_all(dst.parent().expect("an output is in a directory"))?;
                 paths::write_atomic(dst, &content)?;
             }
+            if let Some(export) = &output.export_path {
+                if let Some(parent) = export.parent() {
+                    paths::create_dir_all(parent)?;
+                }
+                paths::write_atomic(export, &content)?;
+            }
             continue;
         }
         let Some(file_name) = output.path.file_name() else {
@@ -3477,6 +3494,33 @@ fn uplift(runner: &BuildRunner<'_, '_>, unit: &Unit, out: &Path) -> CargoResult<
             } else {
                 // A link, as cargo makes: 1.101 cannot replace a directory.
                 paths::link_or_copy(dsym_of(&output.path), &beside)?;
+            }
+        }
+        // `--artifact-dir` (`-Zunstable-options`): copy to the user-specified
+        // export directory.  Copy from the already-uplifted `output.path`
+        // rather than from `built` (buck2's output): a hard link to `built`
+        // means an in-place strip or codesign on the export changes the
+        // cached result for everyone.
+        if let Some(export) = &output.export_path {
+            if let Some(parent) = export.parent() {
+                paths::create_dir_all(parent)?;
+            }
+            if export.exists() {
+                paths::remove_file(export)?;
+            }
+            paths::copy(&output.path, export)?;
+            // Remove any obsolete dSYM beside the export first, whether or
+            // not a new one replaces it (avoids dangling links after a
+            // rebuild without debug info).
+            let beside = dsym_of(export);
+            if beside.is_symlink() {
+                paths::remove_file(&beside)?;
+            } else if beside.is_dir() {
+                paths::remove_dir_all(&beside)?;
+            }
+            let dsym = dsym_of(&output.path);
+            if dsym.is_dir() {
+                paths::link_or_copy(&dsym, &beside)?;
             }
         }
     }
