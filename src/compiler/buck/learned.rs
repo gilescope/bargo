@@ -154,6 +154,15 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     compile_env: BTreeSet<String>,
+    /// The source files its build_script_build action reads, from rustc's
+    /// dep-info after the last compile. Paths relative to the workspace root.
+    /// Empty means dep-info is not yet known; use the whole-package key.
+    #[serde(
+        default,
+        rename = "build-script-srcs",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    build_script_srcs: BTreeSet<String>,
 }
 
 impl Learned {
@@ -335,6 +344,29 @@ impl Learned {
             .into_iter()
             .filter(|p| known.insert(p.clone()))
             .collect()
+    }
+
+    /// The source files recorded for `id`'s build_script_build action.
+    pub(super) fn build_script_srcs(&self, id: PackageId) -> impl Iterator<Item = &str> {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found
+            .into_iter()
+            .flat_map(|p| p.build_script_srcs.iter().map(String::as_str))
+    }
+
+    /// Replaces the build_script_build source set for `id` with `srcs`.
+    /// Returns `true` if the set changed.
+    pub(super) fn learn_build_script_srcs(
+        &mut self,
+        id: PackageId,
+        srcs: BTreeSet<String>,
+    ) -> bool {
+        let known = &mut entry(&mut self.current, &self.sources, id).build_script_srcs;
+        if *known == srcs {
+            return false;
+        }
+        *known = srcs;
+        true
     }
 
     /// Whether `id`'s crate `name` is recorded to name its checkout.

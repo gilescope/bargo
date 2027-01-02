@@ -729,7 +729,15 @@ fn build(
         let full = |name: &str| {
             units
                 .get(name)
-                .is_none_or(|u| u.mode.is_run_custom_build() || u.mode.is_doc())
+                .is_none_or(|u| {
+                    // Build script execution and doc units need full output.
+                    // Build script compilation (build_script_build) also needs
+                    // the full output so the main process can read its dep-info
+                    // and narrow the action key to the specific files it used.
+                    u.mode.is_run_custom_build()
+                        || u.mode.is_doc()
+                        || u.target.is_custom_build()
+                })
                 || uplifted.contains(name)
                 || verifying
         };
@@ -844,6 +852,27 @@ fn build(
             again |= learned
                 .iter()
                 .any(|var| gctx.get_env(var).is_ok() && !FORWARDED_ENV.contains(&var.as_str()));
+        }
+        // For build_script_build units whose output was fetched (full units),
+        // read the dep-info to learn which source files were compiled.  On the
+        // next iteration (or the next bargo invocation) the action key is
+        // narrowed to those files so edits to the rest of the package do not
+        // invalidate it.
+        let ws_root = runner.bcx.ws.root();
+        for name in all.iter().copied() {
+            let unit = units[name];
+            if unit.mode.is_run_custom_build() || !unit.target.is_custom_build() {
+                continue;
+            }
+            let Some(Outputs { out: Some(out_rel), .. }) = outputs.get(name) else {
+                continue;
+            };
+            let out_dir = project.join(out_rel);
+            let pkg_root = unit.pkg.root();
+            let srcs = build_script_srcs(&out_dir, ws_root, pkg_root)?;
+            if lock.learn_build_script_srcs(unit.pkg.package_id(), srcs) {
+                again = true;
+            }
         }
         // A failed script given a variable it lacked is run again; a failure
         // that is not about the environment fails again, as it would have.
@@ -1569,6 +1598,54 @@ fn downloaded(gctx: &GlobalContext, pkg: &Package) -> bool {
             .any(|kept| pkg.root().starts_with(kept.as_path_unlocked()))
 }
 
+/// The source files inside `pkg_root` that the build_script_build action in
+/// `out_dir` compiled, from rustc's dep-info.  Paths are relative to
+/// `ws_root`. Empty if no dep-info is found or none of the deps are inside
+/// `pkg_root`.
+///
+/// After `action::unroot_dep_info` the dep-info uses the `action::ROOT`
+/// placeholder instead of the actual workspace root; this function restores
+/// it before comparing paths.
+fn build_script_srcs(
+    out_dir: &Path,
+    ws_root: &Path,
+    pkg_root: &Path,
+) -> CargoResult<std::collections::BTreeSet<String>> {
+    let ws_str = ws_root.to_string_lossy();
+    let mut found = std::collections::BTreeSet::new();
+    let entries = match std::fs::read_dir(out_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "d") || !path.is_file() {
+            continue;
+        }
+        let text = paths::read(&path)?;
+        // Replace the placeholder with the actual workspace root.
+        let text = text.replace(action::ROOT, &*ws_str);
+        // Format: `target: dep1 dep2 ...`, spaces in paths escaped as `\ `.
+        let Some((_, deps)) = text.lines().next().and_then(|l| l.split_once(": ")) else {
+            continue;
+        };
+        let deps = deps.replace("\\ ", "\0");
+        for dep in deps.split(' ').filter(|d| !d.is_empty()) {
+            let dep = paths::normalize_path(Path::new(&dep.replace('\0', " ")));
+            if !dep.starts_with(pkg_root) {
+                continue;
+            }
+            let rel = dep
+                .strip_prefix(ws_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| dep.to_string_lossy().replace('\\', "/"));
+            found.insert(rel);
+        }
+    }
+    Ok(found)
+}
+
 /// What `pkg` is learned of: see [`downloaded`].
 fn source(gctx: &GlobalContext, trees: &mut tree::Trees, pkg: &Package) -> CargoResult<String> {
     match downloaded(gctx, pkg) {
@@ -2233,23 +2310,33 @@ fn export(
         let downloaded = downloaded(gctx, &unit.pkg);
         if !downloaded {
             let dir = unit.pkg.root();
-            // A build-script compilation action (build_script_build) only reads
-            // the build script source file, not the rest of the package.  Key
-            // it on just that file so that editing src/*.rs does not invalidate
-            // it when the build script declared its inputs with rerun-if-changed.
+            let ws_root = runner.bcx.ws.root();
             let compile_build_script = !script && !doc && unit.target.is_custom_build();
-            let (path, at) =
-                if compile_build_script && let Some(src) = unit.target.src_path().path() {
-                    (src, trees.file_identity(src)?)
-                } else {
-                    (dir, trees.identity(dir)?)
-                };
-            let rel_path = match path.strip_prefix(runner.bcx.ws.root()) {
-                Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
-                Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
-                Err(_) => utf8(path)?.to_owned(),
+            // For build_script_build (compile, not run), key on the specific
+            // source files from dep-info when known; otherwise fall back to the
+            // whole package.  dep-info is saved after the first run: on a fresh
+            // checkout the first build uses the whole-package key, learns the
+            // files, and the next iteration (or next invocation) uses them.
+            let srcs: Vec<&str> = if compile_build_script {
+                lock.build_script_srcs(unit.pkg.package_id()).collect()
+            } else {
+                Vec::new()
             };
-            reads.push(format!("{rel_path}={at}"));
+            if !srcs.is_empty() {
+                for src_rel in &srcs {
+                    let src = ws_root.join(src_rel);
+                    let at = trees.file_identity(&src)?;
+                    reads.push(format!("{}/{}={at}", action::ROOT, src_rel));
+                }
+            } else {
+                let at = trees.identity(dir)?;
+                let rel_path = match dir.strip_prefix(ws_root) {
+                    Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
+                    Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
+                    Err(_) => utf8(dir)?.to_owned(),
+                };
+                reads.push(format!("{rel_path}={at}"));
+            }
         }
         if sealed {
             reads.extend(above.iter().cloned());
