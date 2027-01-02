@@ -163,6 +163,23 @@ struct Package {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     build_script_srcs: BTreeSet<String>,
+    /// Digest of build_script_build dep-info files' identities after last compile.
+    /// Empty means not yet known.
+    #[serde(default, rename = "bss-digest", skip_serializing_if = "String::is_empty")]
+    bss_digest: String,
+    /// Whole-package tree identity submitted when bss_digest was stored.
+    #[serde(default, rename = "bss-identity", skip_serializing_if = "String::is_empty")]
+    bss_identity: String,
+    /// The workspace-relative paths the build script's execution declared via
+    /// rerun-if-changed. Empty means not yet known or script declared none.
+    #[serde(default, rename = "exec-srcs", skip_serializing_if = "BTreeSet::is_empty")]
+    exec_srcs: BTreeSet<String>,
+    /// Digest of exec_srcs files' identities after last execution.
+    #[serde(default, rename = "bsr-digest", skip_serializing_if = "String::is_empty")]
+    bsr_digest: String,
+    /// Whole-package tree identity submitted when bsr_digest was stored.
+    #[serde(default, rename = "bsr-identity", skip_serializing_if = "String::is_empty")]
+    bsr_identity: String,
 }
 
 impl Learned {
@@ -354,18 +371,72 @@ impl Learned {
             .flat_map(|p| p.build_script_srcs.iter().map(String::as_str))
     }
 
-    /// Replaces the build_script_build source set for `id` with `srcs`.
-    /// Returns `true` if the set changed.
-    pub(super) fn learn_build_script_srcs(
+    /// The whole-package identity stored for build_script_build when its dep-info
+    /// files' digest was `digest`. Returns the stored identity when `digest` matches
+    /// and the identity is non-empty.
+    pub(super) fn build_script_compile_key(&self, id: PackageId, digest: &str) -> Option<&str> {
+        let p = self.current.packages.iter().find(|p| p.is(id))?;
+        if p.bss_digest == digest && !p.bss_identity.is_empty() {
+            Some(&p.bss_identity)
+        } else {
+            None
+        }
+    }
+
+    /// Stores the dep-info file list, their digest, and the whole-package identity
+    /// used for `id`'s build_script_build. Returns true if anything changed.
+    pub(super) fn learn_bss(
         &mut self,
         id: PackageId,
         srcs: BTreeSet<String>,
+        digest: String,
+        identity: String,
     ) -> bool {
-        let known = &mut entry(&mut self.current, &self.sources, id).build_script_srcs;
-        if *known == srcs {
+        let p = entry(&mut self.current, &self.sources, id);
+        if p.build_script_srcs == srcs && p.bss_digest == digest && p.bss_identity == identity {
             return false;
         }
-        *known = srcs;
+        p.build_script_srcs = srcs;
+        p.bss_digest = digest;
+        p.bss_identity = identity;
+        true
+    }
+
+    /// The whole-package identity stored for build_script execution when its
+    /// declared-reads digest was `digest`.
+    pub(super) fn exec_key(&self, id: PackageId, digest: &str) -> Option<&str> {
+        let p = self.current.packages.iter().find(|p| p.is(id))?;
+        if p.bsr_digest == digest && !p.bsr_identity.is_empty() {
+            Some(&p.bsr_identity)
+        } else {
+            None
+        }
+    }
+
+    /// The declared rerun-if-changed files for `id`'s build_script execution.
+    pub(super) fn exec_srcs(&self, id: PackageId) -> impl Iterator<Item = &str> {
+        let found = self.current.packages.iter().find(|p| p.is(id));
+        found
+            .into_iter()
+            .flat_map(|p| p.exec_srcs.iter().map(String::as_str))
+    }
+
+    /// Stores the declared files, their digest, and the whole-package identity
+    /// used for `id`'s build_script execution. Returns true if anything changed.
+    pub(super) fn learn_bsr(
+        &mut self,
+        id: PackageId,
+        srcs: BTreeSet<String>,
+        digest: String,
+        identity: String,
+    ) -> bool {
+        let p = entry(&mut self.current, &self.sources, id);
+        if p.exec_srcs == srcs && p.bsr_digest == digest && p.bsr_identity == identity {
+            return false;
+        }
+        p.exec_srcs = srcs;
+        p.bsr_digest = digest;
+        p.bsr_identity = identity;
         true
     }
 
@@ -607,6 +678,10 @@ impl Package {
             && self.compile_read.is_empty()
             && self.names_checkout.is_empty()
             && self.compile_env.is_empty()
+            && self.build_script_srcs.is_empty()
+            && self.bss_digest.is_empty()
+            && self.exec_srcs.is_empty()
+            && self.bsr_digest.is_empty()
     }
 
     /// What of it holds for a package of another source: its variables,

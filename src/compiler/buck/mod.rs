@@ -824,6 +824,46 @@ fn build(
             if learned.iter().any(|var| withheld(var)) && rerun.insert(name) {
                 again = true;
             }
+            // Store rerun-if-changed files for digest-based execution key (unsealed
+            // only: sealed execution is keyed by observed reads, not declared ones).
+            // Skip when we submitted the stored key: the action was a cache hit.
+            if !parsed.rerun_if_changed.is_empty() {
+                let pkg_id = unit.pkg.package_id();
+                let pkg_root = unit.pkg.root();
+                let ws_root = runner.bcx.ws.root();
+                let run_srcs: Vec<String> =
+                    lock.exec_srcs(pkg_id).map(|s| s.to_owned()).collect();
+                let used_stored_exec_key = if !run_srcs.is_empty() {
+                    let d = srcs_digest(&run_srcs, ws_root, &mut trees);
+                    lock.exec_key(pkg_id, &d).is_some()
+                } else {
+                    false
+                };
+                if !used_stored_exec_key {
+                    let exec_srcs: BTreeSet<String> = parsed
+                        .rerun_if_changed
+                        .iter()
+                        .filter_map(|p| {
+                            let abs =
+                                if p.is_relative() { pkg_root.join(p) } else { p.clone() };
+                            let abs = paths::normalize_path(&abs);
+                            abs.strip_prefix(ws_root)
+                                .ok()
+                                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                        })
+                        .collect();
+                    // Only use the digest approach when ALL declared files are inside
+                    // the workspace; outside-workspace ones use whole-package key.
+                    if exec_srcs.len() == parsed.rerun_if_changed.len() {
+                        let exec_srcs_vec: Vec<String> = exec_srcs.iter().cloned().collect();
+                        let digest = srcs_digest(&exec_srcs_vec, ws_root, &mut trees);
+                        let identity = trees.identity(pkg_root)?;
+                        if lock.learn_bsr(pkg_id, exec_srcs, digest, identity) {
+                            again = true;
+                        }
+                    }
+                }
+            }
             scripts.push((name, unit, project.join(out), parsed));
         }
         // A crate that read a variable without being given it: see `EPOCH` 15.
@@ -848,15 +888,32 @@ fn build(
                 .iter()
                 .any(|var| gctx.get_env(var).is_ok() && !FORWARDED_ENV.contains(&var.as_str()));
         }
-        // For build_script_build units whose output was fetched (full units),
-        // read the dep-info to learn which source files were compiled.  On the
-        // next iteration (or the next bargo invocation) the action key is
-        // narrowed to those files so edits to the rest of the package do not
-        // invalidate it.
+        // For build_script_build units: after each actual compile (not a cache
+        // hit), read dep-info, compute the digest of the files it names, and
+        // store that digest alongside the whole-package identity used.  On the
+        // next build, if the digest matches the stored one the old identity is
+        // reused as the action key → guaranteed cache hit, no recompile.
         let ws_root = runner.bcx.ws.root();
         for name in all.iter().copied() {
             let unit = units[name];
             if unit.mode.is_run_custom_build() || !unit.target.is_custom_build() {
+                continue;
+            }
+            let pkg_id = unit.pkg.package_id();
+            let pkg_root = unit.pkg.root();
+            // Skip when we submitted the stored key: the action was a cache hit
+            // and the stored data is still correct.  Disk-cache hits appear in
+            // `ran` (CacheQuery ExecutorStage), so we cannot use ran.contains_key
+            // to distinguish cache hits from real compiles.
+            let compile_srcs: Vec<String> =
+                lock.build_script_srcs(pkg_id).map(|s| s.to_owned()).collect();
+            let used_stored_key = if !compile_srcs.is_empty() {
+                let d = srcs_digest(&compile_srcs, ws_root, &mut trees);
+                lock.build_script_compile_key(pkg_id, &d).is_some()
+            } else {
+                false
+            };
+            if used_stored_key {
                 continue;
             }
             let Some(Outputs {
@@ -866,9 +923,11 @@ fn build(
                 continue;
             };
             let out_dir = project.join(out_rel);
-            let pkg_root = unit.pkg.root();
             let srcs = build_script_srcs(&out_dir, ws_root, pkg_root)?;
-            if lock.learn_build_script_srcs(unit.pkg.package_id(), srcs) {
+            let srcs_vec: Vec<String> = srcs.iter().cloned().collect();
+            let digest = srcs_digest(&srcs_vec, ws_root, &mut trees);
+            let identity = trees.identity(pkg_root)?;
+            if lock.learn_bss(pkg_id, srcs, digest, identity) {
                 again = true;
             }
         }
@@ -1630,7 +1689,13 @@ fn build_script_srcs(
         };
         let deps = deps.replace("\\ ", "\0");
         for dep in deps.split(' ').filter(|d| !d.is_empty()) {
-            let dep = paths::normalize_path(Path::new(&dep.replace('\0', " ")));
+            let dep_str = dep.replace('\0', " ");
+            let dep_path = Path::new(&dep_str);
+            let dep = if dep_path.is_relative() {
+                paths::normalize_path(&pkg_root.join(dep_path))
+            } else {
+                paths::normalize_path(dep_path)
+            };
             if !dep.starts_with(pkg_root) {
                 continue;
             }
@@ -1642,6 +1707,25 @@ fn build_script_srcs(
         }
     }
     Ok(found)
+}
+
+/// Computes a digest of the given workspace-relative source files' current
+/// identities.  Returns an empty string if any file is missing or unreadable,
+/// which causes the caller to fall back to the whole-package key.
+fn srcs_digest(srcs: &[String], ws_root: &Path, trees: &mut tree::Trees) -> String {
+    let mut hash = Sha256::new();
+    for src in srcs {
+        match trees.file_identity(&ws_root.join(src)) {
+            Ok(id) => {
+                hash.update(src.as_bytes())
+                    .update(b"=")
+                    .update(id.as_bytes())
+                    .update(b"\n");
+            }
+            Err(_) => return String::new(),
+        }
+    }
+    hash.finish_hex()
 }
 
 /// What `pkg` is learned of: see [`downloaded`].
@@ -2309,32 +2393,51 @@ fn export(
         if !downloaded {
             let dir = unit.pkg.root();
             let ws_root = runner.bcx.ws.root();
+            let pkg_id = unit.pkg.package_id();
             let compile_build_script = !script && !doc && unit.target.is_custom_build();
-            // For build_script_build (compile, not run), key on the specific
-            // source files from dep-info when known; otherwise fall back to the
-            // whole package.  dep-info is saved after the first run: on a fresh
-            // checkout the first build uses the whole-package key, learns the
-            // files, and the next iteration (or next invocation) uses them.
-            let srcs: Vec<&str> = if compile_build_script {
-                lock.build_script_srcs(unit.pkg.package_id()).collect()
-            } else {
-                Vec::new()
+            let at = trees.identity(dir)?;
+            let rel_path = match dir.strip_prefix(ws_root) {
+                Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
+                Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
+                Err(_) => utf8(dir)?.to_owned(),
             };
-            if !srcs.is_empty() {
-                for src_rel in &srcs {
-                    let src = ws_root.join(src_rel);
-                    let at = trees.file_identity(&src)?;
-                    reads.push(format!("{}/{}={at}", action::ROOT, src_rel));
+            // For build_script_build and unsealed build_script execution, use a
+            // stored whole-package identity when the relevant files' digest matches.
+            // This avoids unnecessary cache misses when unrelated files change:
+            // the action is re-submitted with the OLD identity → guaranteed cache hit.
+            let key_at = if compile_build_script {
+                let compile_srcs: Vec<String> =
+                    lock.build_script_srcs(pkg_id).map(|s| s.to_owned()).collect();
+                if !compile_srcs.is_empty() {
+                    let digest = srcs_digest(&compile_srcs, ws_root, &mut *trees);
+                    match lock.build_script_compile_key(pkg_id, &digest) {
+                        Some(stored) => stored.to_owned(),
+                        None => at,
+                    }
+                } else {
+                    at
+                }
+            } else if script {
+                // For both sealed and unsealed: use stored exec identity when
+                // the rerun-if-changed files' digest matches.  The individual
+                // observed reads (lock.reads, sealed only) already narrow the
+                // key to specific files; the whole-package part is redundant
+                // once we can substitute a stable stored identity.
+                let run_srcs: Vec<String> =
+                    lock.exec_srcs(pkg_id).map(|s| s.to_owned()).collect();
+                if !run_srcs.is_empty() {
+                    let digest = srcs_digest(&run_srcs, ws_root, &mut *trees);
+                    match lock.exec_key(pkg_id, &digest) {
+                        Some(stored) => stored.to_owned(),
+                        None => at,
+                    }
+                } else {
+                    at
                 }
             } else {
-                let at = trees.identity(dir)?;
-                let rel_path = match dir.strip_prefix(ws_root) {
-                    Ok(rel) if rel.as_os_str().is_empty() => action::ROOT.to_owned(),
-                    Ok(rel) => format!("{}/{}", action::ROOT, utf8(rel)?.replace('\\', "/")),
-                    Err(_) => utf8(dir)?.to_owned(),
-                };
-                reads.push(format!("{rel_path}={at}"));
-            }
+                at
+            };
+            reads.push(format!("{rel_path}={key_at}"));
         }
         if sealed {
             reads.extend(above.iter().cloned());
