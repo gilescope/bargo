@@ -8342,6 +8342,71 @@ fn build_script_not_recompiled_for_undeclared_file_edit() {
         .run();
 }
 
+/// A build script that uses `#[path]` to include a helper module must be
+/// recompiled when that helper file changes, even though the top-level
+/// `build.rs` source file itself is unchanged.
+///
+/// Red against the build.rs-only key: the compilation action key holds only
+/// `build.rs`, so editing a module it includes is a cache hit (wrong binary).
+#[cargo_test]
+fn build_script_recompiled_when_helper_mod_changes() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "build.rs",
+            r#"#[path = "build_support/helper.rs"] mod helper;
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build_support");
+    println!("cargo::rustc-env=GOT=helper={}", helper::v());
+}"#,
+        )
+        .file("build_support/helper.rs", "pub fn v() -> u32 { 1 }")
+        .file("src/main.rs", r#"fn main() { println!("{}", env!("GOT")); }"#)
+        .build();
+    // First build: establishes dep-info in learned.toml.
+    buck(&p, "build").run();
+    // Edit the helper included by build.rs.
+    p.change_file("build_support/helper.rs", "pub fn v() -> u32 { 2 }");
+    // build_script_build MUST recompile: helper.rs is part of its source.
+    buck(&p, "build -v")
+        .with_stderr_contains("[..]--crate-name build_script_build[..]")
+        .run();
+}
+
+/// A build script that uses `include_str!` to embed a file must be recompiled
+/// when that embedded file changes, even though `build.rs` itself is unchanged.
+///
+/// Red against the build.rs-only key: the compilation action key holds only
+/// `build.rs`, so editing an included file is a cache hit (stale output).
+#[cargo_test]
+fn build_script_recompiled_when_include_str_file_changes() {
+    require_buck!();
+    let p = project()
+        .file("Cargo.toml", "[package]\nname=\"sm\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
+        .file(
+            "build.rs",
+            r#"const T: &str = include_str!("build_support/text.txt");
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build_support");
+    println!("cargo::rustc-env=GOT=text={}", T.trim());
+}"#,
+        )
+        .file("build_support/text.txt", "one")
+        .file("src/main.rs", r#"fn main() { println!("{}", env!("GOT")); }"#)
+        .build();
+    // First build: establishes dep-info in learned.toml.
+    buck(&p, "build").run();
+    // Edit the embedded text file.
+    p.change_file("build_support/text.txt", "two");
+    // build_script_build MUST recompile: text.txt is baked into the binary.
+    buck(&p, "build -v")
+        .with_stderr_contains("[..]--crate-name build_script_build[..]")
+        .run();
+}
+
 /// The fat (arm64 + arm64e) witness loads into arm64e Apple programs spawned
 /// by a build script and observes the files they read.
 ///
